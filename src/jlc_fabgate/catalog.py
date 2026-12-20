@@ -1,0 +1,151 @@
+"""Read-only offline SQLite catalog lookup and non-downgrading Basic R/C candidate search."""
+
+from __future__ import annotations
+
+import math
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+DEFAULT_CATALOG_PATH = Path(__file__).resolve().parents[2] / "data" / "catalog_snapshot.sqlite"
+
+DIELECTRIC_RANK: dict[str, int] = {
+    "C0G": 4,
+    "NP0": 4,
+    "X7R": 3,
+    "X6S": 2,
+    "X5R": 2,
+    "Y5V": 1,
+    "Z5U": 1,
+}
+
+
+def _close_value(a: float | None, b: float | None) -> bool:
+    if a is None or b is None:
+        return False
+    if a == 0.0 and b == 0.0:
+        return True
+    return math.isclose(a, b, rel_tol=1e-4, abs_tol=1e-15)
+
+
+class OfflineCatalog:
+    """Strictly read-only wrapper around data/catalog_snapshot.sqlite."""
+
+    def __init__(self, db_path: Path | None = None) -> None:
+        self.db_path = (db_path or DEFAULT_CATALOG_PATH).resolve()
+        if not self.db_path.exists():
+            raise FileNotFoundError(
+                f"离线库快照不存在：{self.db_path}（请先运行 python scripts/build_catalog_snapshot.py）"
+            )
+        uri = f"{self.db_path.as_uri()}?mode=ro"
+        self._conn = sqlite3.connect(uri, uri=True)
+        self._conn.row_factory = sqlite3.Row
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def __enter__(self) -> "OfflineCatalog":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+    def metadata(self) -> dict[str, str]:
+        rows = self._conn.execute("SELECT key, value FROM metadata").fetchall()
+        return {row["key"]: row["value"] for row in rows}
+
+    def get_part(self, lcsc: str | None) -> dict[str, Any] | None:
+        if not lcsc:
+            return None
+        row = self._conn.execute("SELECT * FROM parts WHERE lcsc = ?", (lcsc.strip().upper(),)).fetchone()
+        return dict(row) if row is not None else None
+
+    def find_basic_rc_candidates(
+        self, orig_part: dict[str, Any], allow_package_downsize: bool = False
+    ) -> list[dict[str, Any]]:
+        """Find Basic library R/C parts matching nominal value & package without electrical downgrade.
+
+        Strictly rejects any downgrade in:
+        - package (unless allow_package_downsize=True, which guardrails inspect separately)
+        - nominal resistance / capacitance
+        - tolerance_pct (candidate must be <= original)
+        - voltage_v (candidate must be >= original)
+        - power_mw (candidate must be >= original for resistors)
+        - dielectric class (C0G/NP0 > X7R > X5R > Y5V; candidate rank must be >= original)
+        - capacitor chemistry (never suggests MLCC directly for TANTALUM/ELECTROLYTIC without flagging)
+        """
+        cat = orig_part.get("category")
+        if cat not in ("resistor", "capacitor"):
+            return []
+
+        pkg = str(orig_part.get("package") or "").upper()
+        if allow_package_downsize:
+            rows = self._conn.execute(
+                "SELECT * FROM parts WHERE category = ? AND library = 'basic'", (cat,)
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM parts WHERE category = ? AND package = ? AND library = 'basic'",
+                (cat, pkg),
+            ).fetchall()
+
+        matches: list[dict[str, Any]] = []
+        for row in rows:
+            cand = dict(row)
+            if cand["lcsc"] == orig_part.get("lcsc"):
+                continue
+            if cat == "resistor":
+                if not _close_value(orig_part.get("value_ohms"), cand.get("value_ohms")):
+                    continue
+                if not self._non_downgrade_resistor(orig_part, cand):
+                    continue
+            else:
+                if not _close_value(orig_part.get("value_farads"), cand.get("value_farads")):
+                    continue
+                if not self._non_downgrade_capacitor(orig_part, cand):
+                    continue
+            matches.append(cand)
+
+        # Deterministic ranking: prefer tighter tolerance, higher voltage, lower LCSC number.
+        matches.sort(
+            key=lambda c: (
+                c.get("tolerance_pct") if c.get("tolerance_pct") is not None else 999.0,
+                -(c.get("voltage_v") or 0.0),
+                c["lcsc"],
+            )
+        )
+        return matches
+
+    @staticmethod
+    def _non_downgrade_resistor(orig: dict[str, Any], cand: dict[str, Any]) -> bool:
+        for req in ("tolerance_pct", "power_mw"):
+            if orig.get(req) is None or cand.get(req) is None:
+                return False
+        if float(cand["tolerance_pct"]) > float(orig["tolerance_pct"]):
+            return False
+        if float(cand["power_mw"]) < float(orig["power_mw"]):
+            return False
+        if orig.get("voltage_v") is not None:
+            if cand.get("voltage_v") is None or float(cand["voltage_v"]) < float(orig["voltage_v"]):
+                return False
+        return True
+
+    @staticmethod
+    def _non_downgrade_capacitor(orig: dict[str, Any], cand: dict[str, Any]) -> bool:
+        # Never blindly treat MLCC as an equivalent drop-in for Tantalum/Electrolytic.
+        orig_ctype = str(orig.get("cap_type") or "").upper()
+        cand_ctype = str(cand.get("cap_type") or "").upper()
+        if orig_ctype and cand_ctype and orig_ctype != cand_ctype:
+            return False
+        for req in ("tolerance_pct", "voltage_v", "dielectric"):
+            if orig.get(req) is None or cand.get(req) is None:
+                return False
+        if float(cand["tolerance_pct"]) > float(orig["tolerance_pct"]):
+            return False
+        if float(cand["voltage_v"]) < float(orig["voltage_v"]):
+            return False
+        orig_rank = DIELECTRIC_RANK.get(str(orig["dielectric"]).upper(), 0)
+        cand_rank = DIELECTRIC_RANK.get(str(cand["dielectric"]).upper(), 0)
+        if orig_rank == 0 or cand_rank < orig_rank:
+            return False
+        return True
