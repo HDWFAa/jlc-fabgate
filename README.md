@@ -1,6 +1,10 @@
 # JLC FabGate（嘉立创投板闸门）
 
-> **#嘉立创EDA AI生态热身赛** · 工具生态赛道 · MIT License · Python 3.12+ 纯标准库零依赖内核 + 标准 stdio MCP Server
+[![CI](https://github.com/HDWFAa/jlc-fabgate/actions/workflows/ci.yml/badge.svg)](https://github.com/HDWFAa/jlc-fabgate/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB.svg)](pyproject.toml)
+
+> **#嘉立创EDA AI生态热身赛** · 工具生态赛道 · MIT License · Python 3.12+ 纯标准库零依赖内核 + 标准 stdio MCP Server · 仓库地址：<https://github.com/HDWFAa/jlc-fabgate>
 
 **JLC FabGate** 是一款面向嘉立创 EDA 专业版（`.eprj3` 文件夹工程）的**只读离线投板闸门**工具。在原理图与 PCB 完成、准备导出 Gerber / BOM 下单打样贴片前，用 100% 确定性的只读解析、规则引擎与离线元器件库回答三个核心问题：
 
