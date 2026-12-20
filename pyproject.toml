@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jlc-fabgate"
+version = "1.0.0"
+description = "嘉立创投板闸门：面向 .eprj3 工程的零依赖离线工艺门禁、BOM 成本精算与阻容换料安全护栏 CLI / MCP 工具"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.12"
+dependencies = []
+keywords = ["easyeda", "lceda", "jlcpcb", "pcb", "smt", "bom", "mcp", "eprj3"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: Electronic Design Automation (EDA)",
+]
+
+[project.optional-dependencies]
+mcp = ["mcp>=1.0.0"]
+
+[project.scripts]
+jlc-fabgate = "jlc_fabgate.cli:main"
+jlc-fabgate-mcp = "jlc_fabgate.mcp_server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

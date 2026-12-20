@@ -1,0 +1,58 @@
+{
+  "version": "2026-cn-v3.0",
+  "verified_date": "2026-12-20",
+  "region": "CN",
+  "disclaimer": "规则参数基于 2026 年嘉立创国内公开制造规范与 2026-12 实单核验口径整理；实际下单请以嘉立创下单页实时计价与审核结果为准。",
+  "diff_fee_notice": {
+    "status": "pending_local_order_verification",
+    "note": "2026-12-10 第三方实单（one-less-reel）显示：满足经济型条件的单面小板订单切换标准型时，官网可能额外计收动态「差价费」（实测约 ¥200.53），导致标准型实付高于经济型约 ¥100。因此本引擎默认启用经济型优先策略，未提供官网实单差额或未被工艺强制升级标准型时，禁止按纸面公式盲推单面切标准型。完成 Day-1 官网实单核价后可在此更新实测日期与触发边界。"
+  },
+  "pcb_free_coupon_2026": {
+    "allowed_copper_layers": [1, 2, 4, 6],
+    "min_side_mm": 10.0,
+    "max_side_mm": 100.0,
+    "layer_1_2": {
+      "allowed_thickness_mm": [0.8, 1.0, 1.2, 1.6],
+      "allowed_soldermask": ["green", "red", "yellow", "blue", "white", "black", "purple"],
+      "allow_mixed_color": true
+    },
+    "layer_4_6": {
+      "allowed_thickness_mm": [1.6],
+      "allowed_soldermask": ["green"],
+      "allow_mixed_color": false
+    },
+    "free_quantity": 5,
+    "allow_customer_panelize": false,
+    "allow_impedance_control": false,
+    "bga_forced_enig_max_pad_mm": 0.25,
+    "enig_free_max_area_pct": 20.0,
+    "enig_surcharge_min_area_pct": 30.0
+  },
+  "smt_economic_2026": {
+    "single_sided_only": true,
+    "min_side_mm": 10.0,
+    "allowed_thickness_mm": [0.8, 1.0, 1.2, 1.6],
+    "forbidden_packages": ["0201", "01005"],
+    "min_ic_pitch_mm": 0.35,
+    "min_bga_pitch_mm": 0.40,
+    "supported_soldermask": ["green", "black", "white", "blue", "red", "yellow", "purple"],
+    "supported_surface_finish": ["HASL", "LEAD_FREE_HASL", "OSP", "ENIG"],
+    "standard_smt_min_side_mm": 70.0
+  },
+  "hidden_surcharges_2026": {
+    "max_drill_density_per_m2": 150000,
+    "multilayer_min_trace_width_mil": 3.5,
+    "multilayer_fine_trace_surcharge_pct": 20,
+    "multilayer_surcharge_layers": [4, 6, 8],
+    "enig_area_surcharge_pct_threshold": 30.0
+  },
+  "smt_rates_cn_fen": {
+    "version": "2026-cn-v3.0",
+    "eco_start": 5000,
+    "std_start": 20000,
+    "eco_extended": 2000,
+    "std_per_type": 800,
+    "eco_discounted": 500,
+    "std_discounted": 500
+  }
+}

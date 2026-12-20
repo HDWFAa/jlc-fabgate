@@ -1,0 +1,161 @@
+"""Unit tests for integer-fen arithmetic baseline (176,850 combinations + edge cases) and BOM ledger."""
+
+import csv
+import json
+import sys
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from jlc_fabgate.bom import load_catalog_overrides, read_bom
+from jlc_fabgate.cost import EXAMPLE, Counts, analyze_bom_cost, compare, money, parse_yuan
+
+
+class CostArithmeticBaselineTest(unittest.TestCase):
+    """Migrated from v0.1.0 baseline: verifies integer-fen exactness & 176,850 combinations."""
+
+    def test_fixed_examples(self):
+        with (ROOT / "fixtures" / "cost_cases.csv").open(encoding="utf-8") as csvfile:
+            rows = list(csv.DictReader(csvfile))
+        self.assertEqual(len(rows), 7)
+        for row in rows:
+            with self.subTest(row=row):
+                counts = Counts(*(int(row[name]) for name in ("n", "e", "k")))
+                result = compare(counts, int(row["x_fen"]) if row["x_fen"] else None)
+                for key in ("eco_fen", "std_fen", "net_fen"):
+                    self.assertEqual(getattr(result, key), int(row[key]) if row[key] else None)
+                self.assertEqual(result.result, row["result"])
+
+    def test_all_176850_combinations(self):
+        checked = 0
+        for n in range(1, 101):
+            for e in range(n + 1):
+                for k in range(e + 1):
+                    r = compare(Counts(n, e, k), 0)
+                    self.assertEqual(r.eco_fen, 5000 + 2000 * e - 1500 * k)
+                    self.assertEqual(r.std_fen, 20000 + 800 * n - 300 * k)
+                    self.assertEqual(r.threshold_fen, 2000 * e - 800 * n - 15000 - 1200 * k)
+                    if n <= 12:
+                        self.assertEqual(r.result, "eco")
+                    checked += 1
+        self.assertEqual(checked, 176850)
+
+    def test_missing_coupon(self):
+        r = compare(Counts(20, 17, None), 0)
+        self.assertIsNone(r.eco_fen)
+        self.assertIsNone(r.threshold_fen)
+        self.assertIsNone(r.net_fen)
+        self.assertEqual(r.result, "unknown")
+
+    def test_no_extended(self):
+        self.assertEqual(compare(Counts(1, 0, None), 0).eco_fen, 5000)
+
+    def test_negative_extra(self):
+        self.assertEqual(compare(Counts(12, 12, 0), -601).net_fen, 1)
+
+    def test_unlimited_no_800_cap(self):
+        self.assertEqual(compare(Counts(120, 10, 0)).std_fen, 116000)
+
+    def test_reject_bad_counts(self):
+        for args in [
+            (0, 0, 0),
+            (2, -1, 0),
+            (2, 3, 0),
+            (1, 1, 2),
+            (1, 0, -1),
+            (True, 1, 1),
+            (3, 1.2, 0),
+            (1, 1, False),
+        ]:
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                Counts(*args)
+
+    def test_rate_override(self):
+        rates = replace(EXAMPLE, version="test", std_discounted=400)
+        self.assertEqual(compare(Counts(20, 17, 2), 0, rates).net_fen, 800)
+        with self.assertRaises(ValueError):
+            replace(EXAMPLE, std_start=-1)
+
+    def test_exact_money(self):
+        for value in ("29.999", "NaN", "1e2", "", "0.1.0"):
+            with self.assertRaises(ValueError):
+                parse_yuan(value)
+        self.assertEqual(parse_yuan("-0.01"), -1)
+        self.assertEqual(parse_yuan("0.1"), 10)
+        self.assertEqual(money(-1), "-0.01 元")
+        self.assertEqual(money(None), "未知")
+        with self.assertRaises(ValueError):
+            compare(Counts(1, 1, 0), 1.5)
+
+
+class BomCsvTest(unittest.TestCase):
+    def read(self, rows: str) -> Counts:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "测试 BOM.csv"
+            original = ("ref,part,fitted,library,coupon\n" + rows).encode("utf-8-sig")
+            path.write_bytes(original)
+            counts = read_bom(path)
+            self.assertEqual(original, path.read_bytes())
+            return counts
+
+    def test_dedupe_and_exclude(self):
+        rows = "R1,C1,1,extended,1\nR2,c1,1,extended,1\nR3,,0,,"
+        self.assertEqual(self.read(rows), Counts(1, 1, 1))
+
+    def test_unknown_coupon(self):
+        for marker in ("", "?"):
+            self.assertIsNone(self.read("R1,C123,1,extended," + marker).k)
+
+    def test_bom_errors(self):
+        for rows in (
+            "R1,C1,1,?,0",
+            "R1,C1,1,basic,1",
+            "D1,,0,,",
+            "C1,,1,basic,0",
+            "R1,C1,1,basic,0\nr1,C1,1,basic,0",
+            "D1,C2,1,extended,1\nD2,C2,1,extended,0",
+            "R1,C1,1,basic",
+            "R1,C1,1,basic,0,extra",
+            "R1,C1,1,extended,2",
+        ):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                self.read(rows)
+
+    def test_catalog_overrides(self):
+        with tempfile.TemporaryDirectory() as folder:
+            jp = Path(folder) / "ov.json"
+            jp.write_text(json.dumps({"c1525": "BASIC", "C60490": "extended"}), encoding="utf-8")
+            self.assertEqual(load_catalog_overrides(jp), {"C1525": "basic", "C60490": "extended"})
+            cp = Path(folder) / "ov.csv"
+            cp.write_text("lcsc,library\nC1525,basic\nC60490,extended\n", encoding="utf-8")
+            self.assertEqual(load_catalog_overrides(cp), {"C1525": "basic", "C60490": "extended"})
+
+
+class BomLedgerBehaviorTest(unittest.TestCase):
+    def test_smd_tht_dnp_split_and_diff_fee_guard(self):
+        comps = [
+            {"designator": "R1", "lcsc": "C25744", "assembly_role": "SMD", "fitted": True, "library": "basic"},
+            {"designator": "R2", "lcsc": "C60490", "assembly_role": "SMD", "fitted": True, "library": "extended"},
+            {"designator": "J1", "lcsc": "C50981", "assembly_role": "THT", "fitted": True, "library": "extended"},
+            {"designator": "R9", "lcsc": "C99999", "assembly_role": "DNP", "fitted": False, "library": "extended"},
+            {"designator": "QR1", "lcsc": None, "assembly_role": "NON_BOM", "fitted": False},
+        ]
+        res = analyze_bom_cost(comps, catalog=None)
+        self.assertEqual(res["summary"]["smd_unique_parts"], 2)
+        self.assertEqual(res["summary"]["smd_basic_parts"], 1)
+        self.assertEqual(res["summary"]["smd_extended_parts"], 1)
+        self.assertEqual(res["summary"]["tht_component_count"], 1)
+        self.assertEqual(res["summary"]["dnp_component_count"], 1)
+        self.assertEqual(res["summary"]["non_bom_excluded_count"], 1)
+        # Eco subtotal = 5000 + 2000 * 1 = 7000 fen (THT J1 excluded!)
+        self.assertEqual(res["summary"]["eco_subtotal_fen"], 7000)
+        self.assertEqual(res["summary"]["cross_tier_recommendation"], "eco_default_pending_quote")
+        self.assertIsNotNone(res["diff_fee_warning"])
+
+
+if __name__ == "__main__":
+    unittest.main()
