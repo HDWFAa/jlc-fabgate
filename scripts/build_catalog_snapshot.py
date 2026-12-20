@@ -32,6 +32,17 @@ def create_schema(conn: sqlite3.Connection) -> None:
             value TEXT NOT NULL
         );
 
+        CREATE TABLE catalog_meta (
+            source_name TEXT NOT NULL,
+            built_at TEXT NOT NULL,
+            part_count INTEGER NOT NULL,
+            basic_count INTEGER NOT NULL,
+            extended_count INTEGER NOT NULL,
+            source_sha256 TEXT NOT NULL,
+            schema_version TEXT NOT NULL,
+            disclaimer TEXT NOT NULL
+        );
+
         CREATE TABLE parts (
             lcsc TEXT PRIMARY KEY,
             mpn TEXT NOT NULL,
@@ -107,6 +118,24 @@ def build_from_seed(seed_path: Path, out_path: Path, built_at: str | None = None
             "disclaimer": str(seed.get("disclaimer", "")),
         }
         conn.executemany("INSERT INTO metadata (key, value) VALUES (?, ?)", list(meta.items()))
+        conn.execute(
+            """
+            INSERT INTO catalog_meta (
+                source_name, built_at, part_count, basic_count,
+                extended_count, source_sha256, schema_version, disclaimer
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                meta["source_name"],
+                meta["built_at"],
+                int(meta["part_count"]),
+                int(meta["basic_count"]),
+                int(meta["extended_count"]),
+                meta["source_sha256"],
+                meta["schema_version"],
+                meta["disclaimer"],
+            ),
+        )
         conn.commit()
     finally:
         conn.close()
