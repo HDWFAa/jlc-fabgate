@@ -277,9 +277,23 @@ class CatalogSnapshotTest(unittest.TestCase):
             cap_cands = cat.find_basic_rc_candidates(cap50)
             self.assertEqual([c["lcsc"] for c in cap_cands], ["C307331"])
 
-            # Tantalum cap (C7171) MUST NOT match MLCC Basic cap
-            tant = cat.get_part("C7171")
-            self.assertEqual(cat.find_basic_rc_candidates(tant), [])
+            # Tantalum caps (C7198 extended & C7171 corrected basic) MUST NOT match MLCC Basic cap
+            for tant_lcsc in ("C7198", "C7171"):
+                tant = cat.get_part(tant_lcsc)
+                self.assertEqual(tant["cap_type"], "TANTALUM")
+                self.assertEqual(cat.find_basic_rc_candidates(tant), [])
+
+            # v4.1 C.json verified CN library corrections & C9002 upgrade note
+            self.assertEqual(int(meta["part_count"]), 488)
+            self.assertEqual(int(meta["basic_count"]), 353)
+            self.assertEqual(int(meta["extended_count"]), 135)
+            self.assertEqual(cat.get_part("C82942")["library"], "extended")
+            self.assertEqual(cat.get_part("C7171")["library"], "basic")
+            self.assertEqual(cat.get_part("C7171")["mpn"], "TAJA106K016RNJ")
+            self.assertEqual(cat.get_part("C96446")["library"], "basic")
+            self.assertEqual(cat.get_part("C13585")["library"], "basic")
+            self.assertEqual(cat.get_part("C720477")["library"], "basic")
+            self.assertIn("XL2EL89CSI-111YLC-12M", cat.get_part("C9002")["description"])
 
 
 if __name__ == "__main__":

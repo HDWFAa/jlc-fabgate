@@ -100,8 +100,8 @@ class GuardrailsTest(unittest.TestCase):
                 },
                 {
                     "designator": "C_OUT",
-                    "lcsc": "C7171",
-                    "package": "CASE-B-3528",
+                    "lcsc": "C7198",
+                    "package": "CASE-B-3528-21(MM)",
                     "assembly_role": "SMD",
                     "fitted": True,
                     "pins": [
@@ -113,7 +113,7 @@ class GuardrailsTest(unittest.TestCase):
             "netlist": {
                 "3V3_LDO": [
                     {"designator": "U2", "device_name": "AMS1117-3.3", "pin_number": "2", "pin_name": "VOUT"},
-                    {"designator": "C_OUT", "device_name": "TAJB226K016RNJ", "pin_number": "1", "pin_name": "1"},
+                    {"designator": "C_OUT", "device_name": "TAJB226K010RNJ", "pin_number": "1", "pin_name": "1"},
                 ]
             },
         }
@@ -129,7 +129,7 @@ class GuardrailsTest(unittest.TestCase):
             "components": [
                 {
                     "designator": "C_HV",
-                    "lcsc": "C96446",  # 10uF 25V 0603 X5R
+                    "lcsc": "C57895",  # 2.2uF 25V 0603 X5R (extended)
                     "package": "0603",
                     "assembly_role": "SMD",
                     "fitted": True,
@@ -151,7 +151,7 @@ class GuardrailsTest(unittest.TestCase):
                 },
             ],
             "netlist": {
-                "+12V": [{"designator": "C_HV", "device_name": "CL10A106MA8NRNC", "pin_number": "1", "pin_name": "1"}],
+                "+12V": [{"designator": "C_HV", "device_name": "CL10A225KA8NNNC", "pin_number": "1", "pin_name": "1"}],
                 "NET_MYSTERY": [{"designator": "C_UNK", "device_name": "CL05B104KO5NNNC", "pin_number": "1", "pin_name": "1"}],
             },
         }

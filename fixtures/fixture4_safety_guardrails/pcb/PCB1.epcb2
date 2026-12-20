@@ -51,9 +51,9 @@
 {"type": "DOCHEAD", "ticket": 1}||{"docType": "DEVICE", "uuid": "dev-r1k-ext", "client": "fg"}|
 {"type": "META", "ticket": 1, "id": "META"}||{"title": "RC0402FR-071KL", "attributes": {"Supplier Footprint": "0402", "Add into BOM": "yes", "Supplier Part": "C60491"}}|
 {"type": "DOCHEAD", "ticket": 1}||{"docType": "DEVICE", "uuid": "dev-tant", "client": "fg"}|
-{"type": "META", "ticket": 1, "id": "META"}||{"title": "TAJB226K016RNJ", "attributes": {"Supplier Footprint": "CASE-B-3528", "Add into BOM": "yes", "Supplier Part": "C7171"}}|
+{"type": "META", "ticket": 1, "id": "META"}||{"title": "TAJB226K010RNJ", "attributes": {"Supplier Footprint": "CASE-B-3528", "Add into BOM": "yes", "Supplier Part": "C7198"}}|
 {"type": "DOCHEAD", "ticket": 1}||{"docType": "DEVICE", "uuid": "dev-c12v", "client": "fg"}|
-{"type": "META", "ticket": 1, "id": "META"}||{"title": "CL10A106MA8NRNC", "attributes": {"Supplier Footprint": "0603", "Add into BOM": "yes", "Supplier Part": "C96446"}}|
+{"type": "META", "ticket": 1, "id": "META"}||{"title": "CL10A225KA8NNNC", "attributes": {"Supplier Footprint": "0603", "Add into BOM": "yes", "Supplier Part": "C57895"}}|
 {"type": "DOCHEAD", "ticket": 100}||{"docType": "PCB", "uuid": "uuid-PCB1", "client": "fg"}|
 {"type": "CANVAS", "ticket": 1, "id": "CANVAS"}||{"originX": 0, "originY": 0, "unit": "mil"}|
 {"type": "LAYER", "ticket": 1, "id": "[\"LAYER\",1]"}||{"layerType": "TOP", "layerName": "Top Layer", "use": true}|
@@ -114,13 +114,15 @@
 {"type": "LINE", "ticket": 30, "id": "f4_12v_1"}||{"layerId": 1, "startX": 360, "startY": 380, "endX": 360, "endY": 1200, "width": 16, "netName": "+12V"}|
 {"type": "LINE", "ticket": 30, "id": "f4_12v_2"}||{"layerId": 1, "startX": 360, "startY": 1200, "endX": 430, "endY": 1200, "width": 16, "netName": "+12V"}|
 {"type": "LINE", "ticket": 30, "id": "f4_fb_1"}||{"layerId": 1, "startX": 450, "startY": 620, "endX": 430, "endY": 900, "width": 10, "netName": "BUCK_FB"}|
-{"type": "LINE", "ticket": 30, "id": "f4_3v3_1"}||{"layerId": 1, "startX": 950, "startY": 380, "endX": 1230, "endY": 380, "width": 16, "netName": "3V3_LDO"}|
-{"type": "LINE", "ticket": 30, "id": "f4_3v3_2"}||{"layerId": 1, "startX": 1230, "startY": 380, "endX": 1230, "endY": 500, "width": 16, "netName": "3V3_LDO"}|
+{"type": "LINE", "ticket": 30, "id": "f4_3v3_0"}||{"layerId": 1, "startX": 950, "startY": 380, "endX": 950, "endY": 480, "width": 16, "netName": "3V3_LDO"}|
+{"type": "LINE", "ticket": 30, "id": "f4_3v3_1"}||{"layerId": 1, "startX": 950, "startY": 480, "endX": 1230, "endY": 480, "width": 16, "netName": "3V3_LDO"}|
+{"type": "LINE", "ticket": 30, "id": "f4_3v3_2"}||{"layerId": 1, "startX": 1230, "startY": 480, "endX": 1230, "endY": 500, "width": 16, "netName": "3V3_LDO"}|
 {"type": "LINE", "ticket": 30, "id": "f4_3v3_3"}||{"layerId": 1, "startX": 1230, "startY": 500, "endX": 1230, "endY": 900, "width": 16, "netName": "3V3_LDO"}|
 {"type": "LINE", "ticket": 30, "id": "f4_3v3_4"}||{"layerId": 1, "startX": 1230, "startY": 900, "endX": 930, "endY": 900, "width": 16, "netName": "3V3_LDO"}|
 {"type": "LINE", "ticket": 30, "id": "f4_gnd_1"}||{"layerId": 1, "startX": 540, "startY": 380, "endX": 860, "endY": 380, "width": 16, "netName": "GND"}|
-{"type": "LINE", "ticket": 30, "id": "f4_gnd_2"}||{"layerId": 1, "startX": 860, "startY": 380, "endX": 860, "endY": 500, "width": 16, "netName": "GND"}|
-{"type": "LINE", "ticket": 30, "id": "f4_gnd_3"}||{"layerId": 1, "startX": 860, "startY": 500, "endX": 1270, "endY": 500, "width": 16, "netName": "GND"}|
+{"type": "LINE", "ticket": 30, "id": "f4_gnd_2"}||{"layerId": 1, "startX": 860, "startY": 380, "endX": 860, "endY": 320, "width": 16, "netName": "GND"}|
+{"type": "LINE", "ticket": 30, "id": "f4_gnd_2b"}||{"layerId": 1, "startX": 860, "startY": 320, "endX": 1270, "endY": 320, "width": 16, "netName": "GND"}|
+{"type": "LINE", "ticket": 30, "id": "f4_gnd_3"}||{"layerId": 1, "startX": 1270, "startY": 320, "endX": 1270, "endY": 500, "width": 16, "netName": "GND"}|
 {"type": "LINE", "ticket": 30, "id": "f4_gnd_4"}||{"layerId": 1, "startX": 540, "startY": 380, "endX": 540, "endY": 900, "width": 16, "netName": "GND"}|
 {"type": "LINE", "ticket": 30, "id": "f4_gnd_5"}||{"layerId": 1, "startX": 540, "startY": 900, "endX": 470, "endY": 900, "width": 16, "netName": "GND"}|
 {"type": "LINE", "ticket": 30, "id": "f4_gnd_6"}||{"layerId": 1, "startX": 470, "startY": 900, "endX": 470, "endY": 1200, "width": 16, "netName": "GND"}|
