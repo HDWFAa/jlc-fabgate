@@ -1,6 +1,6 @@
-"""Standard stdio MCP Server exposing the 5 deterministic JLC FabGate tools.
+"""Standard stdio MCP Server exposing the 6 deterministic JLC FabGate tools.
 
-Layering contract (Plan v3.0):
+Layering contract (Plan v4.0):
 - Reuses the exact same pure-stdlib core functions as `cli.py`, guaranteeing
   identical structured JSON results between CLI and MCP callers.
 - Uses the official `mcp` Python SDK when installed via `pip install -e ".[mcp]"`,
@@ -22,6 +22,7 @@ from .bom import load_catalog_overrides
 from .catalog import OfflineCatalog
 from .cost import analyze_bom_cost as _analyze_bom_cost
 from .cost import load_rates
+from .dfm import check_pcb_dfm as _check_pcb_dfm
 from .guardrails import check_safety_guardrails as _check_safety_guardrails
 from .parser import inspect_eprj3 as _inspect_eprj3
 from .rules import check_fab_gates as _check_fab_gates
@@ -31,7 +32,7 @@ MCP_PROTOCOL_VERSION = "2024-11-05"
 TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "inspect_eprj3",
-        "description": "只读解析嘉立创 EDA 专业版 .eprj3 文件夹工程，提取板框尺寸（mm）、有效铜层与空层、板厚、贴装面、SMD/THT/DNP/非BOM 拆分与基础网表。多板未指定 board_id 时提示选择。",
+        "description": "只读解析嘉立创 EDA 专业版 .eprj3 文件夹工程，提取板框尺寸（mm）、有效铜层与空层、板厚、贴装面、SMD/THT/DNP/非BOM 拆分、基础网表与 pcb_geometry 几何摘要。多板未指定 board_id 时提示选择。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -50,6 +51,19 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "project_path": {"type": "string", "description": ".eprj3 工程目录路径"},
                 "board_id": {"type": "string", "description": "可选：多板工程目标板卡"},
                 "order_config": {"type": "object", "description": "可选：下单工艺条件（soldermask_color, surface_finish, pcb_quantity, customer_panelize, factory_internal_panel, impedance_control, enig_area_pct 等）"},
+            },
+            "required": ["project_path"],
+        },
+    },
+    {
+        "name": "check_pcb_dfm",
+        "description": "执行 PCB 物理级 DFM 几何与电气连通性 4 大确定性检查：板边安全距与器件越界（DFM-01）、板框闭合性（DFM-02）、电源线宽 IPC-2221 载流温升（DFM-03）与未布线/悬空/断路核查（DFM-04）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string", "description": ".eprj3 工程目录路径"},
+                "board_id": {"type": "string", "description": "可选：多板工程目标板卡"},
+                "order_config": {"type": "object", "description": "可选：可传入 rail_currents_a、outer_copper_oz、inner_copper_oz"},
             },
             "required": ["project_path"],
         },
@@ -84,7 +98,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "audit_board",
-        "description": "一键串联只读解析、2026 工艺门禁、阻容安全护栏与 BOM 精算账本，输出结构化 JSON 或中文 Markdown 投板报告（含源工程 SHA-256 零变动校验与退出码）。",
+        "description": "一键串联只读解析、2026 工艺门禁、PCB 物理级 DFM 检查、阻容安全护栏与 BOM 精算账本，输出结构化 JSON（含机器可执行 agent_actions 修复指令）或中文 Markdown 投板报告及源工程 SHA-256 零变动校验。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -101,7 +115,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
 
 
 def dispatch_tool(name: str, arguments: dict[str, Any] | None) -> tuple[Any, bool]:
-    """Invoke one of the 5 deterministic tools and return (payload, is_error)."""
+    """Invoke one of the 6 deterministic tools and return (payload, is_error)."""
     args = arguments or {}
     if name == "inspect_eprj3":
         res = _inspect_eprj3(args["project_path"], board_id=args.get("board_id"))
@@ -112,6 +126,12 @@ def dispatch_tool(name: str, arguments: dict[str, Any] | None) -> tuple[Any, boo
         if insp.get("status") in ("error", "needs_board_selection"):
             return insp, insp.get("status") == "error"
         return _check_fab_gates(insp, order_config=args.get("order_config")), False
+
+    if name == "check_pcb_dfm":
+        insp = _inspect_eprj3(args["project_path"], board_id=args.get("board_id"))
+        if insp.get("status") in ("error", "needs_board_selection"):
+            return insp, insp.get("status") == "error"
+        return _check_pcb_dfm(insp, order_config=args.get("order_config")), False
 
     if name == "check_safety_guardrails":
         insp = _inspect_eprj3(args["project_path"], board_id=args.get("board_id"))

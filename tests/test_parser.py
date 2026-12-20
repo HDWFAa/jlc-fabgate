@@ -130,29 +130,29 @@ def _make_minimal_eprj3(
         ])
 
     lines.extend([
-        _rec({"type": "POLY", "ticket": 1, "id": "outline1"}, {"layerId": 11, "width": 10, "path": ["R", 0, 0, width_mil, height_mil, 0, 0]}),
-        _rec({"type": "LINE", "ticket": 1, "id": "tr1"}, {"layerId": 1, "startX": 0, "startY": 0, "endX": 100, "endY": 0, "width": 6, "netName": "GND"}),
-        _rec({"type": "LINE", "ticket": 1, "id": "tr2"}, {"layerId": 2, "startX": 0, "startY": 0, "endX": 100, "endY": 0, "width": 6, "netName": "GND"}),
+        _rec({"type": "POLY", "ticket": 1, "id": "outline1"}, {"layerId": 11, "width": 10, "path": ["R", 0, height_mil, width_mil, height_mil, 0, 0]}),
+        _rec({"type": "LINE", "ticket": 1, "id": "tr1"}, {"layerId": 1, "startX": 200, "startY": 200, "endX": 400, "endY": 200, "width": 12, "netName": "GND"}),
+        _rec({"type": "LINE", "ticket": 1, "id": "tr2"}, {"layerId": 2, "startX": 200, "startY": 300, "endX": 400, "endY": 300, "width": 12, "netName": "GND"}),
         # R1 (SMD top)
-        _rec({"type": "COMPONENT", "ticket": 1, "id": "comp-r1"}, {"layerId": 1, "x": 100, "y": 100, "angle": 0, "attrs": {}}),
+        _rec({"type": "COMPONENT", "ticket": 1, "id": "comp-r1"}, {"layerId": 1, "x": 400, "y": 400, "angle": 0, "attrs": {}}),
         _rec({"type": "ATTR", "ticket": 1, "id": "a1"}, {"parentId": "comp-r1", "key": "Designator", "value": "R1"}),
         _rec({"type": "ATTR", "ticket": 1, "id": "a2"}, {"parentId": "comp-r1", "key": "Device", "value": "dev-r1"}),
         _rec({"type": "ATTR", "ticket": 1, "id": "a3"}, {"parentId": "comp-r1", "key": "Footprint", "value": "fp-0402"}),
         _rec({"type": "PAD_NET", "ticket": 1, "id": '["PAD_NET","comp-r1","1","p1"]'}, {"padNet": "3V3"}),
         _rec({"type": "PAD_NET", "ticket": 1, "id": '["PAD_NET","comp-r1","2","p2"]'}, {"padNet": "GND"}),
         # R2 (DNP)
-        _rec({"type": "COMPONENT", "ticket": 1, "id": "comp-r2"}, {"layerId": 1, "x": 200, "y": 100, "angle": 0, "attrs": {}}),
+        _rec({"type": "COMPONENT", "ticket": 1, "id": "comp-r2"}, {"layerId": 1, "x": 600, "y": 400, "angle": 0, "attrs": {}}),
         _rec({"type": "ATTR", "ticket": 1, "id": "b1"}, {"parentId": "comp-r2", "key": "Designator", "value": "R2"}),
         _rec({"type": "ATTR", "ticket": 1, "id": "b2"}, {"parentId": "comp-r2", "key": "Device", "value": "dev-r1"}),
         _rec({"type": "ATTR", "ticket": 1, "id": "b3"}, {"parentId": "comp-r2", "key": "Footprint", "value": "fp-0402"}),
         _rec({"type": "ATTR", "ticket": 1, "id": "b4"}, {"parentId": "comp-r2", "key": "Add into BOM", "value": "no"}),
         # J1 (THT)
-        _rec({"type": "COMPONENT", "ticket": 1, "id": "comp-j1"}, {"layerId": 1, "x": 300, "y": 100, "angle": 0, "attrs": {}}),
+        _rec({"type": "COMPONENT", "ticket": 1, "id": "comp-j1"}, {"layerId": 1, "x": 800, "y": 400, "angle": 0, "attrs": {}}),
         _rec({"type": "ATTR", "ticket": 1, "id": "c1"}, {"parentId": "comp-j1", "key": "Designator", "value": "J1"}),
         _rec({"type": "ATTR", "ticket": 1, "id": "c2"}, {"parentId": "comp-j1", "key": "Device", "value": "dev-j1"}),
         _rec({"type": "ATTR", "ticket": 1, "id": "c3"}, {"parentId": "comp-j1", "key": "Footprint", "value": "fp-tht"}),
         # QR1 (NON_BOM)
-        _rec({"type": "COMPONENT", "ticket": 1, "id": "comp-qr"}, {"layerId": 1, "x": 400, "y": 100, "angle": 0, "attrs": {}}),
+        _rec({"type": "COMPONENT", "ticket": 1, "id": "comp-qr"}, {"layerId": 1, "x": 1100, "y": 400, "angle": 0, "attrs": {}}),
         _rec({"type": "ATTR", "ticket": 1, "id": "d1"}, {"parentId": "comp-qr", "key": "Designator", "value": "QR1"}),
         _rec({"type": "ATTR", "ticket": 1, "id": "d2"}, {"parentId": "comp-qr", "key": "Device", "value": "dev-qr"}),
         _rec({"type": "ATTR", "ticket": 1, "id": "d3"}, {"parentId": "comp-qr", "key": "Footprint", "value": "fp-qr"}),

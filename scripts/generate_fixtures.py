@@ -113,9 +113,21 @@ def _symbol(uuid: str, pins: list[tuple[str, str]]) -> list[str]:
     return lines
 
 
-def _comp(cid: str, des: str, dev_uuid: str, fp_uuid: str, layer: int, nets: dict[str, str], add_bom: str = "yes") -> list[str]:
+def _comp(
+    cid: str,
+    des: str,
+    dev_uuid: str,
+    fp_uuid: str,
+    layer: int,
+    nets: dict[str, str],
+    add_bom: str = "yes",
+    *,
+    x: float = 400.0,
+    y: float = 400.0,
+    angle: float = 0.0,
+) -> list[str]:
     lines = [
-        _rec({"type": "COMPONENT", "ticket": 10, "id": cid}, {"layerId": layer, "x": 100, "y": 100, "angle": 0, "attrs": {}}),
+        _rec({"type": "COMPONENT", "ticket": 10, "id": cid}, {"layerId": layer, "x": x, "y": y, "angle": angle, "attrs": {}}),
         _rec({"type": "ATTR", "ticket": 11, "id": f"{cid}_des"}, {"parentId": cid, "key": "Designator", "value": des}),
         _rec({"type": "ATTR", "ticket": 12, "id": f"{cid}_dev"}, {"parentId": cid, "key": "Device", "value": dev_uuid}),
         _rec({"type": "ATTR", "ticket": 13, "id": f"{cid}_fp"}, {"parentId": cid, "key": "Footprint", "value": fp_uuid}),
@@ -125,6 +137,20 @@ def _comp(cid: str, des: str, dev_uuid: str, fp_uuid: str, layer: int, nets: dic
     for pnum, net in nets.items():
         lines.append(_rec({"type": "PAD_NET", "ticket": 20, "id": json.dumps(["PAD_NET", cid, pnum, f"p{pnum}"])}, {"padNet": net}))
     return lines
+
+
+def _track(tid: str, layer: int, x1: float, y1: float, x2: float, y2: float, width_mil: float, net: str) -> str:
+    return _rec(
+        {"type": "LINE", "ticket": 30, "id": tid},
+        {"layerId": layer, "startX": round(x1, 4), "startY": round(y1, 4), "endX": round(x2, 4), "endY": round(y2, 4), "width": width_mil, "netName": net},
+    )
+
+
+def _via(vid: str, x: float, y: float, net: str, hole_mil: float = 12.0, diam_mil: float = 24.0) -> str:
+    return _rec(
+        {"type": "VIA", "ticket": 31, "id": vid},
+        {"layerId": 12, "netName": net, "centerX": round(x, 4), "centerY": round(y, 4), "holeDiameter": hole_mil, "viaDiameter": diam_mil},
+    )
 
 
 def _write_project(folder: Path, name: str, pcbs: dict[str, list[str]], boards: dict[str, str]) -> None:
@@ -167,16 +193,16 @@ def _std_pcb_header(uuid: str, w_mm: float, h_mm: float, layers: int = 2, canvas
         _rec({"type": "LAYER_PHYS", "ticket": 1, "id": '["LAYER_PHYS",2]'}, {"material": "COPPER", "thickness": 1.378}),
         _rec({"type": "LAYER_PHYS", "ticket": 1, "id": '["LAYER_PHYS",5]'}, {"material": "", "thickness": 0.394}),
         _rec({"type": "LAYER_PHYS", "ticket": 1, "id": '["LAYER_PHYS",6]'}, {"material": "", "thickness": 0.394}),
-        _rec({"type": "POLY", "ticket": 1, "id": "outline"}, {"layerId": 11, "width": 10, "path": ["R", 0, 0, w_mil, h_mil, 0, 0]}),
-        _rec({"type": "LINE", "ticket": 1, "id": "t1"}, {"layerId": 1, "startX": 10, "startY": 10, "endX": 200, "endY": 10, "width": 8, "netName": "GND"}),
-        _rec({"type": "LINE", "ticket": 1, "id": "t2"}, {"layerId": 2, "startX": 10, "startY": 20, "endX": 200, "endY": 20, "width": 8, "netName": "GND"}),
+        _rec({"type": "POLY", "ticket": 1, "id": "outline"}, {"layerId": 11, "width": 10, "path": ["R", 0, h_mil, w_mil, h_mil, 0, 0]}),
+        _rec({"type": "LINE", "ticket": 1, "id": "t1"}, {"layerId": 1, "startX": 200, "startY": 200, "endX": 400, "endY": 200, "width": 12, "netName": "GND"}),
+        _rec({"type": "LINE", "ticket": 1, "id": "t2"}, {"layerId": 2, "startX": 200, "startY": 300, "endX": 400, "endY": 300, "width": 12, "netName": "GND"}),
     ]
     if layers == 4:
         lines.extend([
             _rec({"type": "LAYER", "ticket": 1, "id": '["LAYER",15]'}, {"layerType": "SIGNAL", "layerName": "Inner1", "use": True}),
             _rec({"type": "LAYER", "ticket": 1, "id": '["LAYER",16]'}, {"layerType": "SIGNAL", "layerName": "Inner2", "use": True}),
-            _rec({"type": "POUR", "ticket": 1, "id": "p_in1"}, {"layerId": 15, "netName": "GND", "path": [["R", 0, 0, w_mil, h_mil, 0, 0]]}),
-            _rec({"type": "POUR", "ticket": 1, "id": "p_in2"}, {"layerId": 16, "netName": "+5V", "path": [["R", 0, 0, w_mil, h_mil, 0, 0]]}),
+            _rec({"type": "POUR", "ticket": 1, "id": "p_in1"}, {"layerId": 15, "netName": "GND", "path": [["R", 0, h_mil, w_mil, h_mil, 0, 0]]}),
+            _rec({"type": "POUR", "ticket": 1, "id": "p_in2"}, {"layerId": 16, "netName": "+5V", "path": [["R", 0, h_mil, w_mil, h_mil, 0, 0]]}),
         ])
     return lines
 
@@ -191,10 +217,17 @@ def generate_all() -> None:
         + _device("dev-c100n-bas", "CL05B104KO5NNNC", "C1525", "0402")
         + _device("dev-hdr", "HDR-1x4P", "C492403", "插件,P=2.54mm")
         + _std_pcb_header("uuid-PCB1", 50.0, 40.0, layers=2)
-        + _comp("c1", "R1", "dev-r10k-ext", "fp-0402", 1, {"1": "3V3", "2": "GPIO1"})
-        + _comp("c2", "R2", "dev-r1k-ext", "fp-0402", 1, {"1": "3V3", "2": "LED1_A"})
-        + _comp("c3", "C1", "dev-c100n-bas", "fp-0402", 1, {"1": "3V3", "2": "GND"})
-        + _comp("c4", "J1", "dev-hdr", "fp-tht", 1, {"1": "3V3", "2": "GND"})
+        + _comp("c1", "R1", "dev-r10k-ext", "fp-0402", 1, {"1": "3V3", "2": "GPIO1"}, x=400, y=500)
+        + _comp("c2", "R2", "dev-r1k-ext", "fp-0402", 1, {"1": "3V3", "2": "LED1_A"}, x=600, y=500)
+        + _comp("c3", "C1", "dev-c100n-bas", "fp-0402", 1, {"1": "3V3", "2": "GND"}, x=800, y=500)
+        + _comp("c4", "J1", "dev-hdr", "fp-tht", 1, {"1": "3V3", "2": "GND"}, x=1000, y=500)
+        # Fully route 3V3 (pad 1 of R1/R2/C1/J1) and GND (pad 2 of C1/J1) with 12 mil traces
+        + [
+            _track("f1_3v3_1", 1, 380, 500, 580, 500, 12, "3V3"),
+            _track("f1_3v3_2", 1, 580, 500, 780, 500, 12, "3V3"),
+            _track("f1_3v3_3", 1, 780, 500, 1000, 500, 12, "3V3"),
+            _track("f1_gnd_1", 1, 820, 500, 1100, 500, 12, "GND"),
+        ]
     )
     _write_project(FIXTURES / "fixture1_small_2layer", "small_board", {"PCB1": f1}, {"b1": "SmallBoard"})
 
@@ -208,14 +241,14 @@ def generate_all() -> None:
         + _device("dev-r10k-bas", "0402WGF1002TCE", "C25744", "0402")
         + _device("dev-qr", "嘉立创二维码5x5", None, "")
         + _std_pcb_header("uuid-MainBoard", 96.5, 49.5, layers=4)
-        + _comp("c1", "R1", "dev-r10k-bas", "fp-0402", 1, {"1": "3V3", "2": "GND"})
-        + _comp("c_qr", "U_QR", "dev-qr", "fp-qr", 1, {})
+        + _comp("c1", "R1", "dev-r10k-bas", "fp-0402", 1, {"1": "3V3", "2": "GND"}, x=500, y=500)
+        + _comp("c_qr", "U_QR", "dev-qr", "fp-qr", 1, {}, x=1200, y=500)
     )
     f2_sub = (
         _fp_two_pad_smd("fp-0402", "R0402")
         + _device("dev-r10k-bas", "0402WGF1002TCE", "C25744", "0402")
         + _std_pcb_header("uuid-SubBoard", 40.0, 30.0, layers=2)
-        + _comp("c1", "R1", "dev-r10k-bas", "fp-0402", 1, {"1": "3V3", "2": "GND"})
+        + _comp("c1", "R1", "dev-r10k-bas", "fp-0402", 1, {"1": "3V3", "2": "GND"}, x=500, y=500)
     )
     _write_project(
         FIXTURES / "fixture2_complex_4layer_multiboard",
@@ -233,9 +266,15 @@ def generate_all() -> None:
         + _device("dev-r0402", "0402WGF1002TCE", "C25744", "0402")
         + _device("dev-bga", "WLCSP-BGA9", "C3001172", "BGA-9")
         + _std_pcb_header("uuid-PCB1", 69.99, 50.0, layers=4)
-        + _comp("c1", "R_TINY", "dev-r0201", "fp-0201", 1, {"1": "3V3", "2": "GND"})
-        + _comp("c2", "R_BOT", "dev-r0402", "fp-0402", 2, {"1": "3V3", "2": "GND"})
-        + _comp("c3", "U_BGA", "dev-bga", "fp-bga", 1, {"A1": "3V3", "A2": "GND"})
+        + _comp("c1", "R_TINY", "dev-r0201", "fp-0201", 1, {"1": "3V3", "2": "GND"}, x=400, y=600)
+        + _comp("c2", "R_BOT", "dev-r0402", "fp-0402", 2, {"1": "3V3", "2": "GND"}, x=600, y=600)
+        + _comp("c3", "U_BGA", "dev-bga", "fp-bga", 1, {"A1": "3V3", "A2": "GND"}, x=1000, y=600)
+        # Connect 3V3 across Top (R_TINY.1=390, U_BGA.A1=1000) and Bottom (R_BOT.1=620 mirrored) via via
+        + [
+            _track("f3_3v3_t1", 1, 390, 600, 620, 600, 12, "3V3"),
+            _track("f3_3v3_t2", 1, 620, 600, 1000, 600, 12, "3V3"),
+            _via("f3_3v3_v1", 620, 600, "3V3"),
+        ]
     )
     _write_project(FIXTURES / "fixture3_fab_gate_traps", "fab_traps", {"PCB1": f3}, {"b1": "TrapBoard"})
 
@@ -254,13 +293,32 @@ def generate_all() -> None:
         + _device("dev-tant", "TAJB226K016RNJ", "C7171", "CASE-B-3528")
         + _device("dev-c12v", "CL10A106MA8NRNC", "C96446", "0603")
         + _std_pcb_header("uuid-PCB1", 60.0, 45.0, layers=2)
-        + _comp("u1", "U1", "dev-buck", "fp-sot223", 1, {"1": "+12V", "3": "GND", "4": "BUCK_FB"})
-        + _comp("u2", "U2", "dev-1117", "fp-sot223", 1, {"1": "GND", "2": "3V3_LDO", "3": "+5V"})
-        + _comp("r1", "R1", "dev-r10k-ext", "fp-0402", 1, {"1": "BUCK_FB", "2": "GND"})
-        + _comp("r2", "R2", "dev-r10k-ext", "fp-0402", 1, {"1": "3V3_LDO", "2": "GPIO_BTN"})
-        + _comp("r3", "R3", "dev-r1k-ext", "fp-0402", 1, {"1": "3V3_LDO", "2": "LED_STATUS"})
-        + _comp("c_out", "C_OUT", "dev-tant", "fp-tant", 1, {"1": "3V3_LDO", "2": "GND"})
-        + _comp("c_hv", "C_HV", "dev-c12v", "fp-0603", 1, {"1": "+12V", "2": "GND"})
+        + _comp("u1", "U1", "dev-buck", "fp-sot223", 1, {"1": "+12V", "3": "GND", "4": "BUCK_FB"}, x=450, y=500)
+        + _comp("u2", "U2", "dev-1117", "fp-sot223", 1, {"1": "GND", "2": "3V3_LDO", "3": "+5V"}, x=950, y=500)
+        + _comp("r1", "R1", "dev-r10k-ext", "fp-0402", 1, {"1": "BUCK_FB", "2": "GND"}, x=450, y=900)
+        + _comp("r2", "R2", "dev-r10k-ext", "fp-0402", 1, {"1": "3V3_LDO", "2": "GPIO_BTN"}, x=950, y=900)
+        + _comp("r3", "R3", "dev-r1k-ext", "fp-0402", 1, {"1": "3V3_LDO", "2": "LED_STATUS"}, x=1250, y=900)
+        + _comp("c_out", "C_OUT", "dev-tant", "fp-tant", 1, {"1": "3V3_LDO", "2": "GND"}, x=1250, y=500)
+        + _comp("c_hv", "C_HV", "dev-c12v", "fp-0603", 1, {"1": "+12V", "2": "GND"}, x=450, y=1200)
+        + [
+            # +12V: U1.1 (360,380) -> C_HV.1 (430,1200)
+            _track("f4_12v_1", 1, 360, 380, 360, 1200, 16, "+12V"),
+            _track("f4_12v_2", 1, 360, 1200, 430, 1200, 16, "+12V"),
+            # BUCK_FB: U1.4 (450,620) -> R1.1 (430,900)
+            _track("f4_fb_1", 1, 450, 620, 430, 900, 10, "BUCK_FB"),
+            # 3V3_LDO: U2.2 (950,380) -> C_OUT.1 (1230,500) -> R2.1 (930,900) -> R3.1 (1230,900)
+            _track("f4_3v3_1", 1, 950, 380, 1230, 380, 16, "3V3_LDO"),
+            _track("f4_3v3_2", 1, 1230, 380, 1230, 500, 16, "3V3_LDO"),
+            _track("f4_3v3_3", 1, 1230, 500, 1230, 900, 16, "3V3_LDO"),
+            _track("f4_3v3_4", 1, 1230, 900, 930, 900, 16, "3V3_LDO"),
+            # GND: U1.3 (540,380) -> U2.1 (860,380) -> C_OUT.2 (1270,500) -> R1.2 (470,900) -> C_HV.2 (470,1200)
+            _track("f4_gnd_1", 1, 540, 380, 860, 380, 16, "GND"),
+            _track("f4_gnd_2", 1, 860, 380, 860, 500, 16, "GND"),
+            _track("f4_gnd_3", 1, 860, 500, 1270, 500, 16, "GND"),
+            _track("f4_gnd_4", 1, 540, 380, 540, 900, 16, "GND"),
+            _track("f4_gnd_5", 1, 540, 900, 470, 900, 16, "GND"),
+            _track("f4_gnd_6", 1, 470, 900, 470, 1200, 16, "GND"),
+        ]
     )
     _write_project(FIXTURES / "fixture4_safety_guardrails", "guardrail_cases", {"PCB1": f4}, {"b1": "GuardrailBoard"})
 
@@ -285,14 +343,68 @@ def generate_all() -> None:
                 },
             )
         ]
-        + _comp("rfb", "R_FB", "dev-r10k-ext", "fp-0402", 1, {"1": "VFB_NODE", "2": "GND"})
-        + _comp("runk", "R_UNK", "dev-unk", "fp-0402", 1, {"1": "3V3", "2": "GND"})
+        + _comp("rfb", "R_FB", "dev-r10k-ext", "fp-0402", 1, {"1": "VFB_NODE", "2": "GND"}, x=500, y=500)
+        + _comp("runk", "R_UNK", "dev-unk", "fp-0402", 1, {"1": "3V3", "2": "GND"}, x=800, y=500)
     )
     _write_project(
         FIXTURES / "fixture5_fault_unknown_injection",
         "unknown_injection",
         {"PCB1": f5_inj},
         {"b1": "FaultBoard"},
+    )
+
+    # Fixture 6 (v4.0 Stage 7): Physical DFM geometry traps
+    # 1) Pad J1.1 bottom copper edge at 0.15 mm above y=0 (below 0.30 mm FAIL line)
+    # 2) Layer 11 outline has an open 2 mm gap on right edge (DFM-02 FAIL)
+    # 3) +5V trace only 6 mil wide with order_dfm_trap.json declaring 2.0 A (DFM-03 FAIL)
+    # 4) SIG_BROKEN has U1.1--R1.1 routed, R2.1 disconnected (DFM-04 FAIL) + NET_FLOAT single-pad (DFM-04 WARN)
+    w6_mil = round(50.0 / 0.0254, 4)
+    h6_mil = round(40.0 / 0.0254, 4)
+    gap_y_mil = round(2.0 / 0.0254, 4)
+    # J1 pad width=20 mil, height=20 mil -> half height = 10 mil (0.254 mm). Center at y = (0.15 + 0.254)/0.0254 = 15.9055 mil.
+    j1_cy_mil = round((0.15 + 0.254) / 0.0254, 4)
+    f6 = (
+        _fp_two_pad_smd("fp-0603", "R0603", pitch_mil=40.0)
+        + _device("dev-r10k-bas", "0603WAF1002T5E", "C25804", "0603")
+        + _device("dev-conn", "CONN-2P", "C5360898", "SMD")
+        + [
+            _rec({"type": "DOCHEAD", "ticket": 100}, {"docType": "PCB", "uuid": "uuid-PCB1", "client": "fg"}),
+            _rec({"type": "CANVAS", "ticket": 1, "id": "CANVAS"}, {"originX": 0, "originY": 0, "unit": "mil"}),
+            _rec({"type": "LAYER", "ticket": 1, "id": '["LAYER",1]'}, {"layerType": "TOP", "layerName": "Top Layer", "use": True}),
+            _rec({"type": "LAYER", "ticket": 1, "id": '["LAYER",2]'}, {"layerType": "BOTTOM", "layerName": "Bottom Layer", "use": True}),
+            _rec({"type": "LAYER", "ticket": 1, "id": '["LAYER",11]'}, {"layerType": "OUTLINE", "layerName": "Board Outline", "use": True}),
+            _rec({"type": "LAYER_PHYS", "ticket": 1, "id": '["LAYER_PHYS",1]'}, {"material": "COPPER", "thickness": 1.379}),
+            _rec({"type": "LAYER_PHYS", "ticket": 1, "id": '["LAYER_PHYS",361]'}, {"material": "FR4", "thickness": 59.449}),
+            _rec({"type": "LAYER_PHYS", "ticket": 1, "id": '["LAYER_PHYS",2]'}, {"material": "COPPER", "thickness": 1.378}),
+            _rec({"type": "LAYER_PHYS", "ticket": 1, "id": '["LAYER_PHYS",5]'}, {"material": "", "thickness": 0.394}),
+            _rec({"type": "LAYER_PHYS", "ticket": 1, "id": '["LAYER_PHYS",6]'}, {"material": "", "thickness": 0.394}),
+            # Open Layer 11 outline: missing 2 mm segment from (w6, 0) to (w6, gap_y_mil)
+            _rec({"type": "LINE", "ticket": 1, "id": "ol_bot"}, {"layerId": 11, "startX": 0, "startY": 0, "endX": w6_mil, "endY": 0, "width": 10}),
+            _rec({"type": "LINE", "ticket": 1, "id": "ol_right"}, {"layerId": 11, "startX": w6_mil, "startY": gap_y_mil, "endX": w6_mil, "endY": h6_mil, "width": 10}),
+            _rec({"type": "LINE", "ticket": 1, "id": "ol_top"}, {"layerId": 11, "startX": w6_mil, "startY": h6_mil, "endX": 0, "endY": h6_mil, "width": 10}),
+            _rec({"type": "LINE", "ticket": 1, "id": "ol_left"}, {"layerId": 11, "startX": 0, "startY": h6_mil, "endX": 0, "endY": 0, "width": 10}),
+        ]
+        + _comp("j1", "J1", "dev-conn", "fp-0603", 1, {"1": "+5V", "2": "GND"}, x=500, y=j1_cy_mil)
+        + _comp("u1", "U1", "dev-r10k-bas", "fp-0603", 1, {"1": "SIG_BROKEN", "2": "NET_FLOAT"}, x=500, y=600)
+        + _comp("r1", "R1", "dev-r10k-bas", "fp-0603", 1, {"1": "SIG_BROKEN", "2": "+5V"}, x=900, y=600)
+        + _comp("r2", "R2", "dev-r10k-bas", "fp-0603", 1, {"1": "SIG_BROKEN", "2": "GND"}, x=1300, y=600)
+        + [
+            # Narrow 6 mil +5V trace from J1.1 (480, j1_cy_mil) to R1.2 (920, 600)
+            _track("f6_5v_1", 1, 480, j1_cy_mil, 480, 300, 6.0, "+5V"),
+            _track("f6_5v_2", 1, 480, 300, 920, 300, 6.0, "+5V"),
+            _track("f6_5v_3", 1, 920, 300, 920, 600, 6.0, "+5V"),
+            # GND connected cleanly (12 mil)
+            _track("f6_gnd_1", 1, 520, j1_cy_mil, 1320, j1_cy_mil, 12.0, "GND"),
+            _track("f6_gnd_2", 1, 1320, j1_cy_mil, 1320, 600, 12.0, "GND"),
+            # SIG_BROKEN connects U1.1 (480, 600) to R1.1 (880, 600), leaving R2.1 (1280, 600) disconnected!
+            _track("f6_sig_1", 1, 480, 600, 880, 600, 10.0, "SIG_BROKEN"),
+        ]
+    )
+    _write_project(
+        FIXTURES / "fixture6_dfm_geometry_traps",
+        "dfm_traps",
+        {"PCB1": f6},
+        {"b1": "DfmTrapBoard"},
     )
 
     # Order JSON presets
@@ -320,6 +432,21 @@ def generate_all() -> None:
                 "pcb_quantity": 5,
                 "customer_panelize": True,
                 "enig_area_pct": 18.0,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (FIXTURES / "order_dfm_trap.json").write_text(
+        json.dumps(
+            {
+                "soldermask_color": "green",
+                "surface_finish": "HASL",
+                "pcb_quantity": 5,
+                "customer_panelize": False,
+                "rail_currents_a": {"+5V": 2.0},
             },
             ensure_ascii=False,
             indent=2,
@@ -355,4 +482,4 @@ def generate_all() -> None:
 
 if __name__ == "__main__":
     generate_all()
-    print("Generated all 5 controlled MIT fixtures under fixtures/.")
+    print("Generated all 6 controlled MIT fixtures under fixtures/.")

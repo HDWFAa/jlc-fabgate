@@ -37,9 +37,16 @@ class McpServerTest(unittest.TestCase):
         tool_names = [t["name"] for t in responses[1]["result"]["tools"]]
         self.assertEqual(
             tool_names,
-            ["inspect_eprj3", "check_fab_gates", "analyze_bom_cost", "check_safety_guardrails", "audit_board"],
+            [
+                "inspect_eprj3",
+                "check_fab_gates",
+                "check_pcb_dfm",
+                "analyze_bom_cost",
+                "check_safety_guardrails",
+                "audit_board",
+            ],
         )
-        self.assertEqual(len(TOOL_SCHEMAS), 5)
+        self.assertEqual(len(TOOL_SCHEMAS), 6)
 
     def test_cli_and_mcp_audit_output_exact_parity(self):
         with tempfile.TemporaryDirectory() as td:

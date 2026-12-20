@@ -145,7 +145,8 @@ class CatalogSnapshotTest(unittest.TestCase):
             meta = cat.metadata()
             self.assertIn("built_at", meta)
             self.assertIn("source_sha256", meta)
-            self.assertGreater(int(meta["part_count"]), 30)
+            self.assertGreaterEqual(int(meta["part_count"]), 300)
+            self.assertLess(cat.db_path.stat().st_size, 500 * 1024)
 
             # Extended YAGEO 10k 0402 1% (C60490) -> Basic UNI-ROYAL 10k 0402 1% (C25744)
             orig = cat.get_part("C60490")

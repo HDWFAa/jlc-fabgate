@@ -1,0 +1,9 @@
+{
+  "soldermask_color": "green",
+  "surface_finish": "HASL",
+  "pcb_quantity": 5,
+  "customer_panelize": false,
+  "rail_currents_a": {
+    "+5V": 2.0
+  }
+}

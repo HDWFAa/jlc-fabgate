@@ -1,4 +1,4 @@
-"""End-to-end integration tests covering all 5 controlled MIT fixtures (Plan v3.0)."""
+"""End-to-end integration tests covering all 6 controlled MIT fixtures (Plan v4.0)."""
 
 import json
 import os
@@ -106,6 +106,16 @@ class FixturesEndToEndTest(unittest.TestCase):
         self.assertIsNone(d_inj["bom_cost"]["summary"]["eco_subtotal_fen"])
         rfb = next(i for i in d_inj["guardrails"]["items"] if i["designator"] == "R_FB")
         self.assertEqual(rfb["state"], "BLOCKED")
+
+    def test_fixture6_dfm_geometry_traps(self):
+        proj = FIXTURES / "fixture6_dfm_geometry_traps"
+        h0 = compute_dir_sha256(proj)
+        proc = self.run_cli("audit", str(proj), "--order", str(FIXTURES / "order_dfm_trap.json"), "--format", "json", expected_exit=2)
+        self.assertEqual(h0, compute_dir_sha256(proj))
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["pcb_dfm"]["status"], "FAIL")
+        self.assertEqual(data["pcb_dfm"]["summary"]["fail_count"], 4)
+        self.assertTrue(any(a["priority"] == "P0_BLOCKER" and a["pillar"] == "pcb_dfm" for a in data["agent_actions"]))
 
 
 if __name__ == "__main__":

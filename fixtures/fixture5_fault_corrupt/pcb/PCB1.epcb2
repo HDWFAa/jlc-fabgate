@@ -8,7 +8,7 @@
 {"type": "LAYER_PHYS", "ticket": 1, "id": "[\"LAYER_PHYS\",2]"}||{"material": "COPPER", "thickness": 1.378}|
 {"type": "LAYER_PHYS", "ticket": 1, "id": "[\"LAYER_PHYS\",5]"}||{"material": "", "thickness": 0.394}|
 {"type": "LAYER_PHYS", "ticket": 1, "id": "[\"LAYER_PHYS\",6]"}||{"material": "", "thickness": 0.394}|
-{"type": "POLY", "ticket": 1, "id": "outline"}||{"layerId": 11, "width": 10, "path": ["R", 0, 0, 1968.5039, 1574.8031, 0, 0]}|
-{"type": "LINE", "ticket": 1, "id": "t1"}||{"layerId": 1, "startX": 10, "startY": 10, "endX": 200, "endY": 10, "width": 8, "netName": "GND"}|
-{"type": "LINE", "ticket": 1, "id": "t2"}||{"layerId": 2, "startX": 10, "startY": 20, "endX": 200, "endY": 20, "width": 8, "netName": "GND"}|
+{"type": "POLY", "ticket": 1, "id": "outline"}||{"layerId": 11, "width": 10, "path": ["R", 0, 1574.8031, 1968.5039, 1574.8031, 0, 0]}|
+{"type": "LINE", "ticket": 1, "id": "t1"}||{"layerId": 1, "startX": 200, "startY": 200, "endX": 400, "endY": 200, "width": 12, "netName": "GND"}|
+{"type": "LINE", "ticket": 1, "id": "t2"}||{"layerId": 2, "startX": 200, "startY": 300, "endX": 400, "endY": 300, "width": 12, "netName": "GND"}|
 {"type":"LINE","ticket":999,"id":"corrupt_line"}||{"layerId":1,"startX":0, TRUNCATED_JSON

@@ -339,6 +339,246 @@ def _sample_arc_points(
     return out
 
 
+def _sample_rounded_rect_points(
+    x: float, y: float, w: float, h: float, rot_deg: float = 0.0, radius: float = 0.0, corner_steps: int = 8
+) -> list[tuple[float, float]]:
+    """Sample closed boundary vertices of an EasyEDA rectangle `['R', x, y, w, h, rot, radius]`."""
+    r = max(0.0, min(abs(radius), abs(w) / 2.0, abs(h) / 2.0))
+    # EasyEDA R: (x, y) is top-left in Y-up coords, width along +x, height along -y.
+    sx = 1.0 if w >= 0 else -1.0
+    sy = 1.0 if h >= 0 else -1.0
+    aw, ah = abs(w), abs(h)
+
+    if r < 1e-6:
+        local = [(0.0, 0.0), (w, 0.0), (w, -h), (0.0, -h)]
+    else:
+        local = []
+        # Corners in clockwise order starting at top-left arc -> top-right -> bottom-right -> bottom-left.
+        corners = [
+            (r, -r, math.pi, math.pi / 2.0),          # top-left
+            (aw - r, -r, math.pi / 2.0, 0.0),         # top-right
+            (aw - r, -(ah - r), 0.0, -math.pi / 2.0), # bottom-right
+            (r, -(ah - r), -math.pi / 2.0, -math.pi), # bottom-left
+        ]
+        for cx, cy, a0, a1 in corners:
+            for k in range(corner_steps + 1):
+                a = a0 + (a1 - a0) * (k / corner_steps)
+                local.append((sx * (cx + r * math.cos(a)), sy * (cy + r * math.sin(a))))
+
+    rad = math.radians(rot_deg)
+    ca, sa = math.cos(rad), math.sin(rad)
+    return [(x + dx * ca - dy * sa, y + dx * sa + dy * ca) for dx, dy in local]
+
+
+def _segments_from_single_path(path: list[Any], *, force_close_poly: bool = False) -> list[tuple[float, float, float, float, str]]:
+    """Extract (x1, y1, x2, y2, kind) segments in mil from an EasyEDA single path array."""
+    segs: list[tuple[float, float, float, float, str]] = []
+    if not path or not isinstance(path, list):
+        return segs
+    head = path[0]
+    if head == "R" and len(path) >= 5:
+        x, y, w, h = float(path[1]), float(path[2]), float(path[3]), float(path[4])
+        rot = float(path[5]) if len(path) >= 6 and isinstance(path[5], (int, float)) else 0.0
+        radius = float(path[6]) if len(path) >= 7 and isinstance(path[6], (int, float)) else 0.0
+        pts = _sample_rounded_rect_points(x, y, w, h, rot, radius)
+        n = len(pts)
+        for i in range(n):
+            p1, p2 = pts[i], pts[(i + 1) % n]
+            if math.hypot(p2[0] - p1[0], p2[1] - p1[1]) > 1e-6:
+                segs.append((p1[0], p1[1], p2[0], p2[1], "line"))
+        return segs
+    if head == "CIRCLE" and len(path) >= 4:
+        cx, cy, r = float(path[1]), float(path[2]), abs(float(path[3]))
+        steps = 36
+        pts = [(cx + r * math.cos(2.0 * math.pi * k / steps), cy + r * math.sin(2.0 * math.pi * k / steps)) for k in range(steps)]
+        for i in range(steps):
+            p1, p2 = pts[i], pts[(i + 1) % steps]
+            segs.append((p1[0], p1[1], p2[0], p2[1], "circle"))
+        return segs
+
+    # Generic vertex stream: X Y ("L"|"ARC"|"CARC"|"C"|"Z") ...
+    i = 0
+    n = len(path)
+    mode = "L"
+    cur_pt: tuple[float, float] | None = None
+    first_pt: tuple[float, float] | None = None
+    explicit_close = force_close_poly
+    while i < n:
+        tok = path[i]
+        if isinstance(tok, str):
+            up = tok.upper()
+            if up in ("Z", "CLOSE"):
+                explicit_close = True
+            else:
+                mode = up
+            i += 1
+            continue
+        if mode in ("ARC", "CARC"):
+            if i + 2 < n and all(isinstance(path[j], (int, float)) for j in (i, i + 1, i + 2)):
+                a0, a1, a2 = float(path[i]), float(path[i + 1]), float(path[i + 2])
+                if cur_pt is not None and abs(a0) <= 360.0 and (abs(a1) > 0 or abs(a2) > 0):
+                    angle_deg, ex, ey = a0, a1, a2
+                else:
+                    ex, ey, angle_deg = a0, a1, a2
+                if cur_pt is not None and abs(angle_deg) > 1e-3:
+                    arc_pts = _sample_arc_points(cur_pt[0], cur_pt[1], ex, ey, angle_deg)
+                    for k in range(len(arc_pts) - 1):
+                        segs.append((arc_pts[k][0], arc_pts[k][1], arc_pts[k + 1][0], arc_pts[k + 1][1], "arc"))
+                    cur_pt = (ex, ey)
+                elif cur_pt is not None:
+                    segs.append((cur_pt[0], cur_pt[1], ex, ey, "line"))
+                    cur_pt = (ex, ey)
+                else:
+                    cur_pt = (ex, ey)
+                    first_pt = cur_pt
+                i += 3
+                continue
+        if i + 1 < n and isinstance(path[i], (int, float)) and isinstance(path[i + 1], (int, float)):
+            nxt = (float(path[i]), float(path[i + 1]))
+            if cur_pt is None:
+                cur_pt = nxt
+                first_pt = nxt
+            else:
+                if math.hypot(nxt[0] - cur_pt[0], nxt[1] - cur_pt[1]) > 1e-6:
+                    segs.append((cur_pt[0], cur_pt[1], nxt[0], nxt[1], "line"))
+                cur_pt = nxt
+            i += 2
+        else:
+            i += 1
+    if explicit_close and first_pt is not None and cur_pt is not None:
+        if math.hypot(first_pt[0] - cur_pt[0], first_pt[1] - cur_pt[1]) > 1e-6:
+            segs.append((cur_pt[0], cur_pt[1], first_pt[0], first_pt[1], "line"))
+    return segs
+
+
+def _extract_outline_segments_mm(active_recs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Extract Board Outline Layer (Layer 11) primitives as mm segments."""
+    out: list[dict[str, Any]] = []
+    for rec in active_recs:
+        tp = rec["type"]
+        d = rec["data"]
+        if not isinstance(d, dict):
+            continue
+        lid = _extract_layer_id(rec["id_val"], d)
+        if lid != 11:
+            continue
+        raw_segs: list[tuple[float, float, float, float, str]] = []
+        if tp == "POLY":
+            path = d.get("path")
+            force_close = bool(d.get("closed"))
+            if isinstance(path, list) and path:
+                if isinstance(path[0], list):
+                    for sub in path:
+                        if isinstance(sub, list):
+                            raw_segs.extend(_segments_from_single_path(sub, force_close_poly=force_close))
+                else:
+                    raw_segs.extend(_segments_from_single_path(path, force_close_poly=force_close))
+        elif tp == "LINE":
+            if all(isinstance(d.get(k), (int, float)) for k in ("startX", "startY", "endX", "endY")):
+                raw_segs.append((float(d["startX"]), float(d["startY"]), float(d["endX"]), float(d["endY"]), "line"))
+        elif tp in ("ARC", "CARC"):
+            if all(isinstance(d.get(k), (int, float)) for k in ("startX", "startY", "endX", "endY")):
+                ang = float(d.get("angle", 0.0) or 0.0)
+                arc_pts = _sample_arc_points(float(d["startX"]), float(d["startY"]), float(d["endX"]), float(d["endY"]), ang)
+                for k in range(len(arc_pts) - 1):
+                    raw_segs.append((arc_pts[k][0], arc_pts[k][1], arc_pts[k + 1][0], arc_pts[k + 1][1], "arc"))
+        for x1, y1, x2, y2, kind in raw_segs:
+            if math.hypot(x2 - x1, y2 - y1) > 1e-6:
+                out.append(
+                    {
+                        "x1_mm": round(x1 * MIL_TO_MM, 5),
+                        "y1_mm": round(y1 * MIL_TO_MM, 5),
+                        "x2_mm": round(x2 * MIL_TO_MM, 5),
+                        "y2_mm": round(y2 * MIL_TO_MM, 5),
+                        "kind": kind,
+                    }
+                )
+    return out
+
+
+def _transform_pad_geometry(
+    designator: str,
+    comp_data: dict[str, Any],
+    comp_layer_id: int | None,
+    pad: dict[str, Any],
+    net_name: str,
+) -> dict[str, Any] | None:
+    """Compute world-space pad center, rotated dimensions, and AABB in mm."""
+    comp_x = comp_data.get("x")
+    comp_y = comp_data.get("y")
+    if not isinstance(comp_x, (int, float)) or not isinstance(comp_y, (int, float)):
+        return None
+    comp_angle = float(comp_data.get("angle") or 0.0)
+    lx = float(pad.get("centerX") or 0.0) + float(pad.get("padOffsetX") or 0.0)
+    ly = float(pad.get("centerY") or 0.0) + float(pad.get("padOffsetY") or 0.0)
+
+    pad_layer = pad.get("layerId")
+    hole = pad.get("hole")
+    has_hole = False
+    if isinstance(hole, dict):
+        has_hole = float(hole.get("width") or 0) > 0 or float(hole.get("height") or 0) > 0
+    elif isinstance(hole, list) and len(hole) >= 2:
+        try:
+            has_hole = float(hole[1]) > 0
+        except (TypeError, ValueError):
+            has_hole = False
+    is_tht = pad_layer == 12 or has_hole
+
+    # Bottom-side SMD placement mirrors local X around component origin.
+    if comp_layer_id == 2 and not is_tht:
+        lx = -lx
+        effective_layer = 2
+    elif is_tht:
+        effective_layer = 12
+    else:
+        effective_layer = 1 if comp_layer_id != 2 else 2
+
+    ang_rad = math.radians(comp_angle)
+    ca, sa = math.cos(ang_rad), math.sin(ang_rad)
+    wx_mil = float(comp_x) + lx * ca - ly * sa
+    wy_mil = float(comp_y) + lx * sa + ly * ca
+
+    dp = pad.get("defaultPad") if isinstance(pad.get("defaultPad"), dict) else {}
+    ptype = str(dp.get("padType") or "RECT").upper()
+    pw_mil = abs(float(dp.get("width") or 0.0))
+    ph_mil = abs(float(dp.get("height") or 0.0))
+    pad_rot = comp_angle + float(pad.get("padAngle") or 0.0) + float(pad.get("relativeAngle") or 0.0)
+    if comp_layer_id == 2 and not is_tht:
+        pad_rot = comp_angle - float(pad.get("padAngle") or 0.0) - float(pad.get("relativeAngle") or 0.0)
+
+    prad = math.radians(pad_rot)
+    pca, psa = abs(math.cos(prad)), abs(math.sin(prad))
+    hx_mil = (pw_mil / 2.0) * pca + (ph_mil / 2.0) * psa
+    hy_mil = (pw_mil / 2.0) * psa + (ph_mil / 2.0) * pca
+
+    cx_mm = wx_mil * MIL_TO_MM
+    cy_mm = wy_mil * MIL_TO_MM
+    hx_mm = hx_mil * MIL_TO_MM
+    hy_mm = hy_mil * MIL_TO_MM
+    pnum = str(pad.get("num") or "").strip()
+
+    is_circle = ptype in ("ELLIPSE", "CIRCLE", "ROUND") and abs(pw_mil - ph_mil) <= 1e-3 and pw_mil > 0
+    return {
+        "designator": designator,
+        "pad_num": pnum,
+        "pin_id": f"{designator}.{pnum}" if pnum else designator,
+        "net": net_name,
+        "layer_id": effective_layer,
+        "is_tht": is_tht,
+        "shape": "circle" if is_circle else "rect",
+        "cx_mm": round(cx_mm, 5),
+        "cy_mm": round(cy_mm, 5),
+        "width_mm": round(pw_mil * MIL_TO_MM, 5),
+        "height_mm": round(ph_mil * MIL_TO_MM, 5),
+        "rot_deg": round(pad_rot % 360.0, 3),
+        "radius_mm": round((pw_mil / 2.0) * MIL_TO_MM, 5) if is_circle else None,
+        "min_x_mm": round(cx_mm - hx_mm, 5),
+        "min_y_mm": round(cy_mm - hy_mm, 5),
+        "max_x_mm": round(cx_mm + hx_mm, 5),
+        "max_y_mm": round(cy_mm + hy_mm, 5),
+    }
+
+
 def _extract_outline_bbox_mm(active_recs: list[dict[str, Any]]) -> tuple[float | None, float | None, str]:
     """Compute board outline width & height in mm from layer 11 primitives."""
     pts: list[tuple[float, float]] = []
@@ -913,8 +1153,9 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
                     f"CANVAS.unit 值 '{canvas_unit}' 不符合小写规范（合法值：mil / mm / inch），已标记待确认"
                 )
 
-    # 2. Board outline dimensions.
+    # 2. Board outline dimensions & raw outline segments (mm) for DFM engine.
     width_mm, height_mm, outline_source = _extract_outline_bbox_mm(active_recs)
+    outline_segments = _extract_outline_segments_mm(active_recs)
     if width_mm is None or height_mm is None:
         warnings.append("未能从 Board Outline Layer (Layer 11) 提取闭合板框尺寸")
 
@@ -934,10 +1175,13 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
         if is_copper and in_use:
             declared_copper[lid] = {"layer_id": lid, "layer_type": ltype, "layer_name": lname, "primitive_count": 0}
 
-    # Count copper activity & collect trace width / via drills.
+    # Count copper activity & collect trace width / via drills / DFM geometry.
     min_trace_width_mil: float | None = None
     via_count = 0
     panelize_on = False
+    via_geometries: list[dict[str, Any]] = []
+    tracks_by_net: dict[str, list[dict[str, Any]]] = {}
+    pours_by_net: dict[str, list[dict[str, Any]]] = {}
 
     for rec in active_recs:
         tp = rec["type"]
@@ -949,6 +1193,21 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
             continue
         if tp == "VIA":
             via_count += 1
+            vx = d.get("centerX")
+            vy = d.get("centerY")
+            if isinstance(vx, (int, float)) and isinstance(vy, (int, float)):
+                hole_d_mil = float(d.get("holeDiameter") or 0.0)
+                outer_d_mil = float(d.get("viaDiameter") or hole_d_mil or 0.0)
+                via_geometries.append(
+                    {
+                        "id": rec["id"],
+                        "net": str(d.get("netName") or "").strip(),
+                        "cx_mm": round(float(vx) * MIL_TO_MM, 5),
+                        "cy_mm": round(float(vy) * MIL_TO_MM, 5),
+                        "hole_diameter_mm": round(hole_d_mil * MIL_TO_MM, 5),
+                        "outer_diameter_mm": round(outer_d_mil * MIL_TO_MM, 5),
+                    }
+                )
             continue
         if tp in ("STRING", "TEXT"):
             txt = str(d.get("text") or d.get("value") or "").strip()
@@ -959,9 +1218,66 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
             declared_copper[lid]["primitive_count"] += 1
         if lid in declared_copper and tp in ("LINE", "ARC", "CARC"):
             w = d.get("width")
-            if isinstance(w, (int, float)) and w > 0:
-                if min_trace_width_mil is None or float(w) < min_trace_width_mil:
-                    min_trace_width_mil = float(w)
+            w_mil = float(w) if isinstance(w, (int, float)) and w > 0 else 0.0
+            if w_mil > 0:
+                if min_trace_width_mil is None or w_mil < min_trace_width_mil:
+                    min_trace_width_mil = w_mil
+            if all(isinstance(d.get(k), (int, float)) for k in ("startX", "startY", "endX", "endY")):
+                net_name = str(d.get("netName") or "").strip()
+                ltype = declared_copper[lid]["layer_type"]
+                if tp == "LINE":
+                    raw_t = [(float(d["startX"]), float(d["startY"]), float(d["endX"]), float(d["endY"]), "line")]
+                else:
+                    ang = float(d.get("angle", 0.0) or 0.0)
+                    arc_pts = _sample_arc_points(
+                        float(d["startX"]), float(d["startY"]), float(d["endX"]), float(d["endY"]), ang
+                    )
+                    raw_t = [
+                        (arc_pts[k][0], arc_pts[k][1], arc_pts[k + 1][0], arc_pts[k + 1][1], "arc")
+                        for k in range(len(arc_pts) - 1)
+                    ]
+                bucket = tracks_by_net.setdefault(net_name, [])
+                for x1, y1, x2, y2, kind in raw_t:
+                    bucket.append(
+                        {
+                            "layer_id": lid,
+                            "layer_type": ltype,
+                            "x1_mm": round(x1 * MIL_TO_MM, 5),
+                            "y1_mm": round(y1 * MIL_TO_MM, 5),
+                            "x2_mm": round(x2 * MIL_TO_MM, 5),
+                            "y2_mm": round(y2 * MIL_TO_MM, 5),
+                            "width_mil": round(w_mil, 4),
+                            "width_mm": round(w_mil * MIL_TO_MM, 5),
+                            "kind": kind,
+                        }
+                    )
+        elif lid in declared_copper and tp in ("POUR", "POURED"):
+            net_name = str(d.get("netName") or "").strip()
+            path = d.get("path")
+            pts: list[tuple[float, float]] = []
+            if isinstance(path, list) and path:
+                if isinstance(path[0], list):
+                    for sub in path:
+                        if isinstance(sub, list):
+                            pts.extend(_points_from_single_path(sub))
+                else:
+                    pts.extend(_points_from_single_path(path))
+            if pts:
+                xs = [p[0] * MIL_TO_MM for p in pts]
+                ys = [p[1] * MIL_TO_MM for p in pts]
+                pours_by_net.setdefault(net_name, []).append(
+                    {
+                        "layer_id": lid,
+                        "min_x_mm": round(min(xs), 5),
+                        "min_y_mm": round(min(ys), 5),
+                        "max_x_mm": round(max(xs), 5),
+                        "max_y_mm": round(max(ys), 5),
+                    }
+                )
+            elif net_name:
+                pours_by_net.setdefault(net_name, []).append(
+                    {"layer_id": lid, "min_x_mm": None, "min_y_mm": None, "max_x_mm": None, "max_y_mm": None}
+                )
 
     effective_copper = [info for info in declared_copper.values() if info["primitive_count"] > 0]
     empty_copper = [info for info in declared_copper.values() if info["primitive_count"] == 0]
@@ -997,8 +1313,9 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
                 if comp_id and pad_num and net:
                     pad_nets_by_comp.setdefault(comp_id, {})[pad_num] = net
 
-    # 6. Build component list & netlist.
+    # 6. Build component list, pad geometries & netlist.
     components: list[dict[str, Any]] = []
+    pad_geometries: list[dict[str, Any]] = []
     net_to_pins: dict[str, list[dict[str, str]]] = {}
     top_smd_count = 0
     bottom_smd_count = 0
@@ -1106,9 +1423,18 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
                     }
                 )
 
-        # Resolve pin connections.
+        # Resolve pin connections & world-space pad geometries.
         pin_name_map = sch_info.get("pin_names") or pcb_symbol_pins.get(sym_uuid) or {}
         comp_pad_nets = pad_nets_by_comp.get(cid, {})
+        if fitted:
+            comp_des = designator or cid
+            for pad in fp_info["pads"]:
+                if not isinstance(pad, dict):
+                    continue
+                pnum = str(pad.get("num") or "").strip()
+                pg = _transform_pad_geometry(comp_des, d, layer_id, pad, comp_pad_nets.get(pnum, ""))
+                if pg is not None:
+                    pad_geometries.append(pg)
         pins: list[dict[str, str]] = []
         for pnum, net_name in sorted(comp_pad_nets.items()):
             pname = pin_name_map.get(pnum, pnum)
@@ -1231,6 +1557,13 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
         },
         "components": components,
         "netlist": net_to_pins,
+        "pcb_geometry": {
+            "outline_segments": outline_segments,
+            "pad_geometries": pad_geometries,
+            "via_geometries": via_geometries,
+            "tracks_by_net": tracks_by_net,
+            "pours_by_net": pours_by_net,
+        },
         "untrusted_comments": untrusted_comments[:50],
         "parse_errors": parse_errors,
         "warnings": warnings,

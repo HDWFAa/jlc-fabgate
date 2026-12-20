@@ -1,0 +1,52 @@
+{"type": "DOCHEAD", "ticket": 1}||{"docType": "FOOTPRINT", "uuid": "fp-0603", "client": "fg"}|
+{"type": "META", "ticket": 1, "id": "META"}||{"title": "R0603"}|
+{"type": "PAD", "ticket": 1, "id": "p1"}||{"layerId": 1, "num": "1", "centerX": -20.0, "centerY": 0, "hole": null, "defaultPad": {"padType": "RECT", "width": 20, "height": 20}}|
+{"type": "PAD", "ticket": 2, "id": "p2"}||{"layerId": 1, "num": "2", "centerX": 20.0, "centerY": 0, "hole": null, "defaultPad": {"padType": "RECT", "width": 20, "height": 20}}|
+{"type": "DOCHEAD", "ticket": 1}||{"docType": "DEVICE", "uuid": "dev-r10k-bas", "client": "fg"}|
+{"type": "META", "ticket": 1, "id": "META"}||{"title": "0603WAF1002T5E", "attributes": {"Supplier Footprint": "0603", "Add into BOM": "yes", "Supplier Part": "C25804"}}|
+{"type": "DOCHEAD", "ticket": 1}||{"docType": "DEVICE", "uuid": "dev-conn", "client": "fg"}|
+{"type": "META", "ticket": 1, "id": "META"}||{"title": "CONN-2P", "attributes": {"Supplier Footprint": "SMD", "Add into BOM": "yes", "Supplier Part": "C5360898"}}|
+{"type": "DOCHEAD", "ticket": 100}||{"docType": "PCB", "uuid": "uuid-PCB1", "client": "fg"}|
+{"type": "CANVAS", "ticket": 1, "id": "CANVAS"}||{"originX": 0, "originY": 0, "unit": "mil"}|
+{"type": "LAYER", "ticket": 1, "id": "[\"LAYER\",1]"}||{"layerType": "TOP", "layerName": "Top Layer", "use": true}|
+{"type": "LAYER", "ticket": 1, "id": "[\"LAYER\",2]"}||{"layerType": "BOTTOM", "layerName": "Bottom Layer", "use": true}|
+{"type": "LAYER", "ticket": 1, "id": "[\"LAYER\",11]"}||{"layerType": "OUTLINE", "layerName": "Board Outline", "use": true}|
+{"type": "LAYER_PHYS", "ticket": 1, "id": "[\"LAYER_PHYS\",1]"}||{"material": "COPPER", "thickness": 1.379}|
+{"type": "LAYER_PHYS", "ticket": 1, "id": "[\"LAYER_PHYS\",361]"}||{"material": "FR4", "thickness": 59.449}|
+{"type": "LAYER_PHYS", "ticket": 1, "id": "[\"LAYER_PHYS\",2]"}||{"material": "COPPER", "thickness": 1.378}|
+{"type": "LAYER_PHYS", "ticket": 1, "id": "[\"LAYER_PHYS\",5]"}||{"material": "", "thickness": 0.394}|
+{"type": "LAYER_PHYS", "ticket": 1, "id": "[\"LAYER_PHYS\",6]"}||{"material": "", "thickness": 0.394}|
+{"type": "LINE", "ticket": 1, "id": "ol_bot"}||{"layerId": 11, "startX": 0, "startY": 0, "endX": 1968.5039, "endY": 0, "width": 10}|
+{"type": "LINE", "ticket": 1, "id": "ol_right"}||{"layerId": 11, "startX": 1968.5039, "startY": 78.7402, "endX": 1968.5039, "endY": 1574.8031, "width": 10}|
+{"type": "LINE", "ticket": 1, "id": "ol_top"}||{"layerId": 11, "startX": 1968.5039, "startY": 1574.8031, "endX": 0, "endY": 1574.8031, "width": 10}|
+{"type": "LINE", "ticket": 1, "id": "ol_left"}||{"layerId": 11, "startX": 0, "startY": 1574.8031, "endX": 0, "endY": 0, "width": 10}|
+{"type": "COMPONENT", "ticket": 10, "id": "j1"}||{"layerId": 1, "x": 500, "y": 15.9055, "angle": 0.0, "attrs": {}}|
+{"type": "ATTR", "ticket": 11, "id": "j1_des"}||{"parentId": "j1", "key": "Designator", "value": "J1"}|
+{"type": "ATTR", "ticket": 12, "id": "j1_dev"}||{"parentId": "j1", "key": "Device", "value": "dev-conn"}|
+{"type": "ATTR", "ticket": 13, "id": "j1_fp"}||{"parentId": "j1", "key": "Footprint", "value": "fp-0603"}|
+{"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"j1\", \"1\", \"p1\"]"}||{"padNet": "+5V"}|
+{"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"j1\", \"2\", \"p2\"]"}||{"padNet": "GND"}|
+{"type": "COMPONENT", "ticket": 10, "id": "u1"}||{"layerId": 1, "x": 500, "y": 600, "angle": 0.0, "attrs": {}}|
+{"type": "ATTR", "ticket": 11, "id": "u1_des"}||{"parentId": "u1", "key": "Designator", "value": "U1"}|
+{"type": "ATTR", "ticket": 12, "id": "u1_dev"}||{"parentId": "u1", "key": "Device", "value": "dev-r10k-bas"}|
+{"type": "ATTR", "ticket": 13, "id": "u1_fp"}||{"parentId": "u1", "key": "Footprint", "value": "fp-0603"}|
+{"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"u1\", \"1\", \"p1\"]"}||{"padNet": "SIG_BROKEN"}|
+{"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"u1\", \"2\", \"p2\"]"}||{"padNet": "NET_FLOAT"}|
+{"type": "COMPONENT", "ticket": 10, "id": "r1"}||{"layerId": 1, "x": 900, "y": 600, "angle": 0.0, "attrs": {}}|
+{"type": "ATTR", "ticket": 11, "id": "r1_des"}||{"parentId": "r1", "key": "Designator", "value": "R1"}|
+{"type": "ATTR", "ticket": 12, "id": "r1_dev"}||{"parentId": "r1", "key": "Device", "value": "dev-r10k-bas"}|
+{"type": "ATTR", "ticket": 13, "id": "r1_fp"}||{"parentId": "r1", "key": "Footprint", "value": "fp-0603"}|
+{"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"r1\", \"1\", \"p1\"]"}||{"padNet": "SIG_BROKEN"}|
+{"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"r1\", \"2\", \"p2\"]"}||{"padNet": "+5V"}|
+{"type": "COMPONENT", "ticket": 10, "id": "r2"}||{"layerId": 1, "x": 1300, "y": 600, "angle": 0.0, "attrs": {}}|
+{"type": "ATTR", "ticket": 11, "id": "r2_des"}||{"parentId": "r2", "key": "Designator", "value": "R2"}|
+{"type": "ATTR", "ticket": 12, "id": "r2_dev"}||{"parentId": "r2", "key": "Device", "value": "dev-r10k-bas"}|
+{"type": "ATTR", "ticket": 13, "id": "r2_fp"}||{"parentId": "r2", "key": "Footprint", "value": "fp-0603"}|
+{"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"r2\", \"1\", \"p1\"]"}||{"padNet": "SIG_BROKEN"}|
+{"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"r2\", \"2\", \"p2\"]"}||{"padNet": "GND"}|
+{"type": "LINE", "ticket": 30, "id": "f6_5v_1"}||{"layerId": 1, "startX": 480, "startY": 15.9055, "endX": 480, "endY": 300, "width": 6.0, "netName": "+5V"}|
+{"type": "LINE", "ticket": 30, "id": "f6_5v_2"}||{"layerId": 1, "startX": 480, "startY": 300, "endX": 920, "endY": 300, "width": 6.0, "netName": "+5V"}|
+{"type": "LINE", "ticket": 30, "id": "f6_5v_3"}||{"layerId": 1, "startX": 920, "startY": 300, "endX": 920, "endY": 600, "width": 6.0, "netName": "+5V"}|
+{"type": "LINE", "ticket": 30, "id": "f6_gnd_1"}||{"layerId": 1, "startX": 520, "startY": 15.9055, "endX": 1320, "endY": 15.9055, "width": 12.0, "netName": "GND"}|
+{"type": "LINE", "ticket": 30, "id": "f6_gnd_2"}||{"layerId": 1, "startX": 1320, "startY": 15.9055, "endX": 1320, "endY": 600, "width": 12.0, "netName": "GND"}|
+{"type": "LINE", "ticket": 30, "id": "f6_sig_1"}||{"layerId": 1, "startX": 480, "startY": 600, "endX": 880, "endY": 600, "width": 10.0, "netName": "SIG_BROKEN"}|

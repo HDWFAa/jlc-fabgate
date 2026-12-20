@@ -15,6 +15,7 @@ from .audit import audit_board, render_audit_markdown
 from .bom import load_catalog_overrides, read_bom
 from .catalog import OfflineCatalog
 from .cost import Counts, analyze_bom_cost, compare, load_rates, money, parse_yuan
+from .dfm import check_pcb_dfm
 from .guardrails import check_safety_guardrails
 from .parser import inspect_eprj3
 from .rules import check_fab_gates
@@ -66,6 +67,22 @@ def _cmd_fab_gates(args: argparse.Namespace) -> int:
         or res["economic_smt_2026"]["status"] == "needs_review"
         or insp["status"] == "warning"
     ):
+        return EXIT_UNKNOWN
+    return EXIT_OK
+
+
+def _cmd_dfm(args: argparse.Namespace) -> int:
+    order = _load_order_json(args.order)
+    insp = inspect_eprj3(args.project, board_id=args.board)
+    if insp["status"] == "error":
+        _print_json(insp)
+        return EXIT_ERROR
+    if insp["status"] == "needs_board_selection":
+        _print_json(insp)
+        return EXIT_UNKNOWN
+    res = check_pcb_dfm(insp, order_config=order)
+    _print_json(res)
+    if res["status"] == "FAIL" or insp["status"] == "warning":
         return EXIT_UNKNOWN
     return EXIT_OK
 
@@ -175,6 +192,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_fg.add_argument("--order", type=Path, help="订单条件 JSON 文件")
     p_fg.set_defaults(func=_cmd_fab_gates)
 
+    p_dfm = sub.add_parser("dfm", help="PCB 物理级 DFM 几何与连通性检查（对应 check_pcb_dfm）")
+    p_dfm.add_argument("project", type=Path, help=".eprj3 工程目录")
+    p_dfm.add_argument("--board", help="多板工程指定板卡")
+    p_dfm.add_argument("--order", type=Path, help="订单条件 JSON 文件（可含 rail_currents_a）")
+    p_dfm.set_defaults(func=_cmd_dfm)
+
     p_bc = sub.add_parser("bom-cost", help="离线库 BOM 成本精算与跨档比较（对应 analyze_bom_cost）")
     p_bc.add_argument("project", nargs="?", type=Path, help=".eprj3 工程目录（可选，或用 --bom / --counts）")
     p_bc.add_argument("--board", help="多板工程指定板卡")
@@ -194,7 +217,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gr.add_argument("--override", type=Path, help="自定义国内库校准 CSV/JSON")
     p_gr.set_defaults(func=_cmd_guardrails)
 
-    p_au = sub.add_parser("audit", help="一键执行完整 4 步投板闸门审计（对应 audit_board）")
+    p_au = sub.add_parser("audit", help="一键执行完整 5 步投板闸门审计并输出 agent_actions（对应 audit_board）")
     p_au.add_argument("project", type=Path, help=".eprj3 工程目录")
     p_au.add_argument("--board", help="多板工程指定板卡")
     p_au.add_argument("--order", type=Path, help="订单条件 JSON 文件")

@@ -1,0 +1,33 @@
+{
+  "name": "dfm_traps",
+  "format": "folder",
+  "profile": {
+    "boards": {
+      "b1": {
+        "uuid": "b1",
+        "title": "DfmTrapBoard"
+      }
+    },
+    "pcbs": {
+      "uuid-PCB1": {
+        "uuid": "uuid-PCB1",
+        "title": "PCB1",
+        "board": "b1"
+      }
+    },
+    "schematics": {
+      "sch-1": {
+        "uuid": "sch-1",
+        "name": "Schematic1",
+        "board": "b1"
+      }
+    },
+    "sheets": {
+      "sheet-1": {
+        "uuid": "sheet-1",
+        "title": "P1",
+        "schematic_uuid": "sch-1"
+      }
+    }
+  }
+}
