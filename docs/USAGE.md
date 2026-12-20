@@ -1,0 +1,349 @@
+# JLC FabGate 零基础使用教程与参数手册
+
+本文面向第一次接触 **JLC FabGate**（嘉立创投板闸门）的用户，包含从零开始的完整入门流程、真实命令行输出示例、`order.json` 与 `my_overrides.csv` 字段说明，以及常见报错排错 FAQ。
+
+---
+
+## 一、零基础新手入门流程（5 分钟跑通）
+
+> **说明**：核心功能为 100% 离线只读解析，**不会修改你的 `.eprj3` 工程文件**，也不需要联网或注册账号。
+
+### 第 1 步：确认已安装 Python 3.12+
+
+打开终端（Windows 打开 **PowerShell**；macOS / Linux 打开 **终端 Terminal**），输入：
+
+```powershell
+# Windows PowerShell
+python --version
+
+# macOS / Linux
+python3 --version
+```
+
+看到 `Python 3.12.x` 或更高版本即可。如果提示“找不到命令”，请先到 [python.org](https://www.python.org/downloads/) 下载安装（Windows 安装时务必勾选 **Add python.exe to PATH**）。
+
+### 第 2 步：下载仓库并进入目录
+
+```powershell
+git clone https://github.com/HDWFAa/jlc-fabgate.git
+cd jlc-fabgate
+```
+
+### 第 3 步：一键安装命令行工具（推荐）
+
+```powershell
+# 安装为可编辑包（零第三方依赖，瞬间完成）
+pip install -e .
+
+# 验证安装成功
+jlc-fabgate --version
+```
+
+> **不想执行 `pip install`？** 也可以直接用 `PYTHONPATH` 运行，见文末 FAQ 的免安装命令。
+
+### 第 4 步：跑通第一块内置示例板（确认环境正常）
+
+先用仓库自带的测试夹具 `fixture1_small_2layer` 体验一次完整体检：
+
+```powershell
+jlc-fabgate audit fixtures/fixture1_small_2layer --order fixtures/order_eco.json --format md
+```
+
+如果终端打印出中文 Markdown 体检报告、且最后显示退出码 `0`，说明工具已经完全就绪。
+
+### 第 5 步：检查你自己的嘉立创 EDA 专业版 `.eprj3` 工程
+
+1. 在嘉立创 EDA 专业版中保存工程，找到工程**文件夹路径**。
+   - Windows 默认路径通常在：`C:\Users\<用户名>\Documents\LCEDA-Pro\projects\<你的工程名>`
+   - **提示**：传**工程文件夹路径**或里面的 `.eprj3` 文件路径都可以，工具会自动定位。
+2. 运行一键体检（路径有空格或中文时，务必用英文双引号括起来）：
+
+```powershell
+# 先用默认参数跑一次（假设：绿油、有铅喷锡、5 片、不拼板）
+jlc-fabgate audit "C:\Users\你的用户名\Documents\LCEDA-Pro\projects\你的工程名" --format md
+
+# 如果需要指定工艺条件（如 4 层绿油、沉金、拼板等），加上 --order 参数
+jlc-fabgate audit "C:\你的用户名\Documents\LCEDA-Pro\projects\你的工程名" --order my_order.json --format md
+
+# 需要给脚本/CI 读取时，输出 JSON 格式
+jlc-fabgate audit "C:\你的用户名\Documents\LCEDA-Pro\projects\你的工程名" --format json
+```
+
+3. **遇到多板工程怎么办？**
+   如果工程里有多个 PCB，不传 `--board` 时工具会安全暂停（退出码 `2`）并列出所有可选板卡（`available_boards`）。把其中你想检查的 `board_id`、`pcb_title`（如 `PCB1`）或 `pcb_uuid` 传给 `--board` 即可：
+
+```powershell
+jlc-fabgate audit "你的多板工程路径" --board PCB1 --format md
+```
+
+4. **想要离线核对 BOM 扩展料？**
+   离线库快照暂未收录的料号会被安全标记为“未知”（退出码 `2`），**不会误按 0 元估算**。你可以按第四节说明写一个 `my_overrides.csv` 传入 `--override my_overrides.csv`，即可算出完整账本。
+
+---
+
+## 二、真实命令行输出示例
+
+以下均为本仓库实测的真实 CLI 输出（可直接运行对应命令复现）：
+
+### 示例 1：全部通过 + 可安全换料省钱（退出码 `0`）
+
+命令：
+```powershell
+jlc-fabgate audit fixtures/fixture1_small_2layer --order fixtures/order_eco.json --format md
+```
+
+真实输出：
+```markdown
+# JLC FabGate（嘉立创投板闸门）离线体检报告
+
+> 规则版本：`2026-cn-v3.0`（核验日 2026-12-20） · 离线库快照：`2026-12-20`（SHA-256 前 12 位 `ee43932cb288`） · 源工程只读 SHA-256 零变动：`通过`
+> 免责口径：规则参数基于 2026 年嘉立创国内公开制造规范与 2026-12 实单核验口径整理；实际下单请以嘉立创下单页实时计价与审核结果为准。
+
+## 一、工程只读解析摘要
+- **工程 / 板卡**：`small_board` / `SmallBoard`（`pcb/PCB1.epcb2`）
+- **板框尺寸与板厚**：`50.0 × 40.0 mm`，板厚 `1.6 mm`（layer_phys_mil_to_mm）
+- **有效铜层**：声明 `2` 层 / 实际有铜 `2` 层
+- **贴装与物料拆分**：贴装面 `top`（Top SMD 3 / Bottom SMD 0），共 SMD `3` 颗、THT 插件 `1` 颗、DNP 不贴 `0` 颗、非 BOM 图元 `0` 个
+
+## 二、2026 工艺门禁与免费打样券判定
+- **产线可行性**：可生产（建议 SMT 产线：`economic`）
+- **2026 PCB 免费打样券**：**通过**
+- **2026 经济型 SMT 准入**：**通过**
+- **【小板 70×70 边界提示】当前板框 50.0 × 40.0 mm 小于标准型 SMT 最小边长 70 mm。当前满足经济型 SMT 无需拼板；若后续改为双面贴片或特殊工艺被迫升级标准型并采用客户拼板，将同步失去免费打样券资格。**
+
+## 三、离线库 BOM 成本精算账本（整数分口径）
+- **SMD 计费料号去重统计**：总计 `3` 种（基础库 `1` 种 / 扩展库 `2` 种 / 未知 `0` 种）
+- **已排除项**：THT 插件 `1` 颗（不计入 ¥20 SMT 换料费）、DNP `0` 颗、非 BOM 图元 `0` 个
+- **经济型起步 + 换料小计**：`90.00 元`
+- **安全全消除换料降本**：可完全消除 `2` 种扩展料，立省 `40.00 元` → 优化后小计 `50.00 元`
+- **官网「差价费」防误导提醒**：单面且满足经济型 SMT 准入时，嘉立创官网可能对标准型订单叠加动态「差价费」（2026-12 实测单面小板叠加约 ¥200.53，导致标准型固定更贵约 ¥100）。在未录入官网实单差额（std_minus_eco_other_fen / std_diff_fee_fen）前，严禁按纸面公式盲切标准型；请优先采用经济型内部基础库平替降本。
+
+## 四、阻容级确定性电气安全护栏
+- **评估阻容总数**：`3` 颗 · 硬锁禁止（BLOCKED）`0` · 人工复核（NEEDS_REVIEW）`0` · 安全候选（CANDIDATE）`2` · 部分替换零收益拦截组 `0`
+
+| 扩展料号 | 位号列表 | 全消除结论 | 可省换料费 | 推荐基础库平替 | 说明 |
+| --- | --- | --- | --- | --- | --- |
+| `C60490` | R1 | `full_elimination_safe` | 20.00 元 | `C25744` (0402WGF1002TCE) | 全板 1 处位号（R1）均通过安全护栏，整料号完全消除可省 20.00 元换料费 |
+| `C60491` | R2 | `full_elimination_safe` | 20.00 元 | `C11702` (0402WGF1001TCE) | 全板 1 处位号（R2）均通过安全护栏，整料号完全消除可省 20.00 元换料费 |
+
+---
+*退出码：`0`（0=完整通过，2=存在待确认/未知项，3=输入损坏）*
+```
+
+### 示例 2：安全护栏拦截（FB 硬锁 + 1117 低 ESR + 高压偏置 + 同料号零收益）
+
+命令：
+```powershell
+jlc-fabgate audit fixtures/fixture4_safety_guardrails --order fixtures/order_eco.json --format md
+```
+
+真实输出关键段落（完整表格含 4 组扩展料）：
+```markdown
+## 四、阻容级确定性电气安全护栏
+- **评估阻容总数**：`5` 颗 · 硬锁禁止（BLOCKED）`3` · 人工复核（NEEDS_REVIEW）`0` · 安全候选（CANDIDATE）`1` · 部分替换零收益拦截组 `1`
+
+| 扩展料号 | 位号列表 | 全消除结论 | 可省换料费 | 推荐基础库平替 | 说明 |
+| --- | --- | --- | --- | --- | --- |
+| `C60490` | R1, R2 | `partial_blocked_zero_saving` | 0.00 元 | — | 料号 C60490 的位号 R1 未通过安全护栏，其余位号部分替换无法消除原料号，换料费降幅为 ¥0，整组取消推荐 |
+| `C60491` | R3 | `full_elimination_safe` | 20.00 元 | `C11702` (0402WGF1001TCE) | 全板 1 处位号（R3）均通过安全护栏，整料号完全消除可省 20.00 元换料费 |
+| `C7171` | C_OUT | `all_blocked` | 0.00 元 | — | 料号 C7171 的位号 C_OUT 未通过安全护栏，全组锁定不可替换 |
+| `C96446` | C_HV | `all_blocked` | 0.00 元 | — | 料号 C96446 的位号 C_HV 未通过安全护栏，全组锁定不可替换 |
+
+### 护栏拦截与复核明细
+- **C_HV**（`C96446`，`BLOCKED`）：高压轨（12V）上使用小封装 Class II MLCC（0603 X5R 25V），直流偏置可能导致有效容值大幅衰减；禁止向更小封装降容，请人工核算偏置曲线与耐压余量；离线基础库中无同封装（0603）且不降级（阻/容值、精度、耐压、功率、温漂）的基础库平替料号
+- **C_OUT**（`C7171`，`BLOCKED`）：该电容挂接于 1117 稳压器输出端（{'3V3_LDO': ['U2']}），原器件为高 ESR 钽/电解电容；严禁在未确认具体厂商手册 ESR 稳定区的情况下平替为低 ESR（< 50 mΩ）贴片 MLCC，以防环路振荡；离线基础库中无同封装（CASE-B-3528）且不降级（阻/容值、精度、耐压、功率、温漂）的基础库平替料号
+- **R1**（`C60490`，`BLOCKED`）：连接至敏感功能网络 'BUCK_FB'（命中 FB），硬锁禁止自动平替；通过网络 'BUCK_FB' 直接连接至 U1 的敏感引脚 FB（命中 FB），硬锁禁止自动平替
+- **R2**（`C60490`，`ZERO_SAVING_PARTIAL_ELIMINATION`）：同扩展料号 C60490 共有 2 处位号，其中 R1 被安全护栏拦截/待复核；原料号仍需保留在飞达中，替换本位号无法减少 ¥20 换料费（净收益 ¥0），故不推荐部分替换
+```
+
+### 示例 3：工程文件损坏行精确报行号（退出码 `3`）
+
+命令：
+```powershell
+jlc-fabgate audit fixtures/fixture5_fault_corrupt --format md
+```
+
+真实输出：
+```markdown
+# JLC FabGate（嘉立创投板闸门）离线体检报告
+
+**状态：输入错误（退出码 3）**
+- 损坏记录：`pcb/PCB1.epcb2` 第 14 行 — 内层 JSON 语法损坏：Expecting property name enclosed in double quotes (列 26)
+```
+
+---
+
+## 三、`order.json`（订单配置文件）字段说明
+
+`--order` 接收一个顶层为 JSON 对象的配置文件（如 [order_eco.json](../fixtures/order_eco.json)）。**所有字段均可选**，不传 `--order` 或省略某字段时使用下表默认值。
+
+### 1. 基础下单与工艺参数（影响免费券与经济型 SMT 门禁）
+
+| 字段名 | 类型 | 默认值 | 可选值 / 说明 |
+| --- | --- | --- | --- |
+| `soldermask_color` | string | `"green"` | 阻焊色，支持中英文：`green`/`绿`/`绿油`、`red`/`红`、`blue`/`蓝`、`black`/`黑`、`white`/`白`、`yellow`/`黄`、`purple`/`紫`、`matte_black`/`哑黑` |
+| `surface_finish` | string | `"HASL"` | 表面处理：`HASL`/`有铅喷锡`、`LEAD_FREE_HASL`/`无铅喷锡`、`ENIG`/`沉金`、`OSP` |
+| `pcb_quantity` | int | `5` | 打样片数；2026 免费打样券仅限 `5` 片 |
+| `customer_panelize` | bool | 从工程读取（通常 `false`） | 是否采用**客户拼板出货**；设为 `true` 直接击穿免费券 |
+| `factory_internal_panel` | bool | `false` | 是否为**工厂内部拼板**（不击穿免费券） |
+| `impedance_control` | bool | `false` | 是否勾选阻抗控制；设为 `true` 直接击穿免费券 |
+| `enig_area_pct` | float \| null | `null` | 沉金面积占比（%）；工艺为 `ENIG` 时必填（`≤ 20` 可用券，`> 20` 失券，`> 30` 触发加价） |
+| `material` | string | `"FR-4"` | 基材类型；非 `"FR-4"` 无法使用免费券 |
+
+> **可选的工程参数覆盖字段**（仅在你想模拟“改板后结果”时使用，平时不要填）：`override_width_mm`、`override_height_mm`、`thickness_mm`、`copper_layers`、`mounting_sides`、`min_ic_pitch_mm`、`min_bga_pitch_mm`、`min_bga_pad_mm`、`drill_density_per_m2`、`min_trace_width_mil`。
+
+### 2. 电气安全护栏参数
+
+| 字段名 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `rail_voltages` | object | `{}` | 手动声明未在网络名中写明电压的电源轨（单位 V），例如 `{"VIN_RAW": 12.0, "VBAT": 16.8}`。未声明的抽象网络不会被工具猜测 |
+
+### 3. 成本精算与实单对账参数
+
+| 字段名 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `full_reel_coupon_k` | int \| null | `0` | 可用于抵扣扩展料换料费的整盘购料券数量 `K`；不确定时可填 `null`（工具会严格返回未知，不盲算） |
+| `std_diff_fee_fen` | int \| null | `null` | 嘉立创官网标准型订单动态「差价费」（**整数分**，如 `20053` 表示 ¥200.53）；也可用 `std_diff_fee_yuan` 传字符串 `"200.53"` |
+| `std_minus_eco_other_fen` | int \| null | `null` | 标准型“其他费用”减去经济型“其他费用”的差额（**整数分**，支持负数）；也可用 `std_minus_eco_other_yuan` 传字符串（如 `"-10.50"`） |
+| `actual_quote` | object | 不启用 | 可选实单对账块（含 `date`、`note`、`eco_total_fen`、`std_total_fen`、`std_diff_fee_fen`、`eco_feeder_and_start_fen`），见 [real_order_reconciliation.example.json](../fixtures/real_order_reconciliation.example.json) |
+
+### 常见场景配置示例
+
+**场景 A：常规单面经济型免费打样（参考 `fixtures/order_eco.json`）**
+
+```json
+{
+  "soldermask_color": "green",
+  "surface_finish": "HASL",
+  "pcb_quantity": 5,
+  "customer_panelize": false,
+  "impedance_control": false,
+  "full_reel_coupon_k": 0
+}
+```
+
+**场景 B：沉金板 + 声明高压电源轨 + 录入实单差价费**
+
+```json
+{
+  "soldermask_color": "green",
+  "surface_finish": "ENIG",
+  "enig_area_pct": 12.5,
+  "pcb_quantity": 5,
+  "customer_panelize": false,
+  "full_reel_coupon_k": 0,
+  "rail_voltages": {
+    "PWR_IN": 12.0,
+    "PVDD": 24.0
+  },
+  "std_diff_fee_yuan": "200.53"
+}
+```
+
+---
+
+## 四、`my_overrides.csv` / `.json`（自定义国内库校准文件）说明
+
+离线快照 `data/catalog_snapshot.sqlite` 体积精简，个别料号未收录或嘉立创国内基础库/扩展库归属发生动态变化时，你可以用 `--override` 传入自定义校准表。**`--override` 优先级高于离线快照**。
+
+### CSV 格式（推荐，Excel 也可直接编辑）
+
+- 必须包含 `lcsc` 和 `library` 两列（可附带 `note` 等备注列，程序自动忽略多余列）。
+- `lcsc`：立创商城编号（大小写不敏感，如 `C1525`）。
+- `library`：只能填写 `basic`（基础库）或 `extended`（扩展库）。
+- 文件编码建议 UTF-8（支持带 BOM 的 UTF-8，方便 Windows Excel 保存）。
+
+保存为 `my_overrides.csv`：
+
+```csv
+lcsc,library,note
+C7593,extended,NE555DR 实测为扩展库
+C72475,extended,100uF 电解贴片
+C57112,basic,10nF 0603 基础库
+C2286,basic,0603 红灯
+C2146,basic,S8050 SOT-23
+C31850,basic,22k 0603
+C22775,basic,100R 0603
+```
+
+### JSON 格式（可选）
+
+保存为 `my_overrides.json`：
+
+```json
+{
+  "C7593": "extended",
+  "C57112": "basic"
+}
+```
+
+### 使用方式
+
+```powershell
+jlc-fabgate audit "你的工程路径" --order my_order.json --override my_overrides.csv --format md
+```
+
+> **提示**：上例中的料号归属仅供演示格式，实际请以嘉立创国内 SMT 下单页实时标注为准。
+
+---
+
+## 五、常见问题与排错 FAQ
+
+### Q1：退出码 `0`、`2`、`3` 分别代表什么？怎么处理？
+
+| 退出码 | 含义 | 常见原因 | 处理方式 |
+| :---: | --- | --- | --- |
+| **`0`** | 完整确定性通过 | 工程解析成功、无未知库料号、无待复核护栏项、无损坏行 | 可直接参考报告结论（仍以官网最终下单价为准） |
+| **`2`** | 存在未知/待确认项（**非崩溃**） | ① 多板工程未指定 `--board`<br>② 有贴片料号未命中离线库快照或缺失立创编号<br>③ 沉金板未填 `enig_area_pct`<br>④ 存在 `NEEDS_REVIEW` 阻容项（如未知库料号、高压偏置、1117 输出电容）<br>⑤ `CANVAS.unit` 非法大写或缺失<br>⑥ 满足经济型且纸面上标准型看似更便宜，但缺少实单差价费数据时 | ① 加上 `--board <板卡名>`<br>② 用 `--override my_overrides.csv` 补全库归属<br>③ 在 `order.json` 补 `enig_area_pct` / `rail_voltages` / `std_diff_fee_yuan`<br>④ 人工确认报告中列出的复核项 |
+| **`3`** | 输入错误 / 工程文件损坏 | ① 路径不存在或参数拼写错误<br>② `.epcb2` / `.esch2` 某一行 JSON 损坏 | 按终端输出的**具体文件名、行号与原因**排查源文件或检查路径/参数 |
+
+### Q2：Windows 终端运行报错乱码或 `UnicodeEncodeError: 'gbk' codec can't encode...`
+
+Windows PowerShell 5.1 默认代码页可能是 GBK，运行 Python 时加上 `-X utf8` 强制使用 UTF-8 输出即可：
+
+```powershell
+python -X utf8 -m jlc_fabgate.cli audit fixtures/fixture1_small_2layer --order fixtures/order_eco.json --format md
+```
+
+如果使用 `jlc-fabgate` 命令仍出现乱码，可以先执行：
+
+```powershell
+$env:PYTHONUTF8 = "1"
+chcp 65001
+jlc-fabgate audit fixtures/fixture1_small_2layer --order fixtures/order_eco.json --format md
+```
+
+### Q3：提示 `No module named 'jlc_fabgate'` 怎么办？
+
+说明既没有执行 `pip install -e .`，也没有设置 `PYTHONPATH`。任选其一：
+
+- **方法 A（推荐）**：在仓库根目录执行 `pip install -e .`
+- **方法 B（免安装，Windows PowerShell）**：
+  ```powershell
+  $env:PYTHONPATH = "src"
+  python -X utf8 -m jlc_fabgate.cli audit fixtures/fixture1_small_2layer --order fixtures/order_eco.json --format md
+  ```
+- **方法 C（免安装，macOS / Linux）**：
+  ```bash
+  PYTHONPATH=src python3 -X utf8 -m jlc_fabgate.cli audit fixtures/fixture1_small_2layer --order fixtures/order_eco.json --format md
+  ```
+
+### Q4：没有 `.eprj3` 工程，能不能只算 BOM 换料成本？
+
+可以。`bom-cost` 子命令保留了整数分独立算账模式：
+
+```powershell
+# 方式 1：手工输入计费总料种 N、扩展料种 E、减免券 K、跨档其他费差额 X（元）
+jlc-fabgate bom-cost --counts 20 12 --coupon 0 --extra 0 --format md
+
+# 方式 2：导入规范化 CSV（表头必须为 ref,part,fitted,library,coupon）
+jlc-fabgate bom-cost --bom my_bom.csv --format json
+```
+
+### Q5：报告提示“小板 70×70 边界提示”，是不是板子不能打样？
+
+不是。小于 `70×70 mm` 的板子**只要符合经济型 SMT 条件（如单面贴片、无 0201/细间距）就完全可以正常打样和贴片**，而且不会失去免费券；这只是预警：如果以后改成双面贴片被迫升到标准型，需要自己做客户拼板时才会同时击穿免费打样券。
+
+### Q6：如何确认工具真的没有改动我的 `.eprj3` 工程？
+
+每次执行 `audit` 时，工具都会在读取前后分别计算工程目录全文件的 **SHA-256 指纹**，并在报告顶部打印 `源工程只读 SHA-256 零变动：通过`（JSON 输出字段为 `readonly_sha256_verified: true`）。

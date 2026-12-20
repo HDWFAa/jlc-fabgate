@@ -16,6 +16,8 @@
 
 ## 三分钟零依赖离线复现指南
 
+> **第一次使用？** 请先阅读完整的 **[零基础使用教程与参数手册（docs/USAGE.md）](docs/USAGE.md)**：包含从安装 Python 到体检自己 `.eprj3` 工程的分步流程、真实命令输出示例、`order.json` / `my_overrides.csv` 全部字段说明，以及退出码与 Windows 编码排错 FAQ。
+
 ### 环境要求
 - Python 3.12+（**核心内核零第三方依赖**，仅用标准库与内置 `sqlite3`；跨平台支持 Windows / macOS / Linux）
 
@@ -99,6 +101,7 @@ jlc-fabgate/
 ├── fixtures/                    # 5 类原创 MIT 受控测试夹具 + cost_cases.csv + 实单对账模板
 ├── tests/                       # unittest 全量回归测试（解析/门禁/算账/护栏/MCP/5 夹具端到端）
 ├── skills/jlc-fabgate/SKILL.md  # 跨宿主 Agent Skill（Antigravity / Claude Code / Codex）
+├── docs/USAGE.md                # 零基础入门教程、order/override 字段说明与排错 FAQ
 ├── ACCEPTANCE.md                # 四项加权量化验收表（G1–G4）
 └── AGENTS.md                    # 本地 Coding Agent 接续开发约定
 ```
