@@ -65,7 +65,10 @@ jlc-fabgate audit "C:\Users\你的用户名\Documents\LCEDA-Pro\projects\你的�
 # 如果需要指定工艺条件（如 4 层绿油、沉金、拼板等），加上 --order 参数
 jlc-fabgate audit "C:\你的用户名\Documents\LCEDA-Pro\projects\你的工程名" --order my_order.json --format md
 
-# 需要给脚本/CI 读取时，输出 JSON 格式
+# 单独运行 PCB 物理级 DFM 几何与连通性检查（退出码 0=通过/仅 WARN，2=FAIL/待确认）
+jlc-fabgate dfm fixtures/fixture6_dfm_geometry_traps --order fixtures/order_dfm_trap.json
+
+# 需要给脚本/CI 读取时，输出 JSON 格式（含 agent_actions 修复清单）
 jlc-fabgate audit "C:\你的用户名\Documents\LCEDA-Pro\projects\你的工程名" --format json
 ```
 
@@ -96,7 +99,7 @@ jlc-fabgate audit fixtures/fixture1_small_2layer --order fixtures/order_eco.json
 ```markdown
 # JLC FabGate（嘉立创投板闸门）离线体检报告
 
-> 规则版本：`2026-cn-v3.0`（核验日 2026-12-20） · 离线库快照：`2026-12-20`（SHA-256 前 12 位 `ee43932cb288`） · 源工程只读 SHA-256 零变动：`通过`
+> 规则版本：`2026-cn-v4.1`（核验日 2026-12-20） · 离线库快照：`2026-12-20`（488 料：353 基础 / 135 扩展） · 源工程只读 SHA-256 零变动：`通过`
 > 免责口径：规则参数基于 2026 年嘉立创国内公开制造规范与 2026-12 实单核验口径整理；实际下单请以嘉立创下单页实时计价与审核结果为准。
 
 ## 一、工程只读解析摘要
@@ -146,12 +149,12 @@ jlc-fabgate audit fixtures/fixture4_safety_guardrails --order fixtures/order_eco
 | --- | --- | --- | --- | --- | --- |
 | `C60490` | R1, R2 | `partial_blocked_zero_saving` | 0.00 元 | — | 料号 C60490 的位号 R1 未通过安全护栏，其余位号部分替换无法消除原料号，换料费降幅为 ¥0，整组取消推荐 |
 | `C60491` | R3 | `full_elimination_safe` | 20.00 元 | `C11702` (0402WGF1001TCE) | 全板 1 处位号（R3）均通过安全护栏，整料号完全消除可省 20.00 元换料费 |
-| `C7171` | C_OUT | `all_blocked` | 0.00 元 | — | 料号 C7171 的位号 C_OUT 未通过安全护栏，全组锁定不可替换 |
-| `C96446` | C_HV | `all_blocked` | 0.00 元 | — | 料号 C96446 的位号 C_HV 未通过安全护栏，全组锁定不可替换 |
+| `C7198` | C_OUT | `all_blocked` | 0.00 元 | — | 料号 C7198 的位号 C_OUT 未通过安全护栏，全组锁定不可替换 |
+| `C57895` | C_HV | `all_blocked` | 0.00 元 | — | 料号 C57895 的位号 C_HV 未通过安全护栏，全组锁定不可替换 |
 
 ### 护栏拦截与复核明细
-- **C_HV**（`C96446`，`BLOCKED`）：高压轨（12V）上使用小封装 Class II MLCC（0603 X5R 25V），直流偏置可能导致有效容值大幅衰减；禁止向更小封装降容，请人工核算偏置曲线与耐压余量；离线基础库中无同封装（0603）且不降级（阻/容值、精度、耐压、功率、温漂）的基础库平替料号
-- **C_OUT**（`C7171`，`BLOCKED`）：该电容挂接于 1117 稳压器输出端（{'3V3_LDO': ['U2']}），原器件为高 ESR 钽/电解电容；严禁在未确认具体厂商手册 ESR 稳定区的情况下平替为低 ESR（< 50 mΩ）贴片 MLCC，以防环路振荡；离线基础库中无同封装（CASE-B-3528）且不降级（阻/容值、精度、耐压、功率、温漂）的基础库平替料号
+- **C_HV**（`C57895`，`BLOCKED`）：高压轨（12V）上使用小封装 Class II MLCC（0603 X5R 25V），直流偏置可能导致有效容值大幅衰减；禁止向更小封装降容，请复核 Samsung Component Library / Murata SimSurfing 原厂直流偏置曲线与耐压余量；离线基础库中无同封装（0603）且不降级（阻/容值、精度、耐压、功率、温漂）的基础库平替料号
+- **C_OUT**（`C7198`，`BLOCKED`）：该电容挂接于 1117 稳压器输出端（{'3V3_LDO': ['U2']}），原器件为高 ESR 钽/电解电容；严禁在未确认具体厂商手册 ESR 稳定区的情况下平替为低 ESR（< 50 mΩ）贴片 MLCC，以防环路振荡（依据区分：0.3–22 Ω 为 TI LM1117 SNOS412Q §9.2.2.1.3 实证窗口；AMS1117 原厂仅写 "22 µF solid tantalum on the output"）；离线基础库中无同封装（CASE-B-3528-21(MM)）且不降级（阻/容值、精度、耐压、功率、温漂）的基础库平替料号
 - **R1**（`C60490`，`BLOCKED`）：连接至敏感功能网络 'BUCK_FB'（命中 FB），硬锁禁止自动平替；通过网络 'BUCK_FB' 直接连接至 U1 的敏感引脚 FB（命中 FB），硬锁禁止自动平替
 - **R2**（`C60490`，`ZERO_SAVING_PARTIAL_ELIMINATION`）：同扩展料号 C60490 共有 2 处位号，其中 R1 被安全护栏拦截/待复核；原料号仍需保留在飞达中，替换本位号无法减少 ¥20 换料费（净收益 ¥0），故不推荐部分替换
 ```
@@ -189,14 +192,20 @@ jlc-fabgate audit fixtures/fixture5_fault_corrupt --format md
 | `impedance_control` | bool | `false` | 是否勾选阻抗控制；设为 `true` 直接击穿免费券 |
 | `enig_area_pct` | float \| null | `null` | 沉金面积占比（%）；工艺为 `ENIG` 时必填（`≤ 20` 可用券，`> 20` 失券，`> 30` 触发加价） |
 | `material` | string | `"FR-4"` | 基材类型；非 `"FR-4"` 无法使用免费券 |
+| `moisture_sensitive` / `low_mid_temp_reflow` / `sink_board` / `clip_board` | bool | `false` | 可选：任意为 `true` 时踢出经济型 SMT（回流焊固定 255±5℃，须走标准型） |
+| `flying_probe_test_points` | int \| null | `null` | 可选：飞针测试点数，`≥ 8000` 触发超点费预警 |
+| `slot_milling_0_8_1_0_m_per_m2` / `slot_milling_gt_1_0_m_per_m2` | float \| null | `null` | 可选：锣槽密度（分别 `≥ 80` / `≥ 120` m/㎡ 触发铣边费预警） |
 
 > **可选的工程参数覆盖字段**（仅在你想模拟“改板后结果”时使用，平时不要填）：`override_width_mm`、`override_height_mm`、`thickness_mm`、`copper_layers`、`mounting_sides`、`min_ic_pitch_mm`、`min_bga_pitch_mm`、`min_bga_pad_mm`、`drill_density_per_m2`、`min_trace_width_mil`。
 
-### 2. 电气安全护栏参数
+### 2. 电气安全护栏与物理级 DFM 参数
 
 | 字段名 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `rail_voltages` | object | `{}` | 手动声明未在网络名中写明电压的电源轨（单位 V），例如 `{"VIN_RAW": 12.0, "VBAT": 16.8}`。未声明的抽象网络不会被工具猜测 |
+| `rail_currents_a` | object | `{}` | 手动声明电源轨的目标工作电流（单位 A），供 `DFM-03` 按 IPC-2221 核算温升（如 `{"+5V": 2.0}`）。**未声明时 `DFM-03` 仅检查 `< 10 mil` 细线，通过不代表已验证目标负载载流** |
+| `outer_copper_oz` | float | `1.0` | 外层铜厚（oz），默认 `1 oz`（约 `1.37 mil`） |
+| `inner_copper_oz` | float | `0.5` | 内层铜厚（oz），默认 `0.5 oz`（约 `0.685 mil`） |
 
 ### 3. 成本精算与实单对账参数
 
@@ -244,7 +253,7 @@ jlc-fabgate audit fixtures/fixture5_fault_corrupt --format md
 
 ## 四、`my_overrides.csv` / `.json`（自定义国内库校准文件）说明
 
-离线快照 `data/catalog_snapshot.sqlite` 体积精简，个别料号未收录或嘉立创国内基础库/扩展库归属发生动态变化时，你可以用 `--override` 传入自定义校准表。**`--override` 优先级高于离线快照**。
+离线快照 `data/catalog_snapshot.sqlite`（v4.1 共 `488` 颗：`353` 基础 / `135` 扩展，含 9 颗 `pending_login` 待登录复核料号及 `C9002` 型号升级注记）体积精简，个别料号未收录或嘉立创国内基础库/扩展库归属发生动态变化时，你可以用 `--override` 传入自定义校准表。**`--override` 优先级高于离线快照**。
 
 ### CSV 格式（推荐，Excel 也可直接编辑）
 
@@ -293,9 +302,17 @@ jlc-fabgate audit "你的工程路径" --order my_order.json --override my_overr
 
 | 退出码 | 含义 | 常见原因 | 处理方式 |
 | :---: | --- | --- | --- |
-| **`0`** | 完整确定性通过 | 工程解析成功、无未知库料号、无待复核护栏项、无损坏行 | 可直接参考报告结论（仍以官网最终下单价为准） |
-| **`2`** | 存在未知/待确认项（**非崩溃**） | ① 多板工程未指定 `--board`<br>② 有贴片料号未命中离线库快照或缺失立创编号<br>③ 沉金板未填 `enig_area_pct`<br>④ 存在 `NEEDS_REVIEW` 阻容项（如未知库料号、高压偏置、1117 输出电容）<br>⑤ `CANVAS.unit` 非法大写或缺失<br>⑥ 满足经济型且纸面上标准型看似更便宜，但缺少实单差价费数据时 | ① 加上 `--board <板卡名>`<br>② 用 `--override my_overrides.csv` 补全库归属<br>③ 在 `order.json` 补 `enig_area_pct` / `rail_voltages` / `std_diff_fee_yuan`<br>④ 人工确认报告中列出的复核项 |
+| **`0`** | 完整确定性通过（或仅含 `WARN` 提示） | 工程解析成功、无未知库料号、无待复核护栏项、无 DFM `FAIL` 阻断、无损坏行（注：单面经济型纸面已更优且未录入实单差价费时，保持 `verified_x_fen: null` 并输出 `P3_MANUAL_VERIFY` 提示，仍返回 `0`） | 可参考报告结论，并继续保留 EDA 原生 DRC（如跨网短路检查）与官网最终下单价核验 |
+| **`2`** | 存在未知/待确认或 DFM 阻断项（**非崩溃**） | ① 多板工程未指定 `--board`<br>② 有贴片料号未命中离线库快照或缺失立创编号<br>③ 沉金板未填 `enig_area_pct`<br>④ 存在 `NEEDS_REVIEW` 阻容项（如未知库料号、高压偏置、1117 输出电容）<br>⑤ `CANVAS.unit` 非法大写或缺失<br>⑥ **满足经济型且纸面上标准型更便宜（`theoretical_threshold_fen > 0`），但缺少实单差价费数据时**<br>⑦ **`DFM-01`–`DFM-04` 任一检查为 `FAIL`**（含板边距 `< 0.30 mm`/越界、板框未闭合、声明载流超限、未布线/断路，或 `POUR_GEOMETRY_UNKNOWN` 无法验证铺铜拓扑时） | ① 加上 `--board <板卡名>`<br>② 用 `--override my_overrides.csv` 补全库归属<br>③ 在 `order.json` 补 `enig_area_pct` / `rail_voltages` / `rail_currents_a` / `std_diff_fee_fen`<br>④ 按报告 **`agent_actions`** 中的 `P0_BLOCKER` 清单在 EDA 中修板或人工复核后重跑 |
 | **`3`** | 输入错误 / 工程文件损坏 | ① 路径不存在或参数拼写错误<br>② `.epcb2` / `.esch2` 某一行 JSON 损坏 | 按终端输出的**具体文件名、行号与原因**排查源文件或检查路径/参数 |
+
+### Q1b：当前 MCP 工具列表与 PCB DFM 的已知边界是什么？
+
+- **6 个 MCP 工具（与 CLI 1-to-1 对齐）**：`inspect_eprj3`、`check_fab_gates`、`check_pcb_dfm`（对应 `jlc-fabgate dfm`）、`analyze_bom_cost`、`check_safety_guardrails`、`audit_board`；`audit_board` 会额外输出按优先级排序的 `agent_actions` 修复清单。
+- **DFM 检查边界（请勿当作完整 EDA DRC 的替代品）**：
+  - `DFM-01` 对宽高不等的椭圆/跑道焊盘（`ELLIPSE`/`OVAL`）采用**旋转矩形外包保守近似**（间距偏小不漏报）。
+  - `DFM-04` 按层核查实心铺铜几何接触；对多子路径（可能含挖空/镂空洞）、含圆弧或缺失路径的铺铜，保守标记 `POUR_GEOMETRY_UNKNOWN`（退出码 `2`）拒绝自动放行，需在 EDA 中人工确认连通性。
+  - **跨网短路（同层异网铜距/走线重叠）暂不在 v4.0 `DFM-01`–`DFM-04` 检查范围内**，投板前必须同时运行嘉立创 EDA 原生 DRC。
 
 ### Q2：Windows 终端运行报错乱码或 `UnicodeEncodeError: 'gbk' codec can't encode...`
 

@@ -1,12 +1,12 @@
 ---
 name: jlc-fabgate
 description: >-
-  嘉立创投板闸门（JLC FabGate v4.0）：面向嘉立创 EDA 专业版 .eprj3 文件夹工程的只读离线 DFM、
+  嘉立创投板闸门（JLC FabGate v4.1）：面向嘉立创 EDA 专业版 .eprj3 文件夹工程的只读离线 DFM、
   工艺门禁、BOM 成本精算与 AI 造板确定性裁判工具。在工程师准备导出 Gerber/BOM 下单，或上游 AI Agent
   通过 lceda-pro CLI 生成/修改 .eprj3 工程后自动触发，输出机器可读 agent_actions 修复指令与 SHA-256 零变动证明。
 ---
 
-# JLC FabGate（嘉立创投板闸门 v4.0）使用规范
+# JLC FabGate（嘉立创投板闸门 v4.1）使用规范
 
 ## 核心安全约束（强制遵守）
 
@@ -46,9 +46,9 @@ description: >-
 
 可用工具：
 1. `inspect_eprj3` — 只读解析工程与 `pcb_geometry` 版图几何摘要
-2. `check_fab_gates` — 2026 国内免费打样券、经济型 SMT 准入与小板拼板耦合
+2. `check_fab_gates` — 2026 国内免费打样券（OSP 替代喷锡、单/四/六层仅绿油、单面禁沉金免费）、经济型 SMT 准入与小板拼板耦合
 3. `check_pcb_dfm` — PCB 物理级 DFM 4 大检查（DFM-01 板边距 / DFM-02 板框闭合 / DFM-03 IPC-2221 载流 / DFM-04 连通性）
-4. `analyze_bom_cost` — 离线 SQLite 快照（387 料）整数分精算账本与差价费预警
+4. `analyze_bom_cost` — 离线 SQLite 快照（488 料：353 基础 / 135 扩展）整数分精算账本、双面 ¥400 起步构成与差价费预警
 5. `check_safety_guardrails` — 阻容级确定性电气安全护栏与同料号全消除校验
 6. `audit_board` — **默认首选**：一键串联全部检查，输出 JSON（含 `agent_actions`）或中文 Markdown 报告
 

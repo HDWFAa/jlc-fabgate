@@ -120,9 +120,63 @@ class GuardrailsTest(unittest.TestCase):
         res = check_safety_guardrails(board, self.cat)
         c_out = res["items"][0]
         self.assertEqual(c_out["state"], "BLOCKED")
-        codes = {r["code"] for r in c_out["reasons"]}
-        self.assertIn("LDO_1117_LOW_ESR_OSCILLATION", codes)
+        reason_1117 = next(r for r in c_out["reasons"] if r["code"] == "LDO_1117_LOW_ESR_OSCILLATION")
+        self.assertIn("SNOS412Q", reason_1117["message"])
+        self.assertIn("0.3–22 Ω", reason_1117["message"])
+        self.assertIn("22 µF solid tantalum on the output", reason_1117["message"])
         self.assertEqual(res["summary"]["total_verified_saving_fen"], 0)
+
+    def test_v41_crystal_and_typec_cc_attribution_notes(self):
+        board = {
+            "components": [
+                {
+                    "designator": "Y1",
+                    "device_name": "X322512MSB4SI",
+                    "assembly_role": "SMD",
+                    "fitted": True,
+                    "pins": [{"pin_number": "1", "pin_name": "OSC1", "net": "CLK_IN"}],
+                },
+                {
+                    "designator": "C7",
+                    "lcsc": "C1554",
+                    "package": "0402",
+                    "assembly_role": "SMD",
+                    "fitted": True,
+                    "pins": [
+                        {"pin_number": "1", "pin_name": "1", "net": "CLK_IN"},
+                        {"pin_number": "2", "pin_name": "2", "net": "GND"},
+                    ],
+                },
+                {
+                    "designator": "R1",
+                    "lcsc": "C60490",
+                    "package": "0402",
+                    "assembly_role": "SMD",
+                    "fitted": True,
+                    "pins": [
+                        {"pin_number": "1", "pin_name": "1", "net": "USB_CC1"},
+                        {"pin_number": "2", "pin_name": "2", "net": "GND"},
+                    ],
+                },
+            ],
+            "netlist": {
+                "CLK_IN": [
+                    {"designator": "Y1", "device_name": "X322512MSB4SI", "pin_number": "1", "pin_name": "OSC1"},
+                    {"designator": "C7", "device_name": "0402CG200J500NT", "pin_number": "1", "pin_name": "1"},
+                ],
+                "USB_CC1": [
+                    {"designator": "R1", "device_name": "RC0402FR-0710KL", "pin_number": "1", "pin_name": "1"},
+                ],
+            },
+        }
+        res = check_safety_guardrails(board, self.cat)
+        by_ref = {i["designator"]: i for i in res["items"]}
+        c7_msgs = " ".join(r["message"] for r in by_ref["C7"]["reasons"])
+        r1_msgs = " ".join(r["message"] for r in by_ref["R1"]["reasons"])
+        self.assertIn("CD00221665", c7_msgs)
+        self.assertIn("CL=(CL1*CL2)/(CL1+CL2)+Cs", c7_msgs)
+        self.assertIn("5.1 kΩ", r1_msgs)
+        self.assertIn("Type-C R2.0 Table 4-25", r1_msgs)
 
     def test_hv_rail_class2_mlcc_dc_bias_and_unknown_rail(self):
         board = {

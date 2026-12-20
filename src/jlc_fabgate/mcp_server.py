@@ -84,7 +84,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "check_safety_guardrails",
-        "description": "执行阻容级确定性电气安全护栏：敏感引脚硬锁（FB/CC1/CC2/XTAL 等）、AMS1117 输出电容低 ESR 振荡拦截、已声明高压轨小封装 Class II MLCC 直流偏置预警及同料号全消除净收益复核。",
+        "description": "执行阻容级确定性电气安全护栏：敏感引脚硬锁（FB/CC1/CC2/XTAL 等，含 ST CD00221665 负载公式提示）、1117 输出电容低 ESR 振荡拦截（区分 TI LM1117 SNOS412Q 0.3–22 Ω 与 AMS1117 22 µF 钽电容口径）、已声明高压轨小封装 Class II MLCC 直流偏置预警及同料号全消除净收益复核。",
         "inputSchema": {
             "type": "object",
             "properties": {

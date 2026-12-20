@@ -228,7 +228,8 @@ def check_safety_guardrails(
                         "HV_RAIL_CLASS2_MLCC_DC_BIAS",
                         f"高压轨（{max_rail_v:g}V）上使用小封装 Class II MLCC（{pkg} {diel_upper}"
                         f"{f' {rated_v:g}V' if rated_v else ''}），直流偏置可能导致有效容值大幅衰减；"
-                        "禁止向更小封装降容，请人工核算偏置曲线与耐压余量",
+                        "禁止向更小封装降容，请复核 Samsung Component Library / Murata SimSurfing 原厂直流偏置曲线与耐压余量"
+                        "（若参考 CL10A106MA8NRN 3.3V≈73% / 12.5V≈15% 属二手引用曲线，非原厂直读数值）",
                         {
                             "declared_rails": declared_rail_voltages,
                             "package": pkg,
@@ -253,15 +254,35 @@ def check_safety_guardrails(
                         "BLOCKED",
                         "LDO_1117_LOW_ESR_OSCILLATION",
                         f"该电容挂接于 1117 稳压器输出端（{matched_1117}），原器件为高 ESR 钽/电解电容；"
-                        "严禁在未确认具体厂商手册 ESR 稳定区的情况下平替为低 ESR（< 50 mΩ）贴片 MLCC，以防环路振荡",
-                        {"ldo_1117_nets": matched_1117, "cap_type": cap_type, "esr_mohm": cat_entry.get("esr_mohm") if cat_entry else None},
+                        "严禁在未确认具体厂商手册 ESR 稳定区的情况下平替为低 ESR（< 50 mΩ）贴片 MLCC，以防环路振荡"
+                        "（依据区分：0.3–22 Ω 为 TI LM1117 SNOS412Q §9.2.2.1.3 实证窗口；"
+                        "AMS 原厂 AMS1117 仅表述 \"22 µF solid tantalum on the output\" 未给出数字 ESR 区间；"
+                        "UMW/SLKOR 等国产二供须查对应厂商 Datasheet）",
+                        {
+                            "ldo_1117_nets": matched_1117,
+                            "cap_type": cap_type,
+                            "esr_mohm": cat_entry.get("esr_mohm") if cat_entry else None,
+                            "reference_notes": {
+                                "TI_LM1117": "SNOS412Q §9.2.2.1.3: ESR 0.3–22 Ω, min 10 µF tantalum",
+                                "AMS_AMS1117": "22 µF solid tantalum on the output (no numeric ESR window in retrieved text)",
+                                "second_sources": "Check exact manufacturer datasheet (e.g. UMW/SLKOR)",
+                            },
+                        },
                     )
                 else:
                     mark(
                         "NEEDS_REVIEW",
                         "LDO_1117_OUTPUT_CAP_ESR_REVIEW",
-                        f"该电容挂接于 1117 稳压器输出端（{matched_1117}），缺少原厂手册 ESR 稳定区间确认，强制转人工复核且不计入省钱金额",
-                        {"ldo_1117_nets": matched_1117, "cap_type": cap_type},
+                        f"该电容挂接于 1117 稳压器输出端（{matched_1117}），缺少原厂手册 ESR 稳定区间确认，强制转人工复核且不计入省钱金额"
+                        "（TI LM1117 SNOS412Q 为 0.3–22 Ω；AMS1117 仅写 \"22 µF solid tantalum on the output\"，国产二供须查各自 Datasheet）",
+                        {
+                            "ldo_1117_nets": matched_1117,
+                            "cap_type": cap_type,
+                            "reference_notes": {
+                                "TI_LM1117": "SNOS412Q §9.2.2.1.3: ESR 0.3–22 Ω",
+                                "AMS_AMS1117": "22 µF solid tantalum on the output",
+                            },
+                        },
                     )
 
         # ------------------------------------------------------------------
@@ -279,11 +300,17 @@ def check_safety_guardrails(
                     continue
                 m_net = SENSITIVE_NET_RE.search(net)
                 if m_net:
+                    tok_net = m_net.group(1).upper()
+                    cc_hint = (
+                        "（USB Type-C CC1/CC2 下拉 Rd 为每脚独立 5.1 kΩ ±10% 用于电流检测；二手引用 Type-C R2.0 Table 4-25）"
+                        if tok_net in ("CC1", "CC2")
+                        else ""
+                    )
                     mark(
                         "BLOCKED",
                         "SENSITIVE_NET_HARD_LOCK",
-                        f"连接至敏感功能网络 '{net}'（命中 {m_net.group(1).upper()}），硬锁禁止自动平替",
-                        {"net": net, "matched_token": m_net.group(1).upper()},
+                        f"连接至敏感功能网络 '{net}'（命中 {tok_net}），硬锁禁止自动平替{cc_hint}",
+                        {"net": net, "matched_token": tok_net},
                     )
                 for peer in netlist.get(net, []):
                     p_des = peer.get("designator", "")
@@ -291,18 +318,24 @@ def check_safety_guardrails(
                         continue
                     tok = _pin_name_is_sensitive(str(peer.get("pin_name") or ""))
                     if tok:
+                        cc_pin_hint = (
+                            "（USB Type-C CC1/CC2 下拉 Rd 为每脚独立 5.1 kΩ ±10% 用于电流检测；二手引用 Type-C R2.0 Table 4-25）"
+                            if tok in ("CC1", "CC2")
+                            else ""
+                        )
                         mark(
                             "BLOCKED",
                             "SENSITIVE_PIN_HARD_LOCK",
-                            f"通过网络 '{net}' 直接连接至 {p_des} 的敏感引脚 {peer.get('pin_name')}（命中 {tok}），硬锁禁止自动平替",
+                            f"通过网络 '{net}' 直接连接至 {p_des} 的敏感引脚 {peer.get('pin_name')}（命中 {tok}），硬锁禁止自动平替{cc_pin_hint}",
                             {"net": net, "peer_designator": p_des, "peer_pin": peer.get("pin_name"), "token": tok},
                         )
                     if p_des in crystal_refs and not POWER_RAIL_NET_RE.match(net):
                         mark(
                             "BLOCKED",
                             "CRYSTAL_LOAD_CIRCUIT_HARD_LOCK",
-                            f"通过网络 '{net}' 直接挂接晶振/振荡器 {p_des}（{peer.get('device_name', '')}），晶振负载网络硬锁禁止自动平替",
-                            {"net": net, "crystal_designator": p_des},
+                            f"通过网络 '{net}' 直接挂接晶振/振荡器 {p_des}（{peer.get('device_name', '')}），晶振负载网络硬锁禁止自动平替"
+                            "（ST CD00221665：CL=(CL1*CL2)/(CL1+CL2)+Cs，须同时输入晶振手册 CL 与板级/MCU 杂散电容 Cs，无通用 22pF 默认值）",
+                            {"net": net, "crystal_designator": p_des, "formula": "CL=(CL1*CL2)/(CL1+CL2)+Cs", "source": "ST CD00221665"},
                             dedupe_key=f"{net}:{p_des}",
                         )
 
