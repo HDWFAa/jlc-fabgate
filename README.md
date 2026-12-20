@@ -9,7 +9,7 @@
 **JLC FabGate v4.1** 定位为 **「AI 驱动硬件开发流水线的最后一公里确定性投板闸门（Hardware CI Gate & Agent Critic）」**。面向嘉立创 EDA 专业版（`.eprj3` 文件夹工程），在手动导出 Gerber / BOM 前，或上游 AI Agent 通过 `lceda-pro` CLI 生成与修改工程后，用 100% 确定性的只读解析、几何 DFM、规则引擎与离线元器件库把关四道防线：
 
 1. **支柱一：2026 工艺与免费券门禁（`rules.py`）**：分开判定产线可行性、**2026 PCB 免费打样券**与**2026 经济型 SMT 准入**，精准落实 **2026-08 喷锡券取消、OSP 全面替代**、**单/四/六层仅绿油与单面禁沉金免费**、10/70/100 mm 边界、10 层+ `<3.5 mil` `+30%` 与超 60 cm / `<15 mm` / 飞针 ≥8000 / 锣槽 / 潮敏等经济型踢出与隐性加价、空白内层假多层、BGA ≤ 0.25 mm 强制沉金击穿 OSP 券、以及 `< 70×70 mm` 小板被迫拼板反向失券耦合陷阱。
-2. **支柱二：PCB 物理级 DFM 几何检查引擎（`dfm.py`）**：纯标准库数学几何实现四大制造级门禁——**DFM-01 板边安全距与越界**（`<0.30 mm` FAIL / `0.30–0.50 mm` WARN）、**DFM-02 板框闭合性**（`0.05 mm` 端点容差与多环提醒）、**DFM-03 电源线宽 IPC-2221 载流温升核算**（ΔT=10°C / 20°C）、**DFM-04 电气连通性与未布线/悬空/并查集断路核查**。
+2. **支柱二：PCB 物理级 DFM 几何检查引擎（`dfm.py`）**：纯标准库数学几何实现四大制造级门禁——**DFM-01 板边安全距与越界**（`<0.30 mm` FAIL / `0.30–0.50 mm` WARN；宽高不等椭圆/跑道焊盘采用 `rotated_rect_bbox_conservative` 旋转矩形外包保守近似）、**DFM-02 板框闭合性**（`0.05 mm` 端点容差与多环提醒）、**DFM-03 电源线宽 IPC-2221 载流温升核算**（ΔT=10°C / 20°C）、**DFM-04 电气连通性与未布线/悬空/并查集断路核查**（含 **P0 铺铜修复**：按层校验单子路径简单闭合实心铜区连通性，多子路径/含弧/空路径/遗留格式铺铜保守阻断为 `POUR_GEOMETRY_UNKNOWN` 退出码 `2`）。*注：跨网短路（同层异网铜距/走线重叠）尚未纳入 DFM-01–DFM-04 范围。*
 3. **支柱三：488 料国内校准离线库快照与整数分精算（`catalog.py` + `cost.py`）**：内置带构建日期、来源 SHA-256 与 `catalog_meta` 表的只读 SQLite 离线库（`488` 颗高频料：`353` 基础 / `135` 扩展，`136 KB`，经 Muse 国内站实采纠偏 5 处库别反转并增补 101 颗扩展料；附 `scripts/import_catalog_csv.py` 与 `scripts/merge_muse_catalog.py`）；自动排除 **DNP** 与 **非 BOM 图元**，拆分 **SMD / THT 插件**，全程使用**整数分**算术并注明双面标准型起步 ¥400 与国内公开实单「差价费」预警。
 4. **支柱四：阻容级电气安全护栏与 `agent_actions` 闭环协议（`guardrails.py` + `audit.py`）**：硬锁敏感引脚与晶振负载回路（附 ST `CD00221665` 公式），拦截 **1117 输出低 ESR 振荡**（精确区分 TI `LM1117` SNOS412Q `0.3–22 Ω` 与 `AMS1117` `"22 µF solid tantalum on the output"`），预警高压轨小封装 Class II MLCC 直流偏置，执行**同料号全消除校验**，并输出优先级排序的机器可执行 **`agent_actions`** JSON 修复清单（`P0_BLOCKER` / `P1_COST` / `P2_DFM_WARN` / `P3_MANUAL_VERIFY`），贯通「`lceda-pro` CLI 造板 → FabGate 验板 → 迭代修板」生态闭环。
 
@@ -22,12 +22,16 @@
 ### 环境要求
 - Python 3.12+（**核心内核零第三方依赖**，仅用标准库与内置 `sqlite3`；跨平台支持 Windows / macOS / Linux）
 
-### 1. 运行全套单元测试（55 项，含 176,850 组整数分算术、23 组替换对与 DFM 几何回归）
+### 1. 运行全套单元测试（58 项，含 176,850 组整数分算术、23 组替换对、铺铜连通与零重叠回归）
 
 ```bash
-python -m unittest discover -s tests -v
-python scripts/run_acceptance.py
+python -X utf8 -m unittest discover -s tests -v
+python -X utf8 scripts/run_acceptance.py
+# 可选：模拟缺失真实工程路径，验证 partial 与 missing_evidence 输出
+python -X utf8 scripts/run_acceptance.py --simulate-missing-board
 ```
+
+> `scripts/run_acceptance.py` 按 G1–G5 独立运行测试模块并探测真实工程路径、SQLite `PRAGMA integrity_check` 与 500 批 10 料查询基准；存在待补测工程、未核验政策条款、待补录实单/视频或检查边界缺口时，`full_acceptance_status` 如实输出 `"partial"` 并列出 `missing_evidence`。
 
 ### 2. 直接运行 CLI 命令行（或 `pip install -e .` 安装 `jlc-fabgate` 命令）
 
@@ -78,8 +82,8 @@ MCP Server 与 CLI 复用同一套纯 Python 业务函数，提供完全一致�
 | --- | --- | --- | --- |
 | 1 | `inspect_eprj3` | `jlc-fabgate inspect` | 只读解析 `.eprj3` 目录（V4 冲突裁决、`LAYER_PHYS` 缩放、`CANVAS.unit` 小写校验、多板提示、坏行精确行号定位、以及 `pcb_geometry` 版图几何摘要） |
 | 2 | `check_fab_gates` | `jlc-fabgate fab-gates` | 分开报告产线可行性、2026 免费打样券、经济型 SMT 准入、`<70×70` 拼板耦合与隐性加价 |
-| 3 | `check_pcb_dfm` | `jlc-fabgate dfm` | **v4.0 新增**：PCB 物理级 DFM 几何与连通性 4 大检查（DFM-01 板边距、DFM-02 板框闭合、DFM-03 IPC-2221 载流、DFM-04 连通性） |
-| 4 | `analyze_bom_cost` | `jlc-fabgate bom-cost` | 488 料离线 SQLite 快照匹配、SMD/THT/DNP/非BOM 拆分、整数分精算、双面 ¥400 构成与差价费预警（未知返回 `null` 绝不补零） |
+| 3 | `check_pcb_dfm` | `jlc-fabgate dfm` | **v4.0 新增**：PCB 物理级 DFM 几何与连通性 4 大检查（DFM-01 板边距、DFM-02 板框闭合、DFM-03 IPC-2221 载流、DFM-04 按层并查集与实心铺铜连通性；模糊铺铜报 `POUR_GEOMETRY_UNKNOWN` 阻断；未覆盖跨网短路） |
+| 4 | `analyze_bom_cost` | `jlc-fabgate bom-cost` | 488 料离线 SQLite 快照匹配、SMD/THT/DNP/非BOM 拆分、整数分精算、双面 ¥400 构成与差价费预警（未知返回 `null` 绝不补零；纸面倾向标准型却缺实单差额返回退出码 `2`，经济型纸面已更优返回 `0` 且禁荐切标准型） |
 | 5 | `check_safety_guardrails` | `jlc-fabgate guardrails` | 敏感引脚硬锁、AMS1117 低 ESR 拦截、高压轨 MLCC 偏置预警与同料号全消除净收益复核 |
 | 6 | `audit_board` | `jlc-fabgate audit` | 一键串联全部检查（含 `pcb_dfm`），输出 Markdown/JSON 报告、优先级排序 **`agent_actions`** 与 SHA-256 零变动校验（退出码 `0`=通过 / `2`=待确认或 DFM 阻断 / `3`=输入损坏） |
 
@@ -105,7 +109,7 @@ jlc-fabgate/
 ├── data/                        # rules_2026_cn.json (v4.1) + catalog_seed_cn.json (488 料) + catalog_snapshot.sqlite (136 KB)
 ├── scripts/                     # build_catalog_snapshot.py + import_catalog_csv.py + merge_muse_catalog.py + generate_fixtures.py + run_acceptance.py
 ├── fixtures/                    # 6 类原创 MIT 受控夹具 + order_*.json + cost_cases.csv + 实单对账模板
-├── tests/                       # unittest 全量回归（解析/门禁/DFM/CSV导入/23组替换对/算账/护栏/MCP/6 夹具端到端，共 55 项）
+├── tests/                       # unittest 全量回归（解析/门禁/DFM/铺铜与零重叠/CSV导入/23组替换对/算账/护栏/MCP/6 夹具端到端，共 58 项）
 ├── skills/jlc-fabgate/SKILL.md  # 跨宿主 Agent Skill（含 agent_actions 自动修复循环协议）
 ├── docs/USAGE.md                # 零基础入门教程、order/override 字段说明与排错 FAQ
 ├── ACCEPTANCE.md                # 五段加权量化验收表（G1–G5）
@@ -119,5 +123,7 @@ jlc-fabgate/
 - **绝不修改源工程**：只读解析 `.eprj3`，不做原工程写回或自动改板（改板交由上游 AI Agent 通过 `lceda-pro` CLI 消费 `agent_actions` 执行并复检）。
 - **不自动领券/代下单**：仅提供下单前确定性核查，不操作任何外部账号。
 - **离线库与实单动态偏差**：`data/catalog_snapshot.sqlite` 每次运行均强制输出构建日期与来源 SHA-256；对跨站有差异料号（如 `NE555DR C7593`）保守标为 `extended`，可用 `--override my_overrides.csv` 或 `scripts/import_catalog_csv.py` 校准。
-- **差价费口径声明**：参考阿莫论坛 `polarbear`（2023-09-21，`tid-5784657.html`）国内公开实单，标准型加工费 ¥954.64 中含「差价费」¥135.42；目前无官方公开定义公式，未录入本人 2026 官网实单差额前本工具绝不输出“单面切标准型省钱”建议。
+- **跨网短路未纳入检查边界**：当前 `DFM-01`–`DFM-04` **未覆盖跨网短路（同层异网铜距/走线重叠）**；`DFM-04` 已修复同名铺铜误放行缺陷（多子路径/含弧/空路径/遗留格式铺铜保守阻断为 `POUR_GEOMETRY_UNKNOWN`，退出码 `2`），并对宽高不等椭圆/跑道焊盘采用旋转矩形外包保守近似。退出码 `0` **不能**作为跳过嘉立创 EDA 原生 DRC 的唯一放行条件，投板前仍必须保留原生 DRC 与人工复核。
+- **分项验收输出口径（`partial`）**：`scripts/run_acceptance.py` 独立执行 G1–G5 对应测试并列出 `missing_evidence`；当任一真实工程未复测、政策条款或实单报价截图/演示视频待补录、或存在上述检查边界缺口时，`full_acceptance_status` 会如实输出 `"partial"`，绝不虚报整体验收通过。
+- **差价费口径声明**：参考阿莫论坛 `polarbear`（2023-09-21，`tid-5784657.html`）国内公开实单，标准型加工费 ¥954.64 中含「差价费」¥135.42；目前无官方公开定义公式，未录入本人 2026 官网实单差额前 `verified_x_fen` 与 `cross_tier_net_fen` 始终返回 `null`（绝不补零）并产出 `P3_MANUAL_VERIFY` 警告，本工具绝不输出“单面切标准型省钱”建议。
 - **前期算术原型说明**：`src/jlc_fabgate/cost.py` 中的整数分比较核心与 `fixtures/cost_cases.csv`（176,850 组算术校验）迁移自本赛期内前期算术验证原型 `v0.1.0`，在此基础上演进为 `JLC FabGate v4.1` 国内站校准工程体系。
