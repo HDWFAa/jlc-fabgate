@@ -1,0 +1,113 @@
+{"type": "DOCHEAD", "ticket": 1}||{"docType": "SYMBOL", "uuid": "sym-buck", "client": "fg"}|
+{"type": "PIN", "ticket": 1, "id": "pin_1"}||{"x": 0, "y": 10}|
+{"type": "ATTR", "ticket": 2, "id": "pin_1_num"}||{"parentId": "pin_1", "key": "Pin Number", "value": "1"}|
+{"type": "ATTR", "ticket": 3, "id": "pin_1_name"}||{"parentId": "pin_1", "key": "Pin Name", "value": "VIN"}|
+{"type": "PIN", "ticket": 4, "id": "pin_2"}||{"x": 0, "y": 40}|
+{"type": "ATTR", "ticket": 5, "id": "pin_2_num"}||{"parentId": "pin_2", "key": "Pin Number", "value": "2"}|
+{"type": "ATTR", "ticket": 6, "id": "pin_2_name"}||{"parentId": "pin_2", "key": "Pin Name", "value": "SW"}|
+{"type": "PIN", "ticket": 7, "id": "pin_3"}||{"x": 0, "y": 70}|
+{"type": "ATTR", "ticket": 8, "id": "pin_3_num"}||{"parentId": "pin_3", "key": "Pin Number", "value": "3"}|
+{"type": "ATTR", "ticket": 9, "id": "pin_3_name"}||{"parentId": "pin_3", "key": "Pin Name", "value": "GND"}|
+{"type": "PIN", "ticket": 10, "id": "pin_4"}||{"x": 0, "y": 100}|
+{"type": "ATTR", "ticket": 11, "id": "pin_4_num"}||{"parentId": "pin_4", "key": "Pin Number", "value": "4"}|
+{"type": "ATTR", "ticket": 12, "id": "pin_4_name"}||{"parentId": "pin_4", "key": "Pin Name", "value": "FB"}|
+{"type": "DOCHEAD", "ticket": 1}||{"docType": "SYMBOL", "uuid": "sym-1117", "client": "fg"}|
+{"type": "PIN", "ticket": 1, "id": "pin_1"}||{"x": 0, "y": 10}|
+{"type": "ATTR", "ticket": 2, "id": "pin_1_num"}||{"parentId": "pin_1", "key": "Pin Number", "value": "1"}|
+{"type": "ATTR", "ticket": 3, "id": "pin_1_name"}||{"parentId": "pin_1", "key": "Pin Name", "value": "GND"}|
+{"type": "PIN", "ticket": 4, "id": "pin_2"}||{"x": 0, "y": 40}|
+{"type": "ATTR", "ticket": 5, "id": "pin_2_num"}||{"parentId": "pin_2", "key": "Pin Number", "value": "2"}|
+{"type": "ATTR", "ticket": 6, "id": "pin_2_name"}||{"parentId": "pin_2", "key": "Pin Name", "value": "VOUT"}|
+{"type": "PIN", "ticket": 7, "id": "pin_3"}||{"x": 0, "y": 70}|
+{"type": "ATTR", "ticket": 8, "id": "pin_3_num"}||{"parentId": "pin_3", "key": "Pin Number", "value": "3"}|
+{"type": "ATTR", "ticket": 9, "id": "pin_3_name"}||{"parentId": "pin_3", "key": "Pin Name", "value": "VIN"}|
+{"type": "PIN", "ticket": 10, "id": "pin_4"}||{"x": 0, "y": 100}|
+{"type": "ATTR", "ticket": 11, "id": "pin_4_num"}||{"parentId": "pin_4", "key": "Pin Number", "value": "4"}|
+{"type": "ATTR", "ticket": 12, "id": "pin_4_name"}||{"parentId": "pin_4", "key": "Pin Name", "value": "TAB"}|
+{"type": "DOCHEAD", "ticket": 1}||{"docType": "FOOTPRINT", "uuid": "fp-0402", "client": "fg"}|
+{"type": "META", "ticket": 1, "id": "META"}||{"title": "R0402"}|
+{"type": "PAD", "ticket": 1, "id": "p1"}||{"layerId": 1, "num": "1", "centerX": -20.0, "centerY": 0, "hole": null, "defaultPad": {"padType": "RECT", "width": 20, "height": 20}}|
+{"type": "PAD", "ticket": 2, "id": "p2"}||{"layerId": 1, "num": "2", "centerX": 20.0, "centerY": 0, "hole": null, "defaultPad": {"padType": "RECT", "width": 20, "height": 20}}|
+{"type": "DOCHEAD", "ticket": 1}||{"docType": "FOOTPRINT", "uuid": "fp-0603", "client": "fg"}|
+{"type": "META", "ticket": 1, "id": "META"}||{"title": "C0603"}|
+{"type": "PAD", "ticket": 1, "id": "p1"}||{"layerId": 1, "num": "1", "centerX": -20.0, "centerY": 0, "hole": null, "defaultPad": {"padType": "RECT", "width": 20, "height": 20}}|
+{"type": "PAD", "ticket": 2, "id": "p2"}||{"layerId": 1, "num": "2", "centerX": 20.0, "centerY": 0, "hole": null, "defaultPad": {"padType": "RECT", "width": 20, "height": 20}}|
+{"type": "DOCHEAD", "ticket": 1}||{"docType": "FOOTPRINT", "uuid": "fp-tant", "client": "fg"}|
+{"type": "META", "ticket": 1, "id": "META"}||{"title": "CASE-B-3528"}|
+{"type": "PAD", "ticket": 1, "id": "p1"}||{"layerId": 1, "num": "1", "centerX": -20.0, "centerY": 0, "hole": null, "defaultPad": {"padType": "RECT", "width": 20, "height": 20}}|
+{"type": "PAD", "ticket": 2, "id": "p2"}||{"layerId": 1, "num": "2", "centerX": 20.0, "centerY": 0, "hole": null, "defaultPad": {"padType": "RECT", "width": 20, "height": 20}}|
+{"type": "DOCHEAD", "ticket": 1}||{"docType": "FOOTPRINT", "uuid": "fp-sot223", "client": "fg"}|
+{"type": "META", "ticket": 1, "id": "META"}||{"title": "SOT-223"}|
+{"type": "PAD", "ticket": 1, "id": "p1"}||{"layerId": 1, "num": "1", "centerX": -90, "centerY": -120, "hole": null, "defaultPad": {"padType": "RECT", "width": 45, "height": 80}}|
+{"type": "PAD", "ticket": 2, "id": "p2"}||{"layerId": 1, "num": "2", "centerX": 0, "centerY": -120, "hole": null, "defaultPad": {"padType": "RECT", "width": 45, "height": 80}}|
+{"type": "PAD", "ticket": 3, "id": "p3"}||{"layerId": 1, "num": "3", "centerX": 90, "centerY": -120, "hole": null, "defaultPad": {"padType": "RECT", "width": 45, "height": 80}}|
+{"type": "PAD", "ticket": 4, "id": "p4"}||{"layerId": 1, "num": "4", "centerX": 0, "centerY": 120, "hole": null, "defaultPad": {"padType": "RECT", "width": 130, "height": 80}}|
+{"type": "DOCHEAD", "ticket": 1}||{"docType": "DEVICE", "uuid": "dev-buck", "client": "fg"}|
+{"type": "META", "ticket": 1, "id": "META"}||{"title": "TPS54302", "attributes": {"Supplier Footprint": "SOT-23-6", "Add into BOM": "yes", "Supplier Part": "C3001172", "Symbol": "sym-buck"}}|
+{"type": "DOCHEAD", "ticket": 1}||{"docType": "DEVICE", "uuid": "dev-1117", "client": "fg"}|
+{"type": "META", "ticket": 1, "id": "META"}||{"title": "AMS1117-3.3", "attributes": {"Supplier Footprint": "SOT-223", "Add into BOM": "yes", "Supplier Part": "C6186", "Symbol": "sym-1117"}}|
+{"type": "DOCHEAD", "ticket": 1}||{"docType": "DEVICE", "uuid": "dev-r10k-ext", "client": "fg"}|
+{"type": "META", "ticket": 1, "id": "META"}||{"title": "RC0402FR-0710KL", "attributes": {"Supplier Footprint": "0402", "Add into BOM": "yes", "Supplier Part": "C60490"}}|
+{"type": "DOCHEAD", "ticket": 1}||{"docType": "DEVICE", "uuid": "dev-r1k-ext", "client": "fg"}|
+{"type": "META", "ticket": 1, "id": "META"}||{"title": "RC0402FR-071KL", "attributes": {"Supplier Footprint": "0402", "Add into BOM": "yes", "Supplier Part": "C60491"}}|
+{"type": "DOCHEAD", "ticket": 1}||{"docType": "DEVICE", "uuid": "dev-tant", "client": "fg"}|
+{"type": "META", "ticket": 1, "id": "META"}||{"title": "TAJB226K016RNJ", "attributes": {"Supplier Footprint": "CASE-B-3528", "Add into BOM": "yes", "Supplier Part": "C7171"}}|
+{"type": "DOCHEAD", "ticket": 1}||{"docType": "DEVICE", "uuid": "dev-c12v", "client": "fg"}|
+{"type": "META", "ticket": 1, "id": "META"}||{"title": "CL10A106MA8NRNC", "attributes": {"Supplier Footprint": "0603", "Add into BOM": "yes", "Supplier Part": "C96446"}}|
+{"type": "DOCHEAD", "ticket": 100}||{"docType": "PCB", "uuid": "uuid-PCB1", "client": "fg"}|
+{"type": "CANVAS", "ticket": 1, "id": "CANVAS"}||{"originX": 0, "originY": 0, "unit": "mil"}|
+{"type": "LAYER", "ticket": 1, "id": "[\"LAYER\",1]"}||{"layerType": "TOP", "layerName": "Top Layer", "use": true}|
+{"type": "LAYER", "ticket": 1, "id": "[\"LAYER\",2]"}||{"layerType": "BOTTOM", "layerName": "Bottom Layer", "use": true}|
+{"type": "LAYER", "ticket": 1, "id": "[\"LAYER\",11]"}||{"layerType": "OUTLINE", "layerName": "Board Outline", "use": true}|
+{"type": "LAYER_PHYS", "ticket": 1, "id": "[\"LAYER_PHYS\",1]"}||{"material": "COPPER", "thickness": 1.379}|
+{"type": "LAYER_PHYS", "ticket": 1, "id": "[\"LAYER_PHYS\",361]"}||{"material": "FR4", "thickness": 59.449}|
+{"type": "LAYER_PHYS", "ticket": 1, "id": "[\"LAYER_PHYS\",2]"}||{"material": "COPPER", "thickness": 1.378}|
+{"type": "LAYER_PHYS", "ticket": 1, "id": "[\"LAYER_PHYS\",5]"}||{"material": "", "thickness": 0.394}|
+{"type": "LAYER_PHYS", "ticket": 1, "id": "[\"LAYER_PHYS\",6]"}||{"material": "", "thickness": 0.394}|
+{"type": "POLY", "ticket": 1, "id": "outline"}||{"layerId": 11, "width": 10, "path": ["R", 0, 0, 2362.2047, 1771.6535, 0, 0]}|
+{"type": "LINE", "ticket": 1, "id": "t1"}||{"layerId": 1, "startX": 10, "startY": 10, "endX": 200, "endY": 10, "width": 8, "netName": "GND"}|
+{"type": "LINE", "ticket": 1, "id": "t2"}||{"layerId": 2, "startX": 10, "startY": 20, "endX": 200, "endY": 20, "width": 8, "netName": "GND"}|
+{"type": "COMPONENT", "ticket": 10, "id": "u1"}||{"layerId": 1, "x": 100, "y": 100, "angle": 0, "attrs": {}}|
+{"type": "ATTR", "ticket": 11, "id": "u1_des"}||{"parentId": "u1", "key": "Designator", "value": "U1"}|
+{"type": "ATTR", "ticket": 12, "id": "u1_dev"}||{"parentId": "u1", "key": "Device", "value": "dev-buck"}|
+{"type": "ATTR", "ticket": 13, "id": "u1_fp"}||{"parentId": "u1", "key": "Footprint", "value": "fp-sot223"}|
+{"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"u1\", \"1\", \"p1\"]"}||{"padNet": "+12V"}|
+{"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"u1\", \"3\", \"p3\"]"}||{"padNet": "GND"}|
+{"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"u1\", \"4\", \"p4\"]"}||{"padNet": "BUCK_FB"}|
+{"type": "COMPONENT", "ticket": 10, "id": "u2"}||{"layerId": 1, "x": 100, "y": 100, "angle": 0, "attrs": {}}|
+{"type": "ATTR", "ticket": 11, "id": "u2_des"}||{"parentId": "u2", "key": "Designator", "value": "U2"}|
+{"type": "ATTR", "ticket": 12, "id": "u2_dev"}||{"parentId": "u2", "key": "Device", "value": "dev-1117"}|
+{"type": "ATTR", "ticket": 13, "id": "u2_fp"}||{"parentId": "u2", "key": "Footprint", "value": "fp-sot223"}|
+{"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"u2\", \"1\", \"p1\"]"}||{"padNet": "GND"}|
+{"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"u2\", \"2\", \"p2\"]"}||{"padNet": "3V3_LDO"}|
+{"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"u2\", \"3\", \"p3\"]"}||{"padNet": "+5V"}|
+{"type": "COMPONENT", "ticket": 10, "id": "r1"}||{"layerId": 1, "x": 100, "y": 100, "angle": 0, "attrs": {}}|
+{"type": "ATTR", "ticket": 11, "id": "r1_des"}||{"parentId": "r1", "key": "Designator", "value": "R1"}|
+{"type": "ATTR", "ticket": 12, "id": "r1_dev"}||{"parentId": "r1", "key": "Device", "value": "dev-r10k-ext"}|
+{"type": "ATTR", "ticket": 13, "id": "r1_fp"}||{"parentId": "r1", "key": "Footprint", "value": "fp-0402"}|
+{"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"r1\", \"1\", \"p1\"]"}||{"padNet": "BUCK_FB"}|
+{"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"r1\", \"2\", \"p2\"]"}||{"padNet": "GND"}|
+{"type": "COMPONENT", "ticket": 10, "id": "r2"}||{"layerId": 1, "x": 100, "y": 100, "angle": 0, "attrs": {}}|
+{"type": "ATTR", "ticket": 11, "id": "r2_des"}||{"parentId": "r2", "key": "Designator", "value": "R2"}|
+{"type": "ATTR", "ticket": 12, "id": "r2_dev"}||{"parentId": "r2", "key": "Device", "value": "dev-r10k-ext"}|
+{"type": "ATTR", "ticket": 13, "id": "r2_fp"}||{"parentId": "r2", "key": "Footprint", "value": "fp-0402"}|
+{"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"r2\", \"1\", \"p1\"]"}||{"padNet": "3V3_LDO"}|
+{"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"r2\", \"2\", \"p2\"]"}||{"padNet": "GPIO_BTN"}|
+{"type": "COMPONENT", "ticket": 10, "id": "r3"}||{"layerId": 1, "x": 100, "y": 100, "angle": 0, "attrs": {}}|
+{"type": "ATTR", "ticket": 11, "id": "r3_des"}||{"parentId": "r3", "key": "Designator", "value": "R3"}|
+{"type": "ATTR", "ticket": 12, "id": "r3_dev"}||{"parentId": "r3", "key": "Device", "value": "dev-r1k-ext"}|
+{"type": "ATTR", "ticket": 13, "id": "r3_fp"}||{"parentId": "r3", "key": "Footprint", "value": "fp-0402"}|
+{"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"r3\", \"1\", \"p1\"]"}||{"padNet": "3V3_LDO"}|
+{"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"r3\", \"2\", \"p2\"]"}||{"padNet": "LED_STATUS"}|
+{"type": "COMPONENT", "ticket": 10, "id": "c_out"}||{"layerId": 1, "x": 100, "y": 100, "angle": 0, "attrs": {}}|
+{"type": "ATTR", "ticket": 11, "id": "c_out_des"}||{"parentId": "c_out", "key": "Designator", "value": "C_OUT"}|
+{"type": "ATTR", "ticket": 12, "id": "c_out_dev"}||{"parentId": "c_out", "key": "Device", "value": "dev-tant"}|
+{"type": "ATTR", "ticket": 13, "id": "c_out_fp"}||{"parentId": "c_out", "key": "Footprint", "value": "fp-tant"}|
+{"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"c_out\", \"1\", \"p1\"]"}||{"padNet": "3V3_LDO"}|
+{"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"c_out\", \"2\", \"p2\"]"}||{"padNet": "GND"}|
+{"type": "COMPONENT", "ticket": 10, "id": "c_hv"}||{"layerId": 1, "x": 100, "y": 100, "angle": 0, "attrs": {}}|
+{"type": "ATTR", "ticket": 11, "id": "c_hv_des"}||{"parentId": "c_hv", "key": "Designator", "value": "C_HV"}|
+{"type": "ATTR", "ticket": 12, "id": "c_hv_dev"}||{"parentId": "c_hv", "key": "Device", "value": "dev-c12v"}|
+{"type": "ATTR", "ticket": 13, "id": "c_hv_fp"}||{"parentId": "c_hv", "key": "Footprint", "value": "fp-0603"}|
+{"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"c_hv\", \"1\", \"p1\"]"}||{"padNet": "+12V"}|
+{"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"c_hv\", \"2\", \"p2\"]"}||{"padNet": "GND"}|

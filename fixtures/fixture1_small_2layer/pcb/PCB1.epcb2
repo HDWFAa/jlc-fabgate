@@ -1,0 +1,55 @@
+{"type": "DOCHEAD", "ticket": 1}||{"docType": "FOOTPRINT", "uuid": "fp-0402", "client": "fg"}|
+{"type": "META", "ticket": 1, "id": "META"}||{"title": "R0402"}|
+{"type": "PAD", "ticket": 1, "id": "p1"}||{"layerId": 1, "num": "1", "centerX": -20.0, "centerY": 0, "hole": null, "defaultPad": {"padType": "RECT", "width": 20, "height": 20}}|
+{"type": "PAD", "ticket": 2, "id": "p2"}||{"layerId": 1, "num": "2", "centerX": 20.0, "centerY": 0, "hole": null, "defaultPad": {"padType": "RECT", "width": 20, "height": 20}}|
+{"type": "DOCHEAD", "ticket": 1}||{"docType": "FOOTPRINT", "uuid": "fp-tht", "client": "fg"}|
+{"type": "META", "ticket": 1, "id": "META"}||{"title": "HDR-1x4P"}|
+{"type": "PAD", "ticket": 1, "id": "p1"}||{"layerId": 12, "num": "1", "centerX": 0, "centerY": 0, "hole": {"holeType": "ROUND", "width": 39.37, "height": 39.37}, "defaultPad": {"padType": "ELLIPSE", "width": 65, "height": 65}}|
+{"type": "PAD", "ticket": 2, "id": "p2"}||{"layerId": 12, "num": "2", "centerX": 100, "centerY": 0, "hole": {"holeType": "ROUND", "width": 39.37, "height": 39.37}, "defaultPad": {"padType": "ELLIPSE", "width": 65, "height": 65}}|
+{"type": "PAD", "ticket": 3, "id": "p3"}||{"layerId": 12, "num": "3", "centerX": 200, "centerY": 0, "hole": {"holeType": "ROUND", "width": 39.37, "height": 39.37}, "defaultPad": {"padType": "ELLIPSE", "width": 65, "height": 65}}|
+{"type": "PAD", "ticket": 4, "id": "p4"}||{"layerId": 12, "num": "4", "centerX": 300, "centerY": 0, "hole": {"holeType": "ROUND", "width": 39.37, "height": 39.37}, "defaultPad": {"padType": "ELLIPSE", "width": 65, "height": 65}}|
+{"type": "DOCHEAD", "ticket": 1}||{"docType": "DEVICE", "uuid": "dev-r10k-ext", "client": "fg"}|
+{"type": "META", "ticket": 1, "id": "META"}||{"title": "RC0402FR-0710KL", "attributes": {"Supplier Footprint": "0402", "Add into BOM": "yes", "Supplier Part": "C60490"}}|
+{"type": "DOCHEAD", "ticket": 1}||{"docType": "DEVICE", "uuid": "dev-r1k-ext", "client": "fg"}|
+{"type": "META", "ticket": 1, "id": "META"}||{"title": "RC0402FR-071KL", "attributes": {"Supplier Footprint": "0402", "Add into BOM": "yes", "Supplier Part": "C60491"}}|
+{"type": "DOCHEAD", "ticket": 1}||{"docType": "DEVICE", "uuid": "dev-c100n-bas", "client": "fg"}|
+{"type": "META", "ticket": 1, "id": "META"}||{"title": "CL05B104KO5NNNC", "attributes": {"Supplier Footprint": "0402", "Add into BOM": "yes", "Supplier Part": "C1525"}}|
+{"type": "DOCHEAD", "ticket": 1}||{"docType": "DEVICE", "uuid": "dev-hdr", "client": "fg"}|
+{"type": "META", "ticket": 1, "id": "META"}||{"title": "HDR-1x4P", "attributes": {"Supplier Footprint": "插件,P=2.54mm", "Add into BOM": "yes", "Supplier Part": "C492403"}}|
+{"type": "DOCHEAD", "ticket": 100}||{"docType": "PCB", "uuid": "uuid-PCB1", "client": "fg"}|
+{"type": "CANVAS", "ticket": 1, "id": "CANVAS"}||{"originX": 0, "originY": 0, "unit": "mil"}|
+{"type": "LAYER", "ticket": 1, "id": "[\"LAYER\",1]"}||{"layerType": "TOP", "layerName": "Top Layer", "use": true}|
+{"type": "LAYER", "ticket": 1, "id": "[\"LAYER\",2]"}||{"layerType": "BOTTOM", "layerName": "Bottom Layer", "use": true}|
+{"type": "LAYER", "ticket": 1, "id": "[\"LAYER\",11]"}||{"layerType": "OUTLINE", "layerName": "Board Outline", "use": true}|
+{"type": "LAYER_PHYS", "ticket": 1, "id": "[\"LAYER_PHYS\",1]"}||{"material": "COPPER", "thickness": 1.379}|
+{"type": "LAYER_PHYS", "ticket": 1, "id": "[\"LAYER_PHYS\",361]"}||{"material": "FR4", "thickness": 59.449}|
+{"type": "LAYER_PHYS", "ticket": 1, "id": "[\"LAYER_PHYS\",2]"}||{"material": "COPPER", "thickness": 1.378}|
+{"type": "LAYER_PHYS", "ticket": 1, "id": "[\"LAYER_PHYS\",5]"}||{"material": "", "thickness": 0.394}|
+{"type": "LAYER_PHYS", "ticket": 1, "id": "[\"LAYER_PHYS\",6]"}||{"material": "", "thickness": 0.394}|
+{"type": "POLY", "ticket": 1, "id": "outline"}||{"layerId": 11, "width": 10, "path": ["R", 0, 0, 1968.5039, 1574.8031, 0, 0]}|
+{"type": "LINE", "ticket": 1, "id": "t1"}||{"layerId": 1, "startX": 10, "startY": 10, "endX": 200, "endY": 10, "width": 8, "netName": "GND"}|
+{"type": "LINE", "ticket": 1, "id": "t2"}||{"layerId": 2, "startX": 10, "startY": 20, "endX": 200, "endY": 20, "width": 8, "netName": "GND"}|
+{"type": "COMPONENT", "ticket": 10, "id": "c1"}||{"layerId": 1, "x": 100, "y": 100, "angle": 0, "attrs": {}}|
+{"type": "ATTR", "ticket": 11, "id": "c1_des"}||{"parentId": "c1", "key": "Designator", "value": "R1"}|
+{"type": "ATTR", "ticket": 12, "id": "c1_dev"}||{"parentId": "c1", "key": "Device", "value": "dev-r10k-ext"}|
+{"type": "ATTR", "ticket": 13, "id": "c1_fp"}||{"parentId": "c1", "key": "Footprint", "value": "fp-0402"}|
+{"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"c1\", \"1\", \"p1\"]"}||{"padNet": "3V3"}|
+{"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"c1\", \"2\", \"p2\"]"}||{"padNet": "GPIO1"}|
+{"type": "COMPONENT", "ticket": 10, "id": "c2"}||{"layerId": 1, "x": 100, "y": 100, "angle": 0, "attrs": {}}|
+{"type": "ATTR", "ticket": 11, "id": "c2_des"}||{"parentId": "c2", "key": "Designator", "value": "R2"}|
+{"type": "ATTR", "ticket": 12, "id": "c2_dev"}||{"parentId": "c2", "key": "Device", "value": "dev-r1k-ext"}|
+{"type": "ATTR", "ticket": 13, "id": "c2_fp"}||{"parentId": "c2", "key": "Footprint", "value": "fp-0402"}|
+{"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"c2\", \"1\", \"p1\"]"}||{"padNet": "3V3"}|
+{"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"c2\", \"2\", \"p2\"]"}||{"padNet": "LED1_A"}|
+{"type": "COMPONENT", "ticket": 10, "id": "c3"}||{"layerId": 1, "x": 100, "y": 100, "angle": 0, "attrs": {}}|
+{"type": "ATTR", "ticket": 11, "id": "c3_des"}||{"parentId": "c3", "key": "Designator", "value": "C1"}|
+{"type": "ATTR", "ticket": 12, "id": "c3_dev"}||{"parentId": "c3", "key": "Device", "value": "dev-c100n-bas"}|
+{"type": "ATTR", "ticket": 13, "id": "c3_fp"}||{"parentId": "c3", "key": "Footprint", "value": "fp-0402"}|
+{"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"c3\", \"1\", \"p1\"]"}||{"padNet": "3V3"}|
+{"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"c3\", \"2\", \"p2\"]"}||{"padNet": "GND"}|
+{"type": "COMPONENT", "ticket": 10, "id": "c4"}||{"layerId": 1, "x": 100, "y": 100, "angle": 0, "attrs": {}}|
+{"type": "ATTR", "ticket": 11, "id": "c4_des"}||{"parentId": "c4", "key": "Designator", "value": "J1"}|
+{"type": "ATTR", "ticket": 12, "id": "c4_dev"}||{"parentId": "c4", "key": "Device", "value": "dev-hdr"}|
+{"type": "ATTR", "ticket": 13, "id": "c4_fp"}||{"parentId": "c4", "key": "Footprint", "value": "fp-tht"}|
+{"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"c4\", \"1\", \"p1\"]"}||{"padNet": "3V3"}|
+{"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"c4\", \"2\", \"p2\"]"}||{"padNet": "GND"}|

@@ -1,0 +1,42 @@
+{
+  "name": "badge_multiboard",
+  "format": "folder",
+  "profile": {
+    "boards": {
+      "b1": {
+        "uuid": "b1",
+        "title": "MainBoard"
+      },
+      "b2": {
+        "uuid": "b2",
+        "title": "SubBoard"
+      }
+    },
+    "pcbs": {
+      "uuid-MainBoard": {
+        "uuid": "uuid-MainBoard",
+        "title": "MainBoard",
+        "board": "b1"
+      },
+      "uuid-SubBoard": {
+        "uuid": "uuid-SubBoard",
+        "title": "SubBoard",
+        "board": "b1"
+      }
+    },
+    "schematics": {
+      "sch-1": {
+        "uuid": "sch-1",
+        "name": "Schematic1",
+        "board": "b1"
+      }
+    },
+    "sheets": {
+      "sheet-1": {
+        "uuid": "sheet-1",
+        "title": "P1",
+        "schematic_uuid": "sch-1"
+      }
+    }
+  }
+}

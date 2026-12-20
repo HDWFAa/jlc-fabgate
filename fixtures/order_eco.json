@@ -1,0 +1,8 @@
+{
+  "soldermask_color": "green",
+  "surface_finish": "HASL",
+  "pcb_quantity": 5,
+  "customer_panelize": false,
+  "impedance_control": false,
+  "full_reel_coupon_k": 0
+}

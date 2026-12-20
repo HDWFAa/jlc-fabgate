@@ -1,0 +1,16 @@
+{
+  "soldermask_color": "green",
+  "surface_finish": "HASL",
+  "pcb_quantity": 5,
+  "customer_panelize": false,
+  "full_reel_coupon_k": 0,
+  "std_diff_fee_fen": 20053,
+  "actual_quote": {
+    "date": "2026-12-10",
+    "note": "参考公开实单样本口径（满足经济型的单面小板切标准型时官网叠加动态差价费 ¥200.53）；请替换为本人 Day-1 官网脱敏实单截图数据",
+    "eco_total_fen": 39000,
+    "std_total_fen": 49000,
+    "std_diff_fee_fen": 20053,
+    "eco_feeder_and_start_fen": 39000
+  }
+}
