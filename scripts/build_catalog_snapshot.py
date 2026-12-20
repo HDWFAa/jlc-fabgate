@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import json
 import sqlite3
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -113,6 +114,8 @@ def build_from_seed(seed_path: Path, out_path: Path, built_at: str | None = None
 
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="构建 JLC FabGate 离线元器件库 SQLite 快照")
     parser.add_argument("--seed", type=Path, default=DEFAULT_SEED, help="种子 JSON 路径")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT, help="输出 SQLite 文件路径")
