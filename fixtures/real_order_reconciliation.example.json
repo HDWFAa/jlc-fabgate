@@ -1,16 +1,31 @@
 {
   "soldermask_color": "green",
-  "surface_finish": "HASL",
+  "surface_finish": "OSP",
   "pcb_quantity": 5,
   "customer_panelize": false,
   "full_reel_coupon_k": 0,
-  "std_diff_fee_fen": 20053,
+  "std_diff_fee_fen": null,
+  "evidence_level": "public_case",
   "actual_quote": {
-    "date": "2026-12-10",
-    "note": "参考公开实单样本口径（满足经济型的单面小板切标准型时官网叠加动态差价费 ¥200.53）；请替换为本人 Day-1 官网脱敏实单截图数据",
-    "eco_total_fen": 39000,
-    "std_total_fen": 49000,
-    "std_diff_fee_fen": 20053,
-    "eco_feeder_and_start_fen": 39000
+    "date": "2023-09-21",
+    "evidence_level": "public_case",
+    "source_url": "https://www.amobbs.com/archiver/tid-5784657.html",
+    "note": "阿莫论坛 polarbear 公开实单（仅作差价费存在性与量级参考，非 2026-12 核心对照样本）；other=包装318+邮寄服务1000+网络支付税8679+DFM确认300=10297分；eco_total_fen 留空绝不编造。请替换为本人 2026-12 登录国内站截取的 20–40 料单面板经济型 vs 标准型对照截图数据。",
+    "eco_total_fen": null,
+    "std_total_fen": 95464,
+    "std_diff_fee_fen": 13542,
+    "eco_feeder_and_start_fen": null
+  },
+  "std_breakdown_fen": {
+    "engineering_start_fen": 15000,
+    "stencil_fee_fen": 5000,
+    "feeder_per_type_fen": 46400,
+    "solder_joint_fee_fen": 5225,
+    "other_fee_fen": 10297,
+    "diff_fee_fen": 13542,
+    "components_fee_fen": null,
+    "coupon_discount_fen": null,
+    "pcb_fee_fen": null,
+    "total_fen": 95464
   }
 }

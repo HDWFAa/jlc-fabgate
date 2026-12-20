@@ -47,9 +47,18 @@
       "updated_date": "2025-12-26"
     }
   ],
+  "cn_vs_intl_notes": [
+    "本规则表全部费率、免费券与器件库口径仅取嘉立创国内站（jlc.com）与立创商城国内站（szlcsc.com）公开资料，严禁混入 jlcpcb.com / lcsc.com 国际站规则。",
+    "one-less-reel 为国际站概念，国内站公开资料未检索到对应规则，已从本仓库全部计费/说明口径中清除且不纳入计费。"
+  ],
   "diff_fee_notice": {
     "status": "pending_local_order_verification",
-    "note": "2026-12-10 第三方实单（one-less-reel）显示：满足经济型条件的单面小板订单切换标准型时，官网可能额外计收动态「差价费」（实测约 ¥200.53），导致标准型实付高于经济型约 ¥100。因此本引擎默认启用经济型优先策略，未提供官网实单差额或未被工艺强制升级标准型时，禁止按纸面公式盲推单面切标准型。完成 Day-1 官网实单核价后可在此更新实测日期与触发边界。"
+    "evidence_level": "public_case",
+    "public_case_url": "https://www.amobbs.com/archiver/tid-5784657.html",
+    "public_case_date": "2023-09-21",
+    "public_case_std_total_fen": 95464,
+    "public_case_std_diff_fee_fen": 13542,
+    "note": "国内公开实单样本（阿莫论坛 polarbear，2023-09-21，tid-5784657.html）明细显示存在「差价费」¥135.42（总加工费 ¥954.64，含工程 ¥150 + 钢网 ¥50 + 换料 ¥464 + 焊点 ¥52.25 + 其他 ¥102.97 + 差价费 ¥135.42）。公开实单解释为“标准型算出的加工费低于经济型口径时加收补足”。目前无官方公开定义公式，被迫升级（双面/0201/细间距/BGA 等）是否仍收费待登录下单页核验；未录入官网实单差额前禁止按纸面公式盲推单面切标准型。"
   },
   "pcb_free_coupon_2026": {
     "allowed_copper_layers": [1, 2, 4, 6],
@@ -172,5 +181,36 @@
     "std_per_type": 800,
     "eco_discounted": 500,
     "std_discounted": 500
+  },
+  "smt_rates_cn_meta": {
+    "std_start_scope": "std_start=20000 仅限单面（工程费 15000 + 钢网费 5000）；双面合计为 40000（工程 30000 + 钢网 10000）",
+    "std_engineering_per_side_fen": 15000,
+    "std_stencil_per_side_fen": 5000,
+    "std_double_side_start_fen": 40000,
+    "solder_joint_per_joint_fen": 1,
+    "solder_joint_eda_gt1m2_millifen": 500,
+    "full_reel_coupon_per_reel_fen": 30000,
+    "eco_deduction_per_type_fen": 1500,
+    "std_deduction_per_type_fen": 300,
+    "full_reel_coupon_note": "每整盘购买一盘送 300 元换料费减免券（仅限所购整盘物料本身使用，多买累计）；经济型抵 15 元/种后 5 元/种，标准型抵 3 元/种后 5 元/种；非无条件价。",
+    "expedite_first2_days_per_day_fen": 30000,
+    "expedite_note": "SMT 加急减少 1–2 天按 300 元/天；第 3/4/5 天分别 500/700/900 元（server_guide_35491.html，2026-01-10）。",
+    "mail_in_handling_per_type_fen": 500,
+    "third_party_panelize_per_design_fen": 3000,
+    "batch_min_panel_assembly_fee_fen": 290,
+    "manual_soldering_engineering_fen": 2000,
+    "manual_soldering_per_joint_fen": 20,
+    "manual_soldering_status": "unverified_conflict_with_2021_0_1_yuan",
+    "manual_soldering_note": "官方手工焊接页（2026-03-03）写工程费 20 元 + 0.2 元/焊点，与 2021-01-30 旧问答 0.1 元/焊点冲突，待下单页复核。",
+    "pending_login_items": [
+      "差价费官方公式与单变量触发口径",
+      "被迫升级标准型（双面/0201/细间距/BGA）是否收差价费",
+      "核心对照样本（单面 20–40 种、扩展占比 >65%、qty=5 经济 vs 标准）",
+      "分板费/工艺边费/包装费/邮费/税费计法",
+      "标准型插件工程费与波峰焊单价",
+      "X-Ray 现行价（10元/片 vs 3元/面/片口径冲突）",
+      "经济型 vs 标准型器件单价是否同价",
+      "焊点费起计/最低消费/经济型起贴数"
+    ]
   }
 }

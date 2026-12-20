@@ -576,6 +576,8 @@ def render_audit_markdown(result: dict[str, Any]) -> str:
     lines.append(
         f"- **安全全消除换料降本**：可完全消除 `{bs['eliminable_extended_parts']}` 种扩展料，立省 `{money(bs['total_safe_saving_fen'])}` → 优化后小计 `{money(bs['eco_after_safe_swap_fen'])}`"
     )
+    if bc.get("std_start_breakdown_note"):
+        lines.append(f"- **标准型起步费构成**：{bc['std_start_breakdown_note']}")
     if bc.get("diff_fee_warning"):
         lines.append(f"- **官网「差价费」防误导提醒**：{bc['diff_fee_warning']}")
     if bs["cross_tier_net_fen"] is not None:

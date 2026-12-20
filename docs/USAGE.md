@@ -116,7 +116,7 @@ jlc-fabgate audit fixtures/fixture1_small_2layer --order fixtures/order_eco.json
 - **已排除项**：THT 插件 `1` 颗（不计入 ¥20 SMT 换料费）、DNP `0` 颗、非 BOM 图元 `0` 个
 - **经济型起步 + 换料小计**：`90.00 元`
 - **安全全消除换料降本**：可完全消除 `2` 种扩展料，立省 `40.00 元` → 优化后小计 `50.00 元`
-- **官网「差价费」防误导提醒**：单面且满足经济型 SMT 准入时，嘉立创官网可能对标准型订单叠加动态「差价费」（2026-12 实测单面小板叠加约 ¥200.53，导致标准型固定更贵约 ¥100）。在未录入官网实单差额（std_minus_eco_other_fen / std_diff_fee_fen）前，严禁按纸面公式盲切标准型；请优先采用经济型内部基础库平替降本。
+- **官网「差价费」防误导提醒**：单面且满足经济型 SMT 准入时，嘉立创国内站可能对标准型订单叠加动态「差价费」（参考国内公开实单：阿莫论坛 `polarbear` 2023-09-21，`tid-5784657.html`，总加工费 ¥954.64 中含差价费 ¥135.42；触发逻辑为标准型加工费低于经济型口径时补足，无官方公开公式、被迫升级是否收费仍待登录核验）。在未录入本人 2026 官网实单差额（`std_minus_eco_other_fen` / `std_diff_fee_fen`）前，严禁按纸面公式盲切标准型；请优先采用经济型内部基础库平替降本。
 
 ## 四、阻容级确定性电气安全护栏
 - **评估阻容总数**：`3` 颗 · 硬锁禁止（BLOCKED）`0` · 人工复核（NEEDS_REVIEW）`0` · 安全候选（CANDIDATE）`2` · 部分替换零收益拦截组 `0`
@@ -182,7 +182,7 @@ jlc-fabgate audit fixtures/fixture5_fault_corrupt --format md
 | 字段名 | 类型 | 默认值 | 可选值 / 说明 |
 | --- | --- | --- | --- |
 | `soldermask_color` | string | `"green"` | 阻焊色，支持中英文：`green`/`绿`/`绿油`、`red`/`红`、`blue`/`蓝`、`black`/`黑`、`white`/`白`、`yellow`/`黄`、`purple`/`紫`、`matte_black`/`哑黑` |
-| `surface_finish` | string | `"HASL"` | 表面处理：`HASL`/`有铅喷锡`、`LEAD_FREE_HASL`/`无铅喷锡`、`ENIG`/`沉金`、`OSP` |
+| `surface_finish` | string | `"OSP"` | 表面处理：`OSP`（2026-08-07 起替代喷锡券）、`ENIG`/`沉金`（仅 2/4/6 层可用免费券，单面板不支持沉金免费）；`HASL`/`有铅喷锡`、`LEAD_FREE_HASL`/`无铅喷锡` 产线仍可付费制造但免费券已取消 |
 | `pcb_quantity` | int | `5` | 打样片数；2026 免费打样券仅限 `5` 片 |
 | `customer_panelize` | bool | 从工程读取（通常 `false`） | 是否采用**客户拼板出货**；设为 `true` 直接击穿免费券 |
 | `factory_internal_panel` | bool | `false` | 是否为**工厂内部拼板**（不击穿免费券） |
@@ -203,7 +203,7 @@ jlc-fabgate audit fixtures/fixture5_fault_corrupt --format md
 | 字段名 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `full_reel_coupon_k` | int \| null | `0` | 可用于抵扣扩展料换料费的整盘购料券数量 `K`；不确定时可填 `null`（工具会严格返回未知，不盲算） |
-| `std_diff_fee_fen` | int \| null | `null` | 嘉立创官网标准型订单动态「差价费」（**整数分**，如 `20053` 表示 ¥200.53）；也可用 `std_diff_fee_yuan` 传字符串 `"200.53"` |
+| `std_diff_fee_fen` | int \| null | `null` | 嘉立创国内站标准型订单动态「差价费」（**整数分**，如 `13542` 表示阿莫论坛公开实单的 ¥135.42）；也可用 `std_diff_fee_yuan` 传字符串 `"135.42"`。注：标准型 `std_start=20000` 仅限单面（工程 ¥150 + 钢网 ¥50），双面为 `40000`（工程 ¥300 + 钢网 ¥100） |
 | `std_minus_eco_other_fen` | int \| null | `null` | 标准型“其他费用”减去经济型“其他费用”的差额（**整数分**，支持负数）；也可用 `std_minus_eco_other_yuan` 传字符串（如 `"-10.50"`） |
 | `actual_quote` | object | 不启用 | 可选实单对账块（含 `date`、`note`、`eco_total_fen`、`std_total_fen`、`std_diff_fee_fen`、`eco_feeder_and_start_fen`），见 [real_order_reconciliation.example.json](../fixtures/real_order_reconciliation.example.json) |
 
@@ -214,7 +214,7 @@ jlc-fabgate audit fixtures/fixture5_fault_corrupt --format md
 ```json
 {
   "soldermask_color": "green",
-  "surface_finish": "HASL",
+  "surface_finish": "OSP",
   "pcb_quantity": 5,
   "customer_panelize": false,
   "impedance_control": false,
@@ -236,7 +236,7 @@ jlc-fabgate audit fixtures/fixture5_fault_corrupt --format md
     "PWR_IN": 12.0,
     "PVDD": 24.0
   },
-  "std_diff_fee_yuan": "200.53"
+  "std_diff_fee_yuan": "135.42"
 }
 ```
 

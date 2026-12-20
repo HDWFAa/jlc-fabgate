@@ -54,7 +54,15 @@ class Rates:
                 raise ValueError(f"{key} 应为非负整数分")
 
 
-EXAMPLE = Rates("2026-cn-v3.0", 5000, 20000, 2000, 800, 500, 500)
+EXAMPLE = Rates("2026-cn-v4.1", 5000, 20000, 2000, 800, 500, 500)
+
+
+def load_rates_meta(rules_path: Path | None = None) -> dict[str, Any]:
+    """Load supplementary CN SMT rate breakdown metadata from data/rules_2026_cn.json."""
+    if rules_path is None:
+        rules_path = Path(__file__).resolve().parents[2] / "data" / "rules_2026_cn.json"
+    data = json.loads(rules_path.read_text(encoding="utf-8"))
+    return dict(data.get("smt_rates_cn_meta") or {})
 
 
 def load_rates(rules_path: Path | None = None) -> Rates:
@@ -321,6 +329,24 @@ def analyze_bom_cost(
     cross_tier_net_fen: int | None = None
     diff_fee_warning: str | None = None
 
+    # Mounting sides awareness: std_start=20000 covers single-sided only (eng 150 + stencil 50).
+    mounting_sides = order.get("mounting_sides") or (
+        fab_gates.get("evaluated_params", {}).get("mounting_sides") if fab_gates else None
+    )
+    std_start_breakdown_note: str | None = None
+    std_start_for_sides_fen: int | None = None
+    if mounting_sides == "both":
+        std_start_for_sides_fen = 40000
+        std_start_breakdown_note = (
+            "双面贴装须走标准型 SMT：双面起步费构成 = 工程费 ¥300.00（¥150/面 × 2）"
+            " + 钢网费 ¥100.00（¥50/面 × 2）= ¥400.00（请勿误套单面 std_start=¥200.00 口径）"
+        )
+    elif mounting_sides in ("top", "bottom"):
+        std_start_for_sides_fen = rates.std_start
+        std_start_breakdown_note = (
+            "单面标准型起步费构成：工程费 ¥150.00 + 钢网费 ¥50.00 = ¥200.00"
+        )
+
     if not eco_eligible:
         cross_tier_recommendation = "standard_required_by_process"
     elif eco_subtotal_fen is None or std_subtotal_fen is None:
@@ -328,9 +354,10 @@ def analyze_bom_cost(
     elif effective_x_fen is None:
         cross_tier_recommendation = "eco_default_pending_quote"
         diff_fee_warning = (
-            "单面且满足经济型 SMT 准入时，嘉立创官网可能对标准型订单叠加动态「差价费」"
-            "（2026-12 实测单面小板叠加约 ¥200.53，导致标准型固定更贵约 ¥100）。"
-            "在未录入官网实单差额（std_minus_eco_other_fen / std_diff_fee_fen）前，"
+            "单面且满足经济型 SMT 准入时，嘉立创国内站可能对标准型订单叠加动态「差价费」"
+            "（参考国内公开实单：阿莫论坛 polarbear 2023-09-21，tid-5784657.html，总加工费 ¥954.64 中含差价费 ¥135.42；"
+            "触发逻辑为标准型加工费低于经济型口径时补足，无官方公开公式、被迫升级是否收费仍待登录核验）。"
+            "在未录入本人 2026 官网实单差额（std_minus_eco_other_fen / std_diff_fee_fen）前，"
             "严禁按纸面公式盲切标准型；请优先采用经济型内部基础库平替降本。"
         )
         if theoretical_threshold_fen is not None and theoretical_threshold_fen > 0:
@@ -391,6 +418,8 @@ def analyze_bom_cost(
             "eco_subtotal_fen": eco_subtotal_fen,
             "eco_after_safe_swap_fen": eco_after_swap_fen,
             "std_subtotal_fen": std_subtotal_fen,
+            "std_start_for_sides_fen": std_start_for_sides_fen,
+            "mounting_sides": mounting_sides,
             "theoretical_threshold_fen": theoretical_threshold_fen,
             "verified_x_fen": effective_x_fen,
             "cross_tier_net_fen": cross_tier_net_fen,
@@ -398,6 +427,7 @@ def analyze_bom_cost(
             "eliminable_extended_parts": eliminable_part_count,
             "total_safe_saving_fen": total_safe_saving_fen,
         },
+        "std_start_breakdown_note": std_start_breakdown_note,
         "diff_fee_warning": diff_fee_warning,
         "unknown_reasons": unknown_reasons,
         "tht_excluded_from_smt_feeder": [

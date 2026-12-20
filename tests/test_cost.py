@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from jlc_fabgate.bom import load_catalog_overrides, read_bom
-from jlc_fabgate.cost import EXAMPLE, Counts, analyze_bom_cost, compare, money, parse_yuan
+from jlc_fabgate.cost import EXAMPLE, Counts, analyze_bom_cost, compare, load_rates, load_rates_meta, money, parse_yuan
 
 
 class CostArithmeticBaselineTest(unittest.TestCase):
@@ -155,6 +155,45 @@ class BomLedgerBehaviorTest(unittest.TestCase):
         self.assertEqual(res["summary"]["eco_subtotal_fen"], 7000)
         self.assertEqual(res["summary"]["cross_tier_recommendation"], "eco_default_pending_quote")
         self.assertIsNotNone(res["diff_fee_warning"])
+        self.assertIn("135.42", res["diff_fee_warning"])
+        self.assertNotIn("200.53", res["diff_fee_warning"])
+        self.assertNotIn("one-less-reel", res["diff_fee_warning"])
+
+    def test_v41_rates_meta_double_sided_start_and_public_reconciliation(self):
+        rates = load_rates()
+        self.assertEqual(rates.version, "2026-cn-v4.1")
+        self.assertEqual(
+            (rates.eco_start, rates.std_start, rates.eco_extended, rates.std_per_type, rates.eco_discounted, rates.std_discounted),
+            (5000, 20000, 2000, 800, 500, 500),
+        )
+        meta = load_rates_meta()
+        self.assertEqual(meta["std_engineering_per_side_fen"], 15000)
+        self.assertEqual(meta["std_stencil_per_side_fen"], 5000)
+        self.assertEqual(meta["std_double_side_start_fen"], 40000)
+        self.assertEqual(meta["full_reel_coupon_per_reel_fen"], 30000)
+        self.assertEqual(meta["manual_soldering_status"], "unverified_conflict_with_2021_0_1_yuan")
+
+        comps = [
+            {"designator": "R1", "lcsc": "C25744", "assembly_role": "SMD", "fitted": True, "library": "basic"},
+            {"designator": "R2", "lcsc": "C60490", "assembly_role": "SMD", "fitted": True, "library": "extended"},
+        ]
+        res_both = analyze_bom_cost(comps, catalog=None, order_config={"mounting_sides": "both"})
+        self.assertEqual(res_both["summary"]["std_start_for_sides_fen"], 40000)
+        self.assertIn("¥300.00", res_both["std_start_breakdown_note"])
+        self.assertIn("¥100.00", res_both["std_start_breakdown_note"])
+        self.assertIn("¥400.00", res_both["std_start_breakdown_note"])
+
+        sample = json.loads((ROOT / "fixtures" / "real_order_reconciliation.example.json").read_text(encoding="utf-8"))
+        self.assertEqual(sample["evidence_level"], "public_case")
+        self.assertIsNone(sample["actual_quote"]["eco_total_fen"])
+        self.assertEqual(sample["actual_quote"]["std_total_fen"], 95464)
+        self.assertEqual(sample["actual_quote"]["std_diff_fee_fen"], 13542)
+        bd = sample["std_breakdown_fen"]
+        self.assertEqual(
+            bd["engineering_start_fen"] + bd["stencil_fee_fen"] + bd["feeder_per_type_fen"]
+            + bd["solder_joint_fee_fen"] + bd["other_fee_fen"] + bd["diff_fee_fen"],
+            bd["total_fen"],
+        )
 
 
 if __name__ == "__main__":
