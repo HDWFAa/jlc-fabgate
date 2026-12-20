@@ -1,0 +1,1237 @@
+"""Strictly read-only EasyEDA Pro (.eprj3) folder-project parser (Stage 1 / v0.2).
+
+Implements:
+- Safe UTF-8 / UTF-8-SIG / GBK text decoding without modifying source files.
+- Line-record parsing (`{outer}||{inner}|`) with exact 1-indexed line error reporting.
+- V4 conflict resolution: higher `ticket` wins; on tie, lexicographically larger `client` wins.
+- Deletion tombstones (empty inner `""` or `{}`).
+- `CANVAS.unit` strict lowercase validation (`mil` / `mm` / `inch`).
+- `LAYER_PHYS.thickness` mil & 0.1 mm scale calibration.
+- Board outline bbox extraction (POLY R/CIRCLE/L/ARC/CARC/C, LINE, ARC) in mm (<= 0.1 mm).
+- Effective copper layer counting & empty inner layer detection.
+- Component resolution joining COMPONENT + ATTR + DEVICE + FOOTPRINT + SYMBOL + SCH.
+- SMD / THT / DNP / NON_BOM automatic classification, mounting sides, 0201/fine-pitch/BGA/drill/trace checks.
+- Pin-to-net graph extraction (PAD_NET + SYMBOL pin names + schematic fallback).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+from pathlib import Path
+from typing import Any
+
+MIL_TO_MM = 0.0254
+VALID_CANVAS_UNITS = {"mil", "mm", "inch"}
+COPPER_LAYER_TYPES = {"TOP", "BOTTOM", "SIGNAL", "PLANE", "INNER"}
+NON_BOM_KEYWORDS = ("QRCODE", "QR_CODE", "二维码", "LOGO", "FIDUCIAL", "MARK", "FRAME", "TITLEBLOCK", "图框")
+THT_PACKAGE_HINTS = ("插件", "直插", "HDR", "PZ2.54", "PH2.0", "XH2.54", "DIP", "THT", "THROUGH", "AXIAL", "RADIAL", "TO-220", "TO-92")
+BGA_HINTS = ("BGA", "WLCSP", "FBGA", "LFBGA", "TFBGA", "VFBGA", "UFBGA", "CSP")
+TINY_PACKAGE_RE = re.compile(r"(?:^|[^0-9A-Z])(0201|01005)(?:[^0-9A-Z]|$)", re.IGNORECASE)
+
+
+def decode_text_safe(raw: bytes) -> str:
+    """Decode UTF-8-SIG / UTF-8 / GBK safely."""
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        try:
+            return raw.decode("gbk")
+        except UnicodeDecodeError:
+            return raw.decode("utf-8", errors="replace")
+
+
+def compute_dir_sha256(project_path: Path) -> str:
+    """Compute a deterministic SHA-256 fingerprint of all files in a project folder (read-only)."""
+    root = project_path.parent if project_path.is_file() else project_path
+    h = hashlib.sha256()
+    for path in sorted(p for p in root.rglob("*") if p.is_file()):
+        rel = path.relative_to(root).as_posix().encode("utf-8")
+        h.update(rel)
+        h.update(b"\x00")
+        h.update(path.read_bytes())
+        h.update(b"\x00")
+    return h.hexdigest()
+
+
+def _normalize_id(raw_id: Any) -> tuple[str, Any]:
+    """Normalize record ID (which may be a stringified JSON array like '[\"LAYER\",1]')."""
+    val = raw_id
+    if isinstance(raw_id, str):
+        t = raw_id.strip()
+        if t.startswith("[") and t.endswith("]"):
+            try:
+                parsed = json.loads(t)
+                if isinstance(parsed, list):
+                    val = parsed
+            except json.JSONDecodeError:
+                pass
+    if isinstance(val, list):
+        return ",".join(str(x) for x in val), val
+    return str(val if val is not None else ""), val
+
+
+def _extract_layer_id(outer_id_val: Any, inner: dict[str, Any]) -> int | None:
+    """Extract numeric layerId from either inner['layerId'] or outer id ['LAYER', N]."""
+    raw = inner.get("layerId")
+    if raw is None:
+        raw = inner.get("layer")
+    if isinstance(raw, list) and len(raw) >= 2:
+        raw = raw[1]
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str) and raw.isdigit():
+        return int(raw)
+    if isinstance(outer_id_val, list) and len(outer_id_val) >= 2:
+        try:
+            return int(outer_id_val[1])
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def parse_document_file(file_path: Path, rel_label: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Parse an .epcb2/.esch2/.epan2 file into DOCHEAD segments with exact line error reporting.
+
+    Returns (segments, parse_errors).
+    """
+    text = decode_text_safe(file_path.read_bytes())
+    segments: list[dict[str, Any]] = []
+    parse_errors: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+
+    for line_no, raw_line in enumerate(text.splitlines(), 1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        sep = line.find("||")
+        if sep < 0:
+            parse_errors.append(
+                {
+                    "file": rel_label,
+                    "line_no": line_no,
+                    "reason": "缺少记录分隔符 '||'",
+                    "snippet": line[:120],
+                }
+            )
+            continue
+        outer_str = line[:sep]
+        inner_str = line[sep + 2 :]
+        if inner_str.endswith("|"):
+            inner_str = inner_str[:-1]
+        try:
+            outer = json.loads(outer_str)
+        except json.JSONDecodeError as exc:
+            parse_errors.append(
+                {
+                    "file": rel_label,
+                    "line_no": line_no,
+                    "reason": f"外层 JSON 语法损坏：{exc.msg} (列 {exc.colno})",
+                    "snippet": line[:120],
+                }
+            )
+            continue
+        if not isinstance(outer, dict):
+            parse_errors.append(
+                {
+                    "file": rel_label,
+                    "line_no": line_no,
+                    "reason": "外层记录不是 JSON 对象",
+                    "snippet": line[:120],
+                }
+            )
+            continue
+        try:
+            inner = json.loads(inner_str) if inner_str else ""
+        except json.JSONDecodeError as exc:
+            parse_errors.append(
+                {
+                    "file": rel_label,
+                    "line_no": line_no,
+                    "reason": f"内层 JSON 语法损坏：{exc.msg} (列 {exc.colno})",
+                    "snippet": line[:120],
+                }
+            )
+            continue
+
+        rec_type = str(outer.get("type") or "")
+        id_str, id_val = _normalize_id(outer.get("id"))
+        raw_ticket = outer.get("ticket", 0)
+        try:
+            ticket = float(raw_ticket) if raw_ticket is not None else 0.0
+        except (TypeError, ValueError):
+            ticket = 0.0
+
+        if rec_type == "DOCHEAD":
+            if not isinstance(inner, dict):
+                parse_errors.append(
+                    {
+                        "file": rel_label,
+                        "line_no": line_no,
+                        "reason": "DOCHEAD 内层数据不是 JSON 对象",
+                        "snippet": line[:120],
+                    }
+                )
+                continue
+            uuid = str(inner.get("uuid") or f"doc{len(segments)}")
+            doc_type = str(inner.get("docType") or "")
+            client = str(inner.get("client") or outer.get("client") or "")
+            # Merge repeated DOCHEAD prefix when current segment only holds META records.
+            if cur is not None and cur["uuid"] == uuid and all(r["type"] == "META" for r in cur["records"]):
+                if doc_type:
+                    cur["docType"] = doc_type
+                if client:
+                    cur["client"] = client
+                continue
+            cur = {
+                "uuid": uuid,
+                "docType": doc_type,
+                "client": client,
+                "head": inner,
+                "file": rel_label,
+                "records": [],
+            }
+            segments.append(cur)
+            continue
+
+        if cur is None:
+            cur = {
+                "uuid": "implicit-doc0",
+                "docType": "",
+                "client": "",
+                "head": {},
+                "file": rel_label,
+                "records": [],
+            }
+            segments.append(cur)
+
+        rec_client = str(outer.get("client") or cur.get("client") or "")
+        cur["records"].append(
+            {
+                "type": rec_type,
+                "id": id_str,
+                "id_val": id_val,
+                "ticket": ticket,
+                "client": rec_client,
+                "data": inner,
+                "line_no": line_no,
+            }
+        )
+
+    return segments, parse_errors
+
+
+def resolve_v4_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Apply V4 conflict resolution: higher ticket wins; on tie, larger client wins.
+
+    Empty string `""` or empty dict `{}` acts as a deletion tombstone.
+    """
+    winners: dict[tuple[str, str], dict[str, Any]] = {}
+    for rec in records:
+        key = (rec["type"], rec["id"])
+        prev = winners.get(key)
+        if prev is None:
+            winners[key] = rec
+            continue
+        cur_rank = (rec["ticket"], rec["client"])
+        prev_rank = (prev["ticket"], prev["client"])
+        if cur_rank >= prev_rank:
+            winners[key] = rec
+
+    active: list[dict[str, Any]] = []
+    for rec in winners.values():
+        data = rec["data"]
+        if data == "" or data is None:
+            continue
+        if isinstance(data, dict) and len(data) == 0:
+            continue
+        active.append(rec)
+    return active
+
+
+def _points_from_single_path(path: list[Any]) -> list[tuple[float, float]]:
+    """Extract bounding points from an EasyEDA single polygon path array."""
+    pts: list[tuple[float, float]] = []
+    if not path or not isinstance(path, list):
+        return pts
+    head = path[0]
+    if head == "R" and len(path) >= 5:
+        x, y, w, h = float(path[1]), float(path[2]), float(path[3]), float(path[4])
+        rot = float(path[5]) if len(path) >= 6 and isinstance(path[5], (int, float)) else 0.0
+        # EasyEDA R: x, y is top-left (in Y-up or Y-down, width along +x, height along -y/+y).
+        # Compute 4 corners relative to (x, y) and rotate by rot degrees.
+        rad = math.radians(rot)
+        ca, sa = math.cos(rad), math.sin(rad)
+        for dx, dy in ((0.0, 0.0), (w, 0.0), (w, -h), (0.0, -h)):
+            rx = x + dx * ca - dy * sa
+            ry = y + dx * sa + dy * ca
+            pts.append((rx, ry))
+        return pts
+    if head == "CIRCLE" and len(path) >= 4:
+        cx, cy, r = float(path[1]), float(path[2]), abs(float(path[3]))
+        pts.extend([(cx - r, cy), (cx + r, cy), (cx, cy - r), (cx, cy + r)])
+        return pts
+
+    # Generic vertex stream: X Y ("L"|"ARC"|"CARC"|"C") ...
+    i = 0
+    n = len(path)
+    mode = "L"
+    while i < n:
+        tok = path[i]
+        if isinstance(tok, str):
+            mode = tok.upper()
+            i += 1
+            continue
+        if mode in ("ARC", "CARC"):
+            # EasyEDA ARC in path: angle, endX, endY  OR  endX, endY, angle
+            if i + 2 < n and all(isinstance(path[j], (int, float)) for j in (i, i + 1, i + 2)):
+                # Include endpoints conservatively; if previous point exists, sample midpoint bulge.
+                a0, a1, a2 = float(path[i]), float(path[i + 1]), float(path[i + 2])
+                # Heuristic: in EasyEDA cn/pcb/shape.md: startX startY ARC angle endX endY
+                # In older style: endX endY angle. Handle both safely when coords exist.
+                if pts and abs(a0) <= 360.0 and (abs(a1) > 0 or abs(a2) > 0):
+                    angle_deg, ex, ey = a0, a1, a2
+                else:
+                    ex, ey, angle_deg = a0, a1, a2
+                if pts and abs(angle_deg) > 1e-3:
+                    sx, sy = pts[-1]
+                    pts.extend(_sample_arc_points(sx, sy, ex, ey, angle_deg))
+                pts.append((ex, ey))
+                i += 3
+                continue
+        if i + 1 < n and isinstance(path[i], (int, float)) and isinstance(path[i + 1], (int, float)):
+            pts.append((float(path[i]), float(path[i + 1])))
+            i += 2
+        else:
+            i += 1
+    return pts
+
+
+def _sample_arc_points(
+    sx: float, sy: float, ex: float, ey: float, angle_deg: float, steps: int = 16
+) -> list[tuple[float, float]]:
+    """Sample points along a circular arc defined by start, end, and sweep angle (degrees)."""
+    dx, dy = ex - sx, ey - sy
+    chord = math.hypot(dx, dy)
+    if chord < 1e-9 or abs(angle_deg) < 1e-6 or abs(angle_deg) >= 359.999:
+        return [(sx, sy), (ex, ey)]
+    rad = math.radians(angle_deg)
+    half = rad / 2.0
+    sin_half = math.sin(half)
+    if abs(sin_half) < 1e-9:
+        return [(sx, sy), (ex, ey)]
+    radius = abs(chord / (2.0 * sin_half))
+    midx, midy = (sx + ex) / 2.0, (sy + ey) / 2.0
+    d_center = chord / (2.0 * math.tan(half))
+    # Perpendicular to chord
+    nx, ny = -dy / chord, dx / chord
+    cx = midx + nx * d_center
+    cy = midy + ny * d_center
+    start_ang = math.atan2(sy - cy, sx - cx)
+    out: list[tuple[float, float]] = []
+    for k in range(steps + 1):
+        a = start_ang + rad * (k / steps)
+        out.append((cx + radius * math.cos(a), cy + radius * math.sin(a)))
+    return out
+
+
+def _extract_outline_bbox_mm(active_recs: list[dict[str, Any]]) -> tuple[float | None, float | None, str]:
+    """Compute board outline width & height in mm from layer 11 primitives."""
+    pts: list[tuple[float, float]] = []
+    outline_sources = 0
+    for rec in active_recs:
+        tp = rec["type"]
+        d = rec["data"]
+        if not isinstance(d, dict):
+            continue
+        lid = _extract_layer_id(rec["id_val"], d)
+        if lid != 11:
+            continue
+        if tp == "POLY":
+            path = d.get("path")
+            if isinstance(path, list) and path:
+                if isinstance(path[0], list):
+                    for sub in path:
+                        pts.extend(_points_from_single_path(sub))
+                else:
+                    pts.extend(_points_from_single_path(path))
+                outline_sources += 1
+        elif tp == "LINE":
+            if all(isinstance(d.get(k), (int, float)) for k in ("startX", "startY", "endX", "endY")):
+                pts.append((float(d["startX"]), float(d["startY"])))
+                pts.append((float(d["endX"]), float(d["endY"])))
+                outline_sources += 1
+        elif tp in ("ARC", "CARC"):
+            if all(isinstance(d.get(k), (int, float)) for k in ("startX", "startY", "endX", "endY")):
+                ang = float(d.get("angle", 0.0) or 0.0)
+                pts.extend(
+                    _sample_arc_points(
+                        float(d["startX"]), float(d["startY"]), float(d["endX"]), float(d["endY"]), ang
+                    )
+                )
+                outline_sources += 1
+    if not pts:
+        return None, None, "missing_outline_layer11"
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    w_mm = round((max(xs) - min(xs)) * MIL_TO_MM, 3)
+    h_mm = round((max(ys) - min(ys)) * MIL_TO_MM, 3)
+    return w_mm, h_mm, f"layer11_bbox ({outline_sources} primitives, mil->mm)"
+
+
+def _calibrate_thickness_mm(active_recs: list[dict[str, Any]]) -> tuple[float | None, str]:
+    """Sum LAYER_PHYS thicknesses with mil vs 0.1 mm unit calibration."""
+    entries: list[tuple[int | None, float, str]] = []
+    explicit_unit: str | None = None
+    for rec in active_recs:
+        if rec["type"] != "LAYER_PHYS":
+            continue
+        d = rec["data"]
+        if not isinstance(d, dict):
+            continue
+        th = d.get("thickness")
+        if isinstance(th, (int, float)) and th > 0:
+            lid = _extract_layer_id(rec["id_val"], d)
+            mat = str(d.get("material") or "").upper()
+            entries.append((lid, float(th), mat))
+        if isinstance(d.get("thicknessUnit"), str):
+            explicit_unit = d["thicknessUnit"].strip().lower()
+        elif isinstance(d.get("unit"), str):
+            explicit_unit = d["unit"].strip().lower()
+
+    if not entries:
+        return None, "missing_layer_phys"
+
+    total_raw = sum(v for _, v, _ in entries)
+    copper_vals = [v for lid, v, mat in entries if lid in (1, 2, *range(15, 47)) or mat == "COPPER"]
+
+    if explicit_unit == "0.1mm":
+        return round(total_raw * 0.1, 3), "layer_phys_explicit_0.1mm"
+    if explicit_unit == "mm":
+        return round(total_raw, 3), "layer_phys_explicit_mm"
+    if explicit_unit == "mil":
+        return round(total_raw * MIL_TO_MM, 3), "layer_phys_explicit_mil"
+
+    # Auto-calibrate:
+    # Real EasyEDA Pro .epcb2 files store thickness in mil (1.6 mm = 62.994 mil; 1oz copper = 1.378 mil).
+    # V4 0.1 mm-scaled records store thickness in 0.1 mm tenths (1.6 mm = 16.0; 1oz copper = 0.35).
+    max_copper = max(copper_vals) if copper_vals else 0.0
+    if 3.0 <= total_raw <= 26.0 and max_copper <= 0.8:
+        return round(total_raw * 0.1, 3), "layer_phys_0.1mm_scaled"
+    return round(total_raw * MIL_TO_MM, 3), "layer_phys_mil_to_mm"
+
+
+def _analyze_footprint_geometry(pads: list[dict[str, Any]], fp_title: str, dev_title: str) -> dict[str, Any]:
+    """Analyze footprint pads to determine SMD/THT, pitch, BGA pad size, and hole count."""
+    smd_pads = 0
+    tht_pads = 0
+    pad_centers_mm: list[tuple[float, float]] = []
+    round_pad_diams_mm: list[float] = []
+
+    for pad in pads:
+        if not isinstance(pad, dict):
+            continue
+        lid = pad.get("layerId")
+        hole = pad.get("hole")
+        has_hole = False
+        if isinstance(hole, dict):
+            hw = float(hole.get("width") or 0)
+            hh = float(hole.get("height") or 0)
+            if hw > 0 or hh > 0:
+                has_hole = True
+        elif isinstance(hole, list) and len(hole) >= 2:
+            # Older array format ["ROUND", diam, ...]
+            try:
+                if float(hole[1]) > 0:
+                    has_hole = True
+            except (TypeError, ValueError):
+                pass
+
+        if lid == 12 or has_hole:
+            tht_pads += 1
+        else:
+            smd_pads += 1
+
+        cx = pad.get("centerX")
+        cy = pad.get("centerY")
+        if isinstance(cx, (int, float)) and isinstance(cy, (int, float)):
+            pad_centers_mm.append((float(cx) * MIL_TO_MM, float(cy) * MIL_TO_MM))
+
+        dp = pad.get("defaultPad")
+        if isinstance(dp, dict):
+            ptype = str(dp.get("padType") or "").upper()
+            pw = float(dp.get("width") or 0) * MIL_TO_MM
+            ph = float(dp.get("height") or 0) * MIL_TO_MM
+            if ptype in ("ELLIPSE", "CIRCLE", "ROUND") and pw > 0:
+                round_pad_diams_mm.append(min(pw, ph) if ph > 0 else pw)
+
+    # Compute minimum center-to-center pitch between distinct pads.
+    min_pitch_mm: float | None = None
+    if len(pad_centers_mm) >= 2:
+        for i in range(len(pad_centers_mm)):
+            x1, y1 = pad_centers_mm[i]
+            for j in range(i + 1, len(pad_centers_mm)):
+                x2, y2 = pad_centers_mm[j]
+                dist = math.hypot(x2 - x1, y2 - y1)
+                if dist > 0.05:  # ignore duplicated overlapping pad records
+                    if min_pitch_mm is None or dist < min_pitch_mm:
+                        min_pitch_mm = dist
+
+    combined_name = f"{fp_title} {dev_title}".upper()
+    # BGA detection: explicit name OR 2D grid of >= 9 round SMD pads (>= 3 distinct X and >= 3 distinct Y).
+    distinct_x = len({round(x, 2) for x, _ in pad_centers_mm})
+    distinct_y = len({round(y, 2) for _, y in pad_centers_mm})
+    is_bga = any(h in combined_name for h in BGA_HINTS) or (
+        smd_pads >= 9 and tht_pads == 0 and len(round_pad_diams_mm) >= 9 and distinct_x >= 3 and distinct_y >= 3
+    )
+
+    return {
+        "pad_count": len(pads),
+        "smd_pad_count": smd_pads,
+        "tht_pad_count": tht_pads,
+        "min_pitch_mm": round(min_pitch_mm, 4) if min_pitch_mm is not None else None,
+        "is_bga": is_bga,
+        "min_bga_pad_mm": round(min(round_pad_diams_mm), 4) if (is_bga and round_pad_diams_mm) else None,
+    }
+
+
+def _classify_component_role(
+    designator: str,
+    device_name: str,
+    footprint_name: str,
+    supplier_fp: str,
+    lcsc: str | None,
+    add_into_bom: str,
+    value: str,
+    fp_geom: dict[str, Any],
+) -> tuple[str, str]:
+    """Classify a component into NON_BOM, DNP, THT, or SMD with an audit reason."""
+    combined = f"{designator} {device_name} {footprint_name} {supplier_fp}".upper()
+    if fp_geom["pad_count"] == 0 and (any(k in combined for k in NON_BOM_KEYWORDS) or not lcsc):
+        return "NON_BOM", "0 焊盘非电气图元（如二维码/标识/机械框）"
+    if any(k in combined for k in ("QRCODE", "QR_CODE", "二维码", "FIDUCIAL")):
+        return "NON_BOM", "非 BOM 工艺标识/二维码图元"
+
+    bom_flag = add_into_bom.strip().lower()
+    if bom_flag in {"no", "false", "0", "否"}:
+        return "DNP", f"Add into BOM={add_into_bom}"
+    val_upper = value.strip().upper()
+    if val_upper in {"DNP", "NC", "NM", "DO NOT POPULATE", "不贴", "不装"} or "DNP" in val_upper.split():
+        return "DNP", f"器件值标记为不贴装 ({value})"
+
+    # THT vs SMD determination.
+    tht_pads = fp_geom["tht_pad_count"]
+    smd_pads = fp_geom["smd_pad_count"]
+    fp_text = f"{footprint_name} {supplier_fp}".upper()
+
+    if smd_pads == 0 and tht_pads > 0:
+        return "THT", f"全部 {tht_pads} 个焊盘为通孔插装焊盘"
+    if any(h in fp_text for h in THT_PACKAGE_HINTS) and smd_pads == 0:
+        return "THT", f"封装标识为插件 ({supplier_fp or footprint_name})"
+    if smd_pads > 0 and tht_pads > 0:
+        # Hybrid SMT connector (e.g. Type-C with SMD signal pads + THT shield/locator pegs).
+        if smd_pads >= 4 or "SMD" in fp_text or "SMT" in fp_text:
+            return "SMD", f"混合贴片器件（{smd_pads} SMD 焊盘 + {tht_pads} 通孔定位/屏蔽脚）"
+        return "THT", f"主电气脚为插件（{tht_pads} 通孔焊盘 / {smd_pads} 贴片焊盘）"
+    return "SMD", f"贴片器件（{smd_pads} SMD 焊盘）" if smd_pads else "默认贴片器件"
+
+
+def _extract_lcsc(attrs: dict[str, Any], dev_attrs: dict[str, Any]) -> str | None:
+    """Extract normalized LCSC part number (e.g. C1525) from component/device attributes."""
+    for src in (attrs, dev_attrs):
+        for key in ("Supplier Part", "LCSC Part", "LCSC", "LCSC Part Number", "立创商城编号"):
+            raw = src.get(key)
+            if isinstance(raw, str):
+                m = re.search(r"\b(C\d{3,})\b", raw.strip().upper())
+                if m:
+                    return m.group(1)
+    return None
+
+
+def _extract_symbol_pins(symbol_segments: dict[str, dict[str, Any]]) -> dict[str, dict[str, str]]:
+    """Map symbol_uuid -> {pin_number: pin_name}."""
+    result: dict[str, dict[str, str]] = {}
+    for sym_uuid, seg in symbol_segments.items():
+        active = resolve_v4_records(seg["records"])
+        pin_attrs: dict[str, dict[str, str]] = {}
+        for rec in active:
+            if rec["type"] == "ATTR" and isinstance(rec["data"], dict):
+                pid = rec["data"].get("parentId")
+                k = rec["data"].get("key")
+                v = rec["data"].get("value")
+                if pid and k in ("Pin Name", "Pin Number") and v is not None:
+                    pin_attrs.setdefault(str(pid), {})[str(k)] = str(v)
+        num_to_name: dict[str, str] = {}
+        for attrs in pin_attrs.values():
+            pnum = attrs.get("Pin Number")
+            pname = attrs.get("Pin Name")
+            if pnum:
+                num_to_name[str(pnum).strip()] = str(pname or pnum).strip()
+        result[sym_uuid] = num_to_name
+    return result
+
+
+def _parse_schematic_enrichment(
+    sch_files: list[Path], project_root: Path
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], list[str]]:
+    """Parse linked .esch2 files to extract component attributes, symbol pin names, and passive comments."""
+    by_designator: dict[str, dict[str, Any]] = {}
+    parse_errors: list[dict[str, Any]] = []
+    untrusted_comments: list[str] = []
+
+    for sf in sch_files:
+        rel = sf.relative_to(project_root).as_posix()
+        segs, errs = parse_document_file(sf, rel)
+        parse_errors.extend(errs)
+        sym_segs = {s["uuid"]: s for s in segs if s["docType"] == "SYMBOL"}
+        sym_pins = _extract_symbol_pins(sym_segs)
+        dev_metas: dict[str, dict[str, Any]] = {}
+        for s in segs:
+            if s["docType"] == "DEVICE":
+                for rec in resolve_v4_records(s["records"]):
+                    if rec["type"] == "META" and isinstance(rec["data"], dict):
+                        dev_metas[s["uuid"]] = rec["data"]
+
+        for s in segs:
+            if s["docType"] != "SCH_PAGE":
+                continue
+            active = resolve_v4_records(s["records"])
+            attrs_by_parent: dict[str, dict[str, Any]] = {}
+            for rec in active:
+                tp = rec["type"]
+                d = rec["data"]
+                if not isinstance(d, dict):
+                    continue
+                if tp == "ATTR":
+                    pid = str(d.get("parentId") or "")
+                    if pid and d.get("key") is not None:
+                        attrs_by_parent.setdefault(pid, {})[str(d["key"])] = d.get("value")
+                elif tp in ("TEXT", "STRING"):
+                    txt = str(d.get("text") or d.get("value") or "").strip()
+                    if txt:
+                        untrusted_comments.append(txt)
+
+            for rec in active:
+                if rec["type"] != "COMPONENT":
+                    continue
+                cid = rec["id"]
+                cattrs = attrs_by_parent.get(cid, {})
+                des = str(cattrs.get("Designator") or "").strip()
+                if not des or des.endswith("?"):
+                    continue
+                sym_uuid = str(cattrs.get("Symbol") or "")
+                dev_uuid = str(cattrs.get("Device") or "")
+                dev_meta = dev_metas.get(dev_uuid, {})
+                dev_attrs = dev_meta.get("attributes", {}) if isinstance(dev_meta.get("attributes"), dict) else {}
+                entry = by_designator.setdefault(des, {})
+                if sym_uuid and sym_uuid in sym_pins:
+                    entry["pin_names"] = sym_pins[sym_uuid]
+                if cattrs.get("Value") and not entry.get("value"):
+                    entry["value"] = str(cattrs["Value"])
+                if cattrs.get("Add into BOM") is not None:
+                    entry["add_into_bom"] = str(cattrs["Add into BOM"])
+                lcsc = _extract_lcsc(cattrs, dev_attrs)
+                if lcsc and not entry.get("lcsc"):
+                    entry["lcsc"] = lcsc
+                if dev_meta.get("title") and not entry.get("device_name"):
+                    entry["device_name"] = str(dev_meta["title"])
+                if dev_attrs.get("LCSC Part Name") and not entry.get("description"):
+                    entry["description"] = str(dev_attrs["LCSC Part Name"])
+
+    return by_designator, parse_errors, untrusted_comments
+
+
+def _find_project_root_and_index(path: Path) -> tuple[Path, Path]:
+    """Locate the project root folder and its .eprj3 index JSON file."""
+    if not path.exists():
+        raise FileNotFoundError(f"工程路径不存在：{path}")
+    if path.is_file():
+        if path.suffix.lower() != ".eprj3":
+            raise ValueError(f"不支持的文件类型：{path.name}（请传入 .eprj3 工程目录或 .eprj3 索引文件）")
+        return path.parent, path
+    index_files = sorted(path.glob("*.eprj3"))
+    if not index_files:
+        raise FileNotFoundError(f"目录 {path} 中未找到 .eprj3 工程索引文件")
+    return path, index_files[0]
+
+
+def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict[str, Any]:
+    """Read-only inspection of an EasyEDA Pro .eprj3 folder project.
+
+    Returns a structured dictionary with:
+    - status: 'ok' | 'needs_board_selection' | 'warning' | 'error'
+    - board dimensions (mm), copper layers & empty layer flags, thickness (mm), mounting sides
+    - component list split into SMD / THT / DNP / NON_BOM
+    - fine-pitch / BGA / 0201 / drill density / min trace width features
+    - basic netlist & pin-to-net connections
+    - parse_errors (with exact file & line_no) and warnings
+    """
+    path = Path(project_path)
+    try:
+        root, index_path = _find_project_root_and_index(path)
+    except (FileNotFoundError, ValueError) as exc:
+        return {
+            "status": "error",
+            "error": str(exc),
+            "parse_errors": [],
+            "warnings": [],
+        }
+
+    try:
+        idx = json.loads(decode_text_safe(index_path.read_bytes()))
+    except json.JSONDecodeError as exc:
+        return {
+            "status": "error",
+            "error": f"工程索引文件 {index_path.name} JSON 损坏：第 {exc.lineno} 行第 {exc.colno} 列 ({exc.msg})",
+            "parse_errors": [
+                {
+                    "file": index_path.name,
+                    "line_no": exc.lineno,
+                    "reason": f"索引 JSON 语法损坏：{exc.msg}",
+                    "snippet": "",
+                }
+            ],
+            "warnings": [],
+        }
+
+    if not isinstance(idx, dict):
+        return {"status": "error", "error": "索引文件顶层不是 JSON 对象", "parse_errors": [], "warnings": []}
+
+    project_name = str(idx.get("name") or index_path.stem)
+    profile = idx.get("profile") if isinstance(idx.get("profile"), dict) else {}
+
+    # Scan all source files under root.
+    doc_files = sorted(
+        p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in {".epcb2", ".esch2", ".epan2"}
+    )
+    if not doc_files:
+        return {
+            "status": "error",
+            "error": ".eprj3 仅是工程索引，请提供包含 pcb/ 与 sch/ 源码文件的完整工程文件夹",
+            "parse_errors": [],
+            "warnings": [],
+        }
+
+    # Build uuid -> file mapping by scanning DOCHEAD lines.
+    uuid_to_file: dict[str, Path] = {}
+    for df in doc_files:
+        text = decode_text_safe(df.read_bytes())
+        for raw_line in text.splitlines():
+            t = raw_line.strip()
+            if not t.startswith('{"type":"DOCHEAD"') and '"DOCHEAD"' not in t[:40]:
+                continue
+            sep = t.find("||")
+            if sep <= 0:
+                continue
+            tail = t[sep + 2 :]
+            if tail.endswith("|"):
+                tail = tail[:-1]
+            try:
+                inner = json.loads(tail)
+                if isinstance(inner, dict) and inner.get("uuid"):
+                    uuid_to_file[str(inner["uuid"])] = df
+            except json.JSONDecodeError:
+                continue
+
+    boards_map = profile.get("boards") if isinstance(profile.get("boards"), dict) else {}
+    pcbs_map = profile.get("pcbs") if isinstance(profile.get("pcbs"), dict) else {}
+    schs_map = profile.get("schematics") if isinstance(profile.get("schematics"), dict) else {}
+    sheets_map = profile.get("sheets") if isinstance(profile.get("sheets"), dict) else {}
+    panels_map = profile.get("panels") if isinstance(profile.get("panels"), dict) else {}
+
+    # Build available PCB targets.
+    pcb_targets: list[dict[str, Any]] = []
+    for p_info in pcbs_map.values():
+        if not isinstance(p_info, dict):
+            continue
+        p_uuid = str(p_info.get("uuid") or "")
+        b_uuid = str(p_info.get("board") or "")
+        b_info = boards_map.get(b_uuid, {}) if isinstance(boards_map.get(b_uuid), dict) else {}
+        p_file = uuid_to_file.get(p_uuid)
+        if p_file is None:
+            # Fallback by title filename match.
+            title = str(p_info.get("title") or "")
+            cand = root / "pcb" / f"{title}.epcb2"
+            if cand.exists():
+                p_file = cand
+        if p_file is not None:
+            pcb_targets.append(
+                {
+                    "board_id": b_uuid or p_uuid,
+                    "board_title": str(b_info.get("title") or p_info.get("title") or p_uuid),
+                    "pcb_uuid": p_uuid,
+                    "pcb_title": str(p_info.get("title") or p_file.stem),
+                    "pcb_file": p_file,
+                    "pcb_rel": p_file.relative_to(root).as_posix(),
+                }
+            )
+
+    # Fallback if profile.pcbs was empty: discover .epcb2 files directly.
+    if not pcb_targets:
+        for pf in sorted(p for p in doc_files if p.suffix.lower() == ".epcb2"):
+            pcb_targets.append(
+                {
+                    "board_id": pf.stem,
+                    "board_title": pf.stem,
+                    "pcb_uuid": pf.stem,
+                    "pcb_title": pf.stem,
+                    "pcb_file": pf,
+                    "pcb_rel": pf.relative_to(root).as_posix(),
+                }
+            )
+
+    if not pcb_targets:
+        return {
+            "status": "error",
+            "error": "工程中未找到任何 .epcb2 PCB 源码文件",
+            "parse_errors": [],
+            "warnings": [],
+        }
+
+    # Multi-board selection check.
+    selected: dict[str, Any] | None = None
+    if len(pcb_targets) > 1 and not board_id:
+        return {
+            "status": "needs_board_selection",
+            "project_name": project_name,
+            "project_root": str(root),
+            "message": f"检测到多板工程（共 {len(pcb_targets)} 个 PCB），请通过 --board / board_id 指定目标板卡",
+            "available_boards": [
+                {
+                    "board_id": t["board_id"],
+                    "board_title": t["board_title"],
+                    "pcb_uuid": t["pcb_uuid"],
+                    "pcb_title": t["pcb_title"],
+                    "pcb_file": t["pcb_rel"],
+                }
+                for t in pcb_targets
+            ],
+            "parse_errors": [],
+            "warnings": [],
+        }
+
+    if board_id:
+        needle = board_id.strip()
+        for t in pcb_targets:
+            if needle in {t["board_id"], t["pcb_uuid"], t["pcb_title"], t["board_title"], t["pcb_file"].stem}:
+                selected = t
+                break
+        if selected is None:
+            return {
+                "status": "error",
+                "error": f"未找到指定的板卡 '{board_id}'，可选板卡：{[t['pcb_title'] for t in pcb_targets]}",
+                "available_boards": [
+                    {"board_id": t["board_id"], "pcb_uuid": t["pcb_uuid"], "pcb_title": t["pcb_title"]}
+                    for t in pcb_targets
+                ],
+                "parse_errors": [],
+                "warnings": [],
+            }
+    else:
+        selected = pcb_targets[0]
+
+    # Parse selected PCB file.
+    pcb_segs, parse_errors = parse_document_file(selected["pcb_file"], selected["pcb_rel"])
+    warnings: list[str] = []
+
+    pcb_seg = next((s for s in reversed(pcb_segs) if s["docType"] == "PCB"), None)
+    if pcb_seg is None:
+        return {
+            "status": "error",
+            "project_name": project_name,
+            "error": f"文件 {selected['pcb_rel']} 中未找到有效 PCB 文档段",
+            "parse_errors": parse_errors,
+            "warnings": warnings,
+        }
+
+    # Build embedded DEVICE, FOOTPRINT, SYMBOL maps from PCB file.
+    device_metas: dict[str, dict[str, Any]] = {}
+    footprint_data: dict[str, dict[str, Any]] = {}
+    symbol_segs: dict[str, dict[str, Any]] = {}
+    for seg in pcb_segs:
+        dt = seg["docType"]
+        if dt == "DEVICE":
+            for r in resolve_v4_records(seg["records"]):
+                if r["type"] == "META" and isinstance(r["data"], dict):
+                    device_metas[seg["uuid"]] = r["data"]
+        elif dt == "FOOTPRINT":
+            fp_active = resolve_v4_records(seg["records"])
+            fp_meta = next((r["data"] for r in fp_active if r["type"] == "META" and isinstance(r["data"], dict)), {})
+            fp_pads = [r["data"] for r in fp_active if r["type"] == "PAD" and isinstance(r["data"], dict)]
+            footprint_data[seg["uuid"]] = {
+                "title": str(fp_meta.get("title") or ""),
+                "meta": fp_meta,
+                "pads": fp_pads,
+            }
+        elif dt == "SYMBOL":
+            symbol_segs[seg["uuid"]] = seg
+
+    pcb_symbol_pins = _extract_symbol_pins(symbol_segs)
+
+    # Find linked schematic sheets for this board.
+    linked_sch_files: list[Path] = []
+    target_board_uuid = selected["board_id"]
+    linked_sch_uuids = {
+        str(s.get("uuid"))
+        for s in schs_map.values()
+        if isinstance(s, dict) and (s.get("board") == target_board_uuid or len(boards_map) <= 1)
+    }
+    for sh in sheets_map.values():
+        if isinstance(sh, dict) and str(sh.get("schematic_uuid") or "") in linked_sch_uuids:
+            sf = uuid_to_file.get(str(sh.get("uuid") or ""))
+            if sf and sf not in linked_sch_files:
+                linked_sch_files.append(sf)
+    if not linked_sch_files:
+        linked_sch_files = sorted(p for p in doc_files if p.suffix.lower() == ".esch2")
+
+    sch_enrichment, sch_errors, untrusted_comments = _parse_schematic_enrichment(linked_sch_files, root)
+    parse_errors.extend(sch_errors)
+
+    # Resolve V4 active records in the PCB segment.
+    active_recs = resolve_v4_records(pcb_seg["records"])
+
+    # 1. CANVAS unit validation (strict lowercase check).
+    canvas_rec = next((r["data"] for r in active_recs if r["type"] == "CANVAS" and isinstance(r["data"], dict)), None)
+    canvas_unit: str | None = None
+    canvas_unit_valid = True
+    if canvas_rec is None:
+        warnings.append("PCB 缺少 CANVAS 记录，按默认 mil 内部坐标解析")
+        canvas_unit = None
+    else:
+        raw_unit = canvas_rec.get("unit")
+        if raw_unit is None:
+            canvas_unit = "mil"
+        else:
+            canvas_unit = str(raw_unit)
+            if canvas_unit not in VALID_CANVAS_UNITS:
+                canvas_unit_valid = False
+                warnings.append(
+                    f"CANVAS.unit 值 '{canvas_unit}' 不符合小写规范（合法值：mil / mm / inch），已标记待确认"
+                )
+
+    # 2. Board outline dimensions.
+    width_mm, height_mm, outline_source = _extract_outline_bbox_mm(active_recs)
+    if width_mm is None or height_mm is None:
+        warnings.append("未能从 Board Outline Layer (Layer 11) 提取闭合板框尺寸")
+
+    # 3. Copper layers & empty inner layer detection.
+    declared_copper: dict[int, dict[str, Any]] = {}
+    for rec in active_recs:
+        if rec["type"] != "LAYER" or not isinstance(rec["data"], dict):
+            continue
+        d = rec["data"]
+        lid = _extract_layer_id(rec["id_val"], d)
+        ltype = str(d.get("layerType") or "").upper()
+        lname = str(d.get("layerName") or f"Layer {lid}")
+        in_use = bool(d.get("use")) if "use" in d else bool(int(d.get("status", 0)) & 1)
+        if lid is None:
+            continue
+        is_copper = ltype in COPPER_LAYER_TYPES or lid in (1, 2) or (15 <= lid <= 46)
+        if is_copper and in_use:
+            declared_copper[lid] = {"layer_id": lid, "layer_type": ltype, "layer_name": lname, "primitive_count": 0}
+
+    # Count copper activity & collect trace width / via drills.
+    min_trace_width_mil: float | None = None
+    via_count = 0
+    panelize_on = False
+
+    for rec in active_recs:
+        tp = rec["type"]
+        d = rec["data"]
+        if not isinstance(d, dict):
+            continue
+        if tp == "PANELIZE":
+            panelize_on = bool(d.get("on"))
+            continue
+        if tp == "VIA":
+            via_count += 1
+            continue
+        if tp in ("STRING", "TEXT"):
+            txt = str(d.get("text") or d.get("value") or "").strip()
+            if txt and len(txt) >= 12:
+                untrusted_comments.append(txt)
+        lid = _extract_layer_id(rec["id_val"], d)
+        if lid in declared_copper and tp in ("LINE", "ARC", "CARC", "POLY", "POUR", "POURED", "FILL", "PAD", "COMPONENT"):
+            declared_copper[lid]["primitive_count"] += 1
+        if lid in declared_copper and tp in ("LINE", "ARC", "CARC"):
+            w = d.get("width")
+            if isinstance(w, (int, float)) and w > 0:
+                if min_trace_width_mil is None or float(w) < min_trace_width_mil:
+                    min_trace_width_mil = float(w)
+
+    effective_copper = [info for info in declared_copper.values() if info["primitive_count"] > 0]
+    empty_copper = [info for info in declared_copper.values() if info["primitive_count"] == 0]
+    if empty_copper:
+        names = [e["layer_name"] for e in empty_copper]
+        warnings.append(f"检测到空铜层（声明启用但无任何铜皮/走线/焊盘）：{', '.join(names)}")
+
+    # 4. Thickness calibration.
+    thickness_mm, thickness_source = _calibrate_thickness_mm(active_recs)
+
+    # 5. Collect ATTR & PAD_NET maps for COMPONENTs.
+    attrs_by_parent: dict[str, dict[str, Any]] = {}
+    pad_nets_by_comp: dict[str, dict[str, str]] = {}
+    for rec in active_recs:
+        tp = rec["type"]
+        d = rec["data"]
+        if not isinstance(d, dict):
+            continue
+        if tp == "ATTR":
+            pid = str(d.get("parentId") or "")
+            if pid and d.get("key") is not None:
+                attrs_by_parent.setdefault(pid, {})[str(d["key"])] = d.get("value")
+        elif tp == "PAD_NET":
+            id_val = rec["id_val"]
+            net = str(d.get("padNet") or "").strip()
+            if isinstance(id_val, list) and len(id_val) >= 3 and str(id_val[0]) == "PAD_NET":
+                comp_id, pad_num = str(id_val[1]), str(id_val[2])
+                if net:
+                    pad_nets_by_comp.setdefault(comp_id, {})[pad_num] = net
+            else:
+                comp_id = rec["id"]
+                pad_num = str(d.get("padNum") or "")
+                if comp_id and pad_num and net:
+                    pad_nets_by_comp.setdefault(comp_id, {})[pad_num] = net
+
+    # 6. Build component list & netlist.
+    components: list[dict[str, Any]] = []
+    net_to_pins: dict[str, list[dict[str, str]]] = {}
+    top_smd_count = 0
+    bottom_smd_count = 0
+    tht_hole_total = 0
+    tiny_packages: list[dict[str, str]] = []
+    fine_pitch_ics: list[dict[str, Any]] = []
+    bga_components: list[dict[str, Any]] = []
+
+    for rec in active_recs:
+        if rec["type"] != "COMPONENT" or not isinstance(rec["data"], dict):
+            continue
+        cid = rec["id"]
+        d = rec["data"]
+        cattrs = attrs_by_parent.get(cid, {})
+        inner_attrs = d.get("attrs") if isinstance(d.get("attrs"), dict) else {}
+
+        designator = str(cattrs.get("Designator") or inner_attrs.get("Designator") or "").strip()
+        dev_uuid = str(cattrs.get("Device") or "")
+        fp_uuid = str(cattrs.get("Footprint") or "")
+
+        dev_meta = device_metas.get(dev_uuid, {})
+        dev_attrs = dev_meta.get("attributes", {}) if isinstance(dev_meta.get("attributes"), dict) else {}
+        sym_uuid = str(cattrs.get("Symbol") or dev_attrs.get("Symbol") or dev_meta.get("symbol") or "")
+        fp_info = footprint_data.get(fp_uuid, {"title": "", "meta": {}, "pads": []})
+
+        device_name = str(dev_meta.get("title") or "")
+        if not device_name and isinstance(inner_attrs.get("DeviceName"), str):
+            try:
+                dn = json.loads(inner_attrs["DeviceName"])
+                if isinstance(dn, dict):
+                    device_name = str(dn.get("name") or "")
+            except json.JSONDecodeError:
+                device_name = inner_attrs["DeviceName"]
+
+        sch_info = sch_enrichment.get(designator, {})
+        if not device_name and sch_info.get("device_name"):
+            device_name = sch_info["device_name"]
+
+        footprint_name = fp_info["title"] or str(dev_attrs.get("Supplier Footprint") or "")
+        supplier_fp = str(dev_attrs.get("Supplier Footprint") or "")
+        lcsc = _extract_lcsc(cattrs, dev_attrs) or sch_info.get("lcsc")
+        add_into_bom = str(
+            cattrs.get("Add into BOM")
+            or sch_info.get("add_into_bom")
+            or dev_attrs.get("Add into BOM")
+            or "yes"
+        )
+        value = str(
+            cattrs.get("Value")
+            or sch_info.get("value")
+            or dev_attrs.get("Value")
+            or dev_attrs.get("Resistance")
+            or dev_attrs.get("Capacitance")
+            or ""
+        ).strip()
+        description = str(dev_attrs.get("LCSC Part Name") or sch_info.get("description") or "").strip()
+
+        fp_geom = _analyze_footprint_geometry(fp_info["pads"], footprint_name, device_name)
+        role, role_reason = _classify_component_role(
+            designator=designator,
+            device_name=device_name,
+            footprint_name=footprint_name,
+            supplier_fp=supplier_fp,
+            lcsc=lcsc,
+            add_into_bom=add_into_bom,
+            value=value,
+            fp_geom=fp_geom,
+        )
+
+        layer_id = _extract_layer_id(None, d)
+        side = "top" if layer_id == 1 else "bottom" if layer_id == 2 else "unknown"
+        fitted = role in ("SMD", "THT")
+
+        if role == "SMD":
+            if side == "top":
+                top_smd_count += 1
+            elif side == "bottom":
+                bottom_smd_count += 1
+        tht_hole_total += fp_geom["tht_pad_count"]
+
+        # Package normalization for 0201/0402/0603/0805/1206 checks.
+        package = supplier_fp or footprint_name
+        if fitted and TINY_PACKAGE_RE.search(f"{package} {footprint_name} {device_name}"):
+            tiny_packages.append({"designator": designator, "package": package, "device_name": device_name})
+
+        if fitted and fp_geom["is_bga"]:
+            bga_components.append(
+                {
+                    "designator": designator,
+                    "package": package,
+                    "device_name": device_name,
+                    "min_pitch_mm": fp_geom["min_pitch_mm"],
+                    "min_pad_mm": fp_geom["min_bga_pad_mm"],
+                }
+            )
+        elif fitted and fp_geom["pad_count"] >= 6 and fp_geom["min_pitch_mm"] is not None:
+            if fp_geom["min_pitch_mm"] <= 0.45:
+                fine_pitch_ics.append(
+                    {
+                        "designator": designator,
+                        "package": package,
+                        "device_name": device_name,
+                        "pad_count": fp_geom["pad_count"],
+                        "min_pitch_mm": fp_geom["min_pitch_mm"],
+                    }
+                )
+
+        # Resolve pin connections.
+        pin_name_map = sch_info.get("pin_names") or pcb_symbol_pins.get(sym_uuid) or {}
+        comp_pad_nets = pad_nets_by_comp.get(cid, {})
+        pins: list[dict[str, str]] = []
+        for pnum, net_name in sorted(comp_pad_nets.items()):
+            pname = pin_name_map.get(pnum, pnum)
+            pins.append({"pin_number": pnum, "pin_name": pname, "net": net_name})
+            if fitted:
+                net_to_pins.setdefault(net_name, []).append(
+                    {
+                        "designator": designator,
+                        "device_name": device_name,
+                        "pin_number": pnum,
+                        "pin_name": pname,
+                    }
+                )
+
+        components.append(
+            {
+                "component_id": cid,
+                "designator": designator or cid,
+                "device_name": device_name,
+                "footprint": footprint_name,
+                "package": package,
+                "lcsc": lcsc,
+                "value": value,
+                "description": description,
+                "side": side,
+                "assembly_role": role,
+                "role_reason": role_reason,
+                "fitted": fitted,
+                "pad_count": fp_geom["pad_count"],
+                "smd_pad_count": fp_geom["smd_pad_count"],
+                "tht_pad_count": fp_geom["tht_pad_count"],
+                "min_pitch_mm": fp_geom["min_pitch_mm"],
+                "is_bga": fp_geom["is_bga"],
+                "min_bga_pad_mm": fp_geom["min_bga_pad_mm"],
+                "pins": pins,
+            }
+        )
+
+    components.sort(key=lambda c: (c["designator"], c["component_id"]))
+
+    if top_smd_count > 0 and bottom_smd_count > 0:
+        mounting_sides = "both"
+    elif top_smd_count > 0:
+        mounting_sides = "top"
+    elif bottom_smd_count > 0:
+        mounting_sides = "bottom"
+    else:
+        mounting_sides = "none"
+
+    area_m2 = (width_mm * height_mm) / 1_000_000.0 if (width_mm and height_mm) else None
+    total_drills = via_count + tht_hole_total
+    drill_density = round(total_drills / area_m2, 1) if (area_m2 and area_m2 > 0) else None
+
+    min_ic_pitch_mm = min((x["min_pitch_mm"] for x in fine_pitch_ics if x["min_pitch_mm"]), default=None)
+    min_bga_pitch_mm = min((x["min_pitch_mm"] for x in bga_components if x["min_pitch_mm"]), default=None)
+    min_bga_pad_mm = min((x["min_pad_mm"] for x in bga_components if x["min_pad_mm"]), default=None)
+
+    has_panel_doc = len(panels_map) > 0 and any(p.suffix.lower() == ".epan2" for p in doc_files)
+
+    if parse_errors:
+        status = "error"
+    elif not canvas_unit_valid or width_mm is None or height_mm is None:
+        status = "warning"
+    else:
+        status = "ok"
+
+    return {
+        "status": status,
+        "project_name": project_name,
+        "project_root": str(root),
+        "selected_board": {
+            "board_id": selected["board_id"],
+            "board_title": selected["board_title"],
+            "pcb_uuid": selected["pcb_uuid"],
+            "pcb_title": selected["pcb_title"],
+            "pcb_file": selected["pcb_rel"],
+        },
+        "board_count": len(pcb_targets),
+        "canvas": {
+            "unit": canvas_unit,
+            "unit_valid": canvas_unit_valid,
+        },
+        "geometry": {
+            "width_mm": width_mm,
+            "height_mm": height_mm,
+            "area_m2": round(area_m2, 6) if area_m2 is not None else None,
+            "outline_source": outline_source,
+            "thickness_mm": thickness_mm,
+            "thickness_source": thickness_source,
+        },
+        "layers": {
+            "declared_copper_count": len(declared_copper),
+            "effective_copper_count": len(effective_copper),
+            "declared_copper_layers": sorted(declared_copper.values(), key=lambda x: x["layer_id"]),
+            "empty_copper_layers": sorted(empty_copper, key=lambda x: x["layer_id"]),
+        },
+        "assembly": {
+            "mounting_sides": mounting_sides,
+            "top_smd_count": top_smd_count,
+            "bottom_smd_count": bottom_smd_count,
+            "smd_count": sum(1 for c in components if c["assembly_role"] == "SMD"),
+            "tht_count": sum(1 for c in components if c["assembly_role"] == "THT"),
+            "dnp_count": sum(1 for c in components if c["assembly_role"] == "DNP"),
+            "non_bom_count": sum(1 for c in components if c["assembly_role"] == "NON_BOM"),
+            "panelize_enabled": panelize_on,
+            "has_panel_document": has_panel_doc,
+        },
+        "process_features": {
+            "tiny_packages": tiny_packages,
+            "fine_pitch_ics": fine_pitch_ics,
+            "bga_components": bga_components,
+            "min_ic_pitch_mm": min_ic_pitch_mm,
+            "min_bga_pitch_mm": min_bga_pitch_mm,
+            "min_bga_pad_mm": min_bga_pad_mm,
+            "via_count": via_count,
+            "tht_hole_count": tht_hole_total,
+            "total_drill_count": total_drills,
+            "drill_density_per_m2": drill_density,
+            "min_trace_width_mil": round(min_trace_width_mil, 3) if min_trace_width_mil is not None else None,
+        },
+        "components": components,
+        "netlist": net_to_pins,
+        "untrusted_comments": untrusted_comments[:50],
+        "parse_errors": parse_errors,
+        "warnings": warnings,
+    }
