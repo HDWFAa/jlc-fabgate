@@ -42,8 +42,9 @@ SENSITIVE_NET_RE = re.compile(
 )
 
 LDO_1117_RE = re.compile(r"(AMS|LM|LD|AZ|AS|AP|NCP)1117", re.IGNORECASE)
-CRYSTAL_DEV_RE = re.compile(r"(XTAL|OSC|MHZ|KHZ|晶振|XL2SI|X3225|X3215)", re.IGNORECASE)
+CRYSTAL_DEV_RE = re.compile(r"(XTAL|晶振|谐振器|XL2SI|X3225|X3215|HC-?49|OSCILLATOR)", re.IGNORECASE)
 GROUND_NET_RE = re.compile(r"^(GND|AGND|DGND|PGND|VSS|GND_.*|.*_GND)$", re.IGNORECASE)
+POWER_RAIL_NET_RE = re.compile(r"^(\+?\d+(?:\.\d+)?V\d*|V(?:CC|DD|BUS|BAT|IN|SYS)\w*|\d+V\d+)$", re.IGNORECASE)
 RAIL_VOLT_RE = re.compile(r"(?:^|[+_\-\s])(\d{1,2}(?:\.\d+)?)\s*V(?:$|[_\-\sA-Z0-9])", re.IGNORECASE)
 
 CLASS2_DIELECTRICS = {"X5R", "X7R", "X6S", "Y5V", "Z5U"}
@@ -125,8 +126,11 @@ def _find_crystal_designators(components: list[dict[str, Any]]) -> set[str]:
     crystals: set[str] = set()
     for comp in components:
         des = str(comp.get("designator") or "").strip().upper()
-        dev = f"{comp.get('device_name', '')} {comp.get('description', '')}"
-        if re.match(r"^[XY]\d+", des) or CRYSTAL_DEV_RE.search(dev):
+        dev_name = str(comp.get("device_name") or "")
+        desc = str(comp.get("description") or "")
+        if "微控制器" in desc or "MCU" in desc.upper():
+            continue
+        if re.match(r"^[XY]\d+", des) or CRYSTAL_DEV_RE.search(dev_name) or "晶振" in desc or "谐振器" in desc:
             crystals.add(comp.get("designator", ""))
     return crystals
 
@@ -180,10 +184,15 @@ def check_safety_guardrails(
         connected_nets = sorted({str(p.get("net") or "").strip() for p in comp_pins if p.get("net")})
 
         reasons: list[dict[str, Any]] = []
+        seen_reason_keys: set[tuple[str, str]] = set()
         state = "CANDIDATE"  # downgraded to NEEDS_REVIEW or BLOCKED by deterministic rules
 
-        def mark(new_state: str, code: str, message: str, evidence: Any = None) -> None:
+        def mark(new_state: str, code: str, message: str, evidence: Any = None, dedupe_key: str = "") -> None:
             nonlocal state
+            rk = (code, dedupe_key or message)
+            if rk in seen_reason_keys:
+                return
+            seen_reason_keys.add(rk)
             rank = {"CANDIDATE": 0, "NEEDS_REVIEW": 1, "BLOCKED": 2}
             if rank[new_state] > rank[state]:
                 state = new_state
@@ -288,12 +297,13 @@ def check_safety_guardrails(
                             f"通过网络 '{net}' 直接连接至 {p_des} 的敏感引脚 {peer.get('pin_name')}（命中 {tok}），硬锁禁止自动平替",
                             {"net": net, "peer_designator": p_des, "peer_pin": peer.get("pin_name"), "token": tok},
                         )
-                    if p_des in crystal_refs:
+                    if p_des in crystal_refs and not POWER_RAIL_NET_RE.match(net):
                         mark(
                             "BLOCKED",
                             "CRYSTAL_LOAD_CIRCUIT_HARD_LOCK",
                             f"通过网络 '{net}' 直接挂接晶振/振荡器 {p_des}（{peer.get('device_name', '')}），晶振负载网络硬锁禁止自动平替",
                             {"net": net, "crystal_designator": p_des},
+                            dedupe_key=f"{net}:{p_des}",
                         )
 
         # ------------------------------------------------------------------
