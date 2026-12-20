@@ -19,7 +19,7 @@
 | GitHub 公开仓库推送与双平台 CI | **已完成** | 已推送至 <https://github.com/HDWFAa/jlc-fabgate>；GitHub Actions（Ubuntu + Windows，Run `#50606320915`，commit `7da164c`）全绿通过 |
 | 嘉立创国内站实单报价与差价费对账（闭环 G3） | **待人工补录** | 需上传 20–40 料单面板实测经济型 vs 标准型报价截图，回填 `fixtures/real_order_reconciliation.example.json` |
 | 立创开源平台活动页提交选题 | **待人工提交** | 提交计划书第 5 节选题内容并附仓库链接 |
-| `lceda-pro` CLI 555 呼吸灯前置热身 | **可选 / 待确认** | 如需执行，打开本机嘉立创 EDA 专业版后按 `easyeda-cli-skill` 运行 |
+| `lceda-pro` CLI 555 呼吸灯前置热身 | **已完成** | 已在本地生成 `NE555 呼吸灯 (CLI)` 完整原理图 + 2 层 PCB（40.64 × 30.48 mm，8/8 网络全布线），并通过 `jlc-fabgate audit` 只读实测（SHA-256 零变动，免费券 + 经济型双通过） |
 | AI 客户端 MCP 实测 + 150 秒 1080p 演示视频（闭环 G4） | **待人工补录** | 录屏完成后将视频链接补充至 `README.md` 与本表 |
 
 ## 一键复现验收命令
