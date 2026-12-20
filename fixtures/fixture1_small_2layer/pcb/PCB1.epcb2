@@ -53,7 +53,11 @@
 {"type": "ATTR", "ticket": 13, "id": "c4_fp"}||{"parentId": "c4", "key": "Footprint", "value": "fp-tht"}|
 {"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"c4\", \"1\", \"p1\"]"}||{"padNet": "3V3"}|
 {"type": "PAD_NET", "ticket": 20, "id": "[\"PAD_NET\", \"c4\", \"2\", \"p2\"]"}||{"padNet": "GND"}|
-{"type": "LINE", "ticket": 30, "id": "f1_3v3_1"}||{"layerId": 1, "startX": 380, "startY": 500, "endX": 580, "endY": 500, "width": 12, "netName": "3V3"}|
-{"type": "LINE", "ticket": 30, "id": "f1_3v3_2"}||{"layerId": 1, "startX": 580, "startY": 500, "endX": 780, "endY": 500, "width": 12, "netName": "3V3"}|
-{"type": "LINE", "ticket": 30, "id": "f1_3v3_3"}||{"layerId": 1, "startX": 780, "startY": 500, "endX": 1000, "endY": 500, "width": 12, "netName": "3V3"}|
-{"type": "LINE", "ticket": 30, "id": "f1_gnd_1"}||{"layerId": 1, "startX": 820, "startY": 500, "endX": 1100, "endY": 500, "width": 12, "netName": "GND"}|
+{"type": "LINE", "ticket": 30, "id": "f1_3v3_up1"}||{"layerId": 1, "startX": 380, "startY": 500, "endX": 380, "endY": 600, "width": 12, "netName": "3V3"}|
+{"type": "LINE", "ticket": 30, "id": "f1_3v3_bus"}||{"layerId": 1, "startX": 380, "startY": 600, "endX": 1000, "endY": 600, "width": 12, "netName": "3V3"}|
+{"type": "LINE", "ticket": 30, "id": "f1_3v3_dn2"}||{"layerId": 1, "startX": 580, "startY": 600, "endX": 580, "endY": 500, "width": 12, "netName": "3V3"}|
+{"type": "LINE", "ticket": 30, "id": "f1_3v3_dn3"}||{"layerId": 1, "startX": 780, "startY": 600, "endX": 780, "endY": 500, "width": 12, "netName": "3V3"}|
+{"type": "LINE", "ticket": 30, "id": "f1_3v3_dn4"}||{"layerId": 1, "startX": 1000, "startY": 600, "endX": 1000, "endY": 500, "width": 12, "netName": "3V3"}|
+{"type": "LINE", "ticket": 30, "id": "f1_gnd_dn1"}||{"layerId": 1, "startX": 820, "startY": 500, "endX": 820, "endY": 400, "width": 12, "netName": "GND"}|
+{"type": "LINE", "ticket": 30, "id": "f1_gnd_bus"}||{"layerId": 1, "startX": 820, "startY": 400, "endX": 1100, "endY": 400, "width": 12, "netName": "GND"}|
+{"type": "LINE", "ticket": 30, "id": "f1_gnd_up2"}||{"layerId": 1, "startX": 1100, "startY": 400, "endX": 1100, "endY": 500, "width": 12, "netName": "GND"}|

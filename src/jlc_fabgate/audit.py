@@ -194,6 +194,11 @@ def _build_agent_actions(
                         )
                 elif cid == "DFM-04":
                     if sev == "fail":
+                        fix_msg = (
+                            f"网络 {target} 存在无法验证拓扑的同名铺铜，请人工在 EDA 中复核连通性或补齐简单闭合铺铜/走线后复检（禁止自动放行）"
+                            if f.get("code") == "POUR_GEOMETRY_UNKNOWN"
+                            else f"在 PCB 中补全网络 {target} 的缺失铜走线/过孔或可验证的实心铺铜连接，直至所有焊盘处于同一连通簇"
+                        )
                         add(
                             "DFM-NET",
                             "P0_BLOCKER",
@@ -201,7 +206,7 @@ def _build_agent_actions(
                             "net",
                             [target],
                             f["message"],
-                            f"在 PCB 中补全网络 {target} 的缺失铜走线/过孔或同名铺铜，直至所有焊盘处于同一连通簇",
+                            fix_msg,
                         )
                     elif sev == "warn":
                         add(

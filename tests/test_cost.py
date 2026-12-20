@@ -195,6 +195,48 @@ class BomLedgerBehaviorTest(unittest.TestCase):
             bd["total_fen"],
         )
 
+    def test_diff_fee_exit_policy_matrix(self):
+        # 1) Unknown diff fee + eco cheaper on paper (threshold <= 0) -> status=ok, verified_x_fen=None, eco_default_pending_quote
+        comps_eco = [
+            {"designator": "R1", "lcsc": "C25744", "assembly_role": "SMD", "fitted": True, "library": "basic"},
+            {"designator": "R2", "lcsc": "C60490", "assembly_role": "SMD", "fitted": True, "library": "extended"},
+        ]
+        r_eco_unk = analyze_bom_cost(comps_eco, catalog=None, order_config={"full_reel_coupon_k": 0})
+        self.assertEqual(r_eco_unk["status"], "ok")
+        self.assertIsNone(r_eco_unk["summary"]["verified_x_fen"])
+        self.assertIsNone(r_eco_unk["summary"]["cross_tier_net_fen"])
+        self.assertEqual(r_eco_unk["summary"]["cross_tier_recommendation"], "eco_default_pending_quote")
+        self.assertIsNotNone(r_eco_unk["diff_fee_warning"])
+
+        # 2) Unknown diff fee + std cheaper on paper (threshold > 0) -> status=unknown (triggers exit code 2)
+        comps_std_paper = [
+            {"designator": f"U{i}", "lcsc": f"C900{i:02d}", "assembly_role": "SMD", "fitted": True, "library": "extended"}
+            for i in range(1, 16)
+        ]
+        r_std_unk = analyze_bom_cost(comps_std_paper, catalog=None, order_config={"full_reel_coupon_k": 0})
+        self.assertGreater(r_std_unk["summary"]["theoretical_threshold_fen"], 0)
+        self.assertEqual(r_std_unk["status"], "unknown")
+        self.assertIsNone(r_std_unk["summary"]["verified_x_fen"])
+        self.assertTrue(r_std_unk["unknown_reasons"])
+
+        # 3) Explicit zero diff fee (verified 0 != unknown None)
+        r_zero = analyze_bom_cost(
+            comps_std_paper, catalog=None, order_config={"full_reel_coupon_k": 0, "std_diff_fee_fen": 0}
+        )
+        self.assertEqual(r_zero["status"], "ok")
+        self.assertEqual(r_zero["summary"]["verified_x_fen"], 0)
+        self.assertEqual(r_zero["summary"]["cross_tier_net_fen"], r_zero["summary"]["theoretical_threshold_fen"])
+        self.assertEqual(r_zero["summary"]["cross_tier_recommendation"], "std_cheaper_with_verified_quote")
+
+        # 4) Known non-zero diff fee flipping the recommendation back to eco
+        r_nonzero = analyze_bom_cost(
+            comps_std_paper, catalog=None, order_config={"full_reel_coupon_k": 0, "std_diff_fee_fen": 13542}
+        )
+        self.assertEqual(r_nonzero["status"], "ok")
+        self.assertEqual(r_nonzero["summary"]["verified_x_fen"], 13542)
+        self.assertLess(r_nonzero["summary"]["cross_tier_net_fen"], 0)
+        self.assertEqual(r_nonzero["summary"]["cross_tier_recommendation"], "eco_cheaper_with_verified_quote")
+
 
 if __name__ == "__main__":
     unittest.main()

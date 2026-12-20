@@ -406,6 +406,8 @@ def _check_dfm_01_edge_clearance(
             if edge_d < 0:
                 outside = True
         else:
+            # Non-circular pads (including unequal-axis ELLIPSE/OVAL) use the rotated rectangular
+            # bounding box as a conservative approximation (edge distance is <= exact ellipse distance).
             corners = _pad_corners_mm(pad)
             if can_test_inside:
                 if not _point_in_segments_even_odd(cx, cy, closed_segs):
@@ -586,6 +588,90 @@ def _layers_compatible(l1: int, l2: int) -> bool:
     return l1 == 12 or l2 == 12 or l1 == l2
 
 
+def _point_in_polygon_or_on_edge(
+    px: float, py: float, poly: list[tuple[float, float]], tol: float = 1e-6
+) -> bool:
+    """Return True if (px, py) lies inside `poly` or within `tol` mm of its boundary."""
+    n = len(poly)
+    if n < 3:
+        return False
+    for i in range(n):
+        x1, y1 = poly[i]
+        x2, y2 = poly[(i + 1) % n]
+        if _point_to_segment_dist(px, py, x1, y1, x2, y2) <= tol:
+            return True
+    segs = [(poly[i][0], poly[i][1], poly[(i + 1) % n][0], poly[(i + 1) % n][1]) for i in range(n)]
+    return _point_in_segments_even_odd(px, py, segs)
+
+
+def _segment_touches_polygon(
+    x1: float, y1: float, x2: float, y2: float, poly: list[tuple[float, float]], tol: float = 0.05
+) -> bool:
+    if _point_in_polygon_or_on_edge(x1, y1, poly, tol=tol) or _point_in_polygon_or_on_edge(x2, y2, poly, tol=tol):
+        return True
+    n = len(poly)
+    for i in range(n):
+        ax, ay = poly[i]
+        bx, by = poly[(i + 1) % n]
+        if _segment_to_segment_dist(x1, y1, x2, y2, ax, ay, bx, by) <= tol:
+            return True
+    return False
+
+
+def _pad_touches_polygon(pad: dict[str, Any], poly: list[tuple[float, float]], tol: float = 0.05) -> bool:
+    cx, cy = float(pad["cx_mm"]), float(pad["cy_mm"])
+    if pad.get("shape") == "circle" and pad.get("radius_mm"):
+        r = float(pad["radius_mm"])
+        return _point_in_polygon_or_on_edge(cx, cy, poly, tol=r + tol)
+    corners = _pad_corners_mm(pad)
+    if _point_in_polygon_or_on_edge(cx, cy, poly, tol=tol):
+        return True
+    for kx, ky in corners:
+        if _point_in_polygon_or_on_edge(kx, ky, poly, tol=tol):
+            return True
+    for i in range(4):
+        p1, p2 = corners[i], corners[(i + 1) % 4]
+        if _segment_touches_polygon(p1[0], p1[1], p2[0], p2[1], poly, tol=tol):
+            return True
+    return False
+
+
+def _poly_bbox(poly: list[tuple[float, float]]) -> tuple[float, float, float, float]:
+    xs = [p[0] for p in poly]
+    ys = [p[1] for p in poly]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _polygon_touches_polygon(
+    poly_a: list[tuple[float, float]],
+    bbox_a: tuple[float, float, float, float],
+    poly_b: list[tuple[float, float]],
+    bbox_b: tuple[float, float, float, float],
+    tol: float = 0.05,
+) -> bool:
+    if (
+        bbox_a[2] + tol < bbox_b[0]
+        or bbox_b[2] + tol < bbox_a[0]
+        or bbox_a[3] + tol < bbox_b[1]
+        or bbox_b[3] + tol < bbox_a[1]
+    ):
+        return False
+    if any(_point_in_polygon_or_on_edge(px, py, poly_b, tol=tol) for px, py in poly_a):
+        return True
+    if any(_point_in_polygon_or_on_edge(px, py, poly_a, tol=tol) for px, py in poly_b):
+        return True
+    na, nb = len(poly_a), len(poly_b)
+    for i in range(na):
+        ax1, ay1 = poly_a[i]
+        ax2, ay2 = poly_a[(i + 1) % na]
+        for j in range(nb):
+            bx1, by1 = poly_b[j]
+            bx2, by2 = poly_b[(j + 1) % nb]
+            if _segment_to_segment_dist(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2) <= tol:
+                return True
+    return False
+
+
 def _check_dfm_04_connectivity(
     netlist: dict[str, list[dict[str, str]]],
     pads: list[dict[str, Any]],
@@ -653,22 +739,49 @@ def _check_dfm_04_connectivity(
             )
             continue
 
-        # If a same-net copper pour exists, skip coarse track-only disconnect flagging.
-        if pours:
-            routed_count += 1
-            continue
+        # Partition copper pours into geometrically verifiable solid polygons vs unknown/ambiguous pours.
+        known_pours: list[tuple[int, list[tuple[float, float]], tuple[float, float, float, float]]] = []
+        unknown_pours: list[dict[str, Any]] = []
+        for pour in pours:
+            layer_id = int(pour.get("layer_id") or 0)
+            polys = pour.get("polygons_mm") if pour.get("geometry_status") == "polygon" else None
+            if layer_id > 0 and isinstance(polys, list) and polys:
+                added = False
+                for raw_poly in polys:
+                    if isinstance(raw_poly, list) and len(raw_poly) >= 3:
+                        poly = [(float(pt[0]), float(pt[1])) for pt in raw_poly]
+                        known_pours.append((layer_id, poly, _poly_bbox(poly)))
+                        added = True
+                if not added:
+                    unknown_pours.append(pour)
+            else:
+                unknown_pours.append(pour)
 
         if not geom_pads:
-            routed_count += 1
+            if unknown_pours or (pours and not tracks):
+                fail_count += 1
+                findings.append(
+                    {
+                        "code": "POUR_GEOMETRY_UNKNOWN",
+                        "severity": "fail",
+                        "target": net,
+                        "message": f"网络 '{net}' 缺少焊盘几何且存在不可验证的铺铜轮廓，无法确定连通性（禁止自动放行）",
+                        "evidence": {"net": net, "unknown_pour_count": len(unknown_pours) or len(pours)},
+                    }
+                )
+            else:
+                routed_count += 1
             continue
 
-        # Union-Find across pads, tracks, and vias for this net.
+        # Union-Find across pads, tracks, vias, and layer-scoped verifiable solid pours for this net.
         n_pads = len(geom_pads)
         n_tracks = len(tracks)
         n_vias = len(net_vias)
-        uf = _UnionFind(n_pads + n_tracks + n_vias)
+        n_pours = len(known_pours)
+        uf = _UnionFind(n_pads + n_tracks + n_vias + n_pours)
         t_off = n_pads
         v_off = n_pads + n_tracks
+        p_off = n_pads + n_tracks + n_vias
 
         # Track <-> Track (same layer)
         for i in range(n_tracks):
@@ -697,7 +810,30 @@ def _check_dfm_04_connectivity(
                 if d <= vr + tw_half + 0.08:
                     uf.union(v_off + vi, t_off + ti_idx)
 
-        # Pad <-> Track / Via / Pad
+        # Pour <-> Pour (same layer only, geometric contact/overlap)
+        for i in range(n_pours):
+            li, pi_poly, pi_bbox = known_pours[i]
+            for j in range(i + 1, n_pours):
+                lj, pj_poly, pj_bbox = known_pours[j]
+                if not _layers_compatible(li, lj):
+                    continue
+                if _polygon_touches_polygon(pi_poly, pi_bbox, pj_poly, pj_bbox, tol=0.05):
+                    uf.union(p_off + i, p_off + j)
+
+        # Pour <-> Track (same layer) & Pour <-> Via (all copper layers)
+        for qi, (ql, q_poly, _) in enumerate(known_pours):
+            for ti_idx, t in enumerate(tracks):
+                if not _layers_compatible(ql, int(t["layer_id"])):
+                    continue
+                tol = max(float(t.get("width_mm") or 0.0) / 2.0, 0.05)
+                if _segment_touches_polygon(t["x1_mm"], t["y1_mm"], t["x2_mm"], t["y2_mm"], q_poly, tol=tol):
+                    uf.union(p_off + qi, t_off + ti_idx)
+            for vi, v in enumerate(net_vias):
+                vr = float(v.get("outer_diameter_mm") or 0.0) / 2.0
+                if _point_in_polygon_or_on_edge(float(v["cx_mm"]), float(v["cy_mm"]), q_poly, tol=vr + 0.08):
+                    uf.union(p_off + qi, v_off + vi)
+
+        # Pad <-> Track / Via / Pour / Pad
         for pi, pad in enumerate(geom_pads):
             pl = int(pad["layer_id"])
             min_x, min_y = float(pad["min_x_mm"]), float(pad["min_y_mm"])
@@ -714,6 +850,11 @@ def _check_dfm_04_connectivity(
                 vr = float(v.get("outer_diameter_mm") or 0.0) / 2.0
                 if _point_to_aabb_dist(float(v["cx_mm"]), float(v["cy_mm"]), min_x, min_y, max_x, max_y) <= vr + 0.08:
                     uf.union(pi, v_off + vi)
+            for qi, (ql, q_poly, _) in enumerate(known_pours):
+                if not _layers_compatible(pl, ql):
+                    continue
+                if _pad_touches_polygon(pad, q_poly, tol=0.05):
+                    uf.union(pi, p_off + qi)
             for pj in range(pi + 1, n_pads):
                 p2 = geom_pads[pj]
                 if not _layers_compatible(pl, int(p2["layer_id"])):
@@ -735,18 +876,39 @@ def _check_dfm_04_connectivity(
         if len(clusters) > 1:
             fail_count += 1
             groups = sorted([sorted(g) for g in clusters.values()], key=lambda g: g[0])
-            findings.append(
-                {
-                    "code": "DISCONNECTED_NET_ISLANDS",
-                    "severity": "fail",
-                    "target": net,
-                    "message": (
-                        f"网络 '{net}' 存在 {len(groups)} 个未连通的焊盘簇（疑似断路/遗漏飞线）："
-                        + " | ".join(",".join(g) for g in groups)
-                    ),
-                    "evidence": {"net": net, "islands": groups},
-                }
-            )
+            if unknown_pours:
+                reasons = sorted({str(p.get("reason") or "unspecified_pour_geometry") for p in unknown_pours})
+                findings.append(
+                    {
+                        "code": "POUR_GEOMETRY_UNKNOWN",
+                        "severity": "fail",
+                        "target": net,
+                        "message": (
+                            f"网络 '{net}' 存在 {len(groups)} 个未由走线/已知铺铜连通的焊盘簇"
+                            f"（{' | '.join(','.join(g) for g in groups)}），且存在 {len(unknown_pours)} 处"
+                            f"无法验证拓扑的同名铺铜（原因：{', '.join(reasons)}），请人工复核连通性（禁止自动放行）"
+                        ),
+                        "evidence": {
+                            "net": net,
+                            "islands": groups,
+                            "unknown_pour_count": len(unknown_pours),
+                            "unknown_pour_reasons": reasons,
+                        },
+                    }
+                )
+            else:
+                findings.append(
+                    {
+                        "code": "DISCONNECTED_NET_ISLANDS",
+                        "severity": "fail",
+                        "target": net,
+                        "message": (
+                            f"网络 '{net}' 存在 {len(groups)} 个未连通的焊盘簇（疑似断路/遗漏飞线）："
+                            + " | ".join(",".join(g) for g in groups)
+                        ),
+                        "evidence": {"net": net, "islands": groups},
+                    }
+                )
         else:
             routed_count += 1
 

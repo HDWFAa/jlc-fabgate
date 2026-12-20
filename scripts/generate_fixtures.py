@@ -273,11 +273,16 @@ def generate_all() -> None:
         + _comp("c1", "R_TINY", "dev-r0201", "fp-0201", 1, {"1": "3V3", "2": "GND"}, x=400, y=600)
         + _comp("c2", "R_BOT", "dev-r0402", "fp-0402", 2, {"1": "3V3", "2": "GND"}, x=600, y=600)
         + _comp("c3", "U_BGA", "dev-bga", "fp-bga", 1, {"A1": "3V3", "A2": "GND"}, x=1000, y=600)
-        # Connect 3V3 across Top (R_TINY.1=390, U_BGA.A1=1000) and Bottom (R_BOT.1=620 mirrored) via via
+        # Connect 3V3 via y=540 bus (avoiding GND pads) and drop GND vias into Inner1 (Layer 15) pour.
         + [
-            _track("f3_3v3_t1", 1, 390, 600, 620, 600, 12, "3V3"),
-            _track("f3_3v3_t2", 1, 620, 600, 1000, 600, 12, "3V3"),
-            _via("f3_3v3_v1", 620, 600, "3V3"),
+            _track("f3_3v3_u1", 1, 390, 600, 390, 540, 12, "3V3"),
+            _track("f3_3v3_bus", 1, 390, 540, 1000, 540, 12, "3V3"),
+            _track("f3_3v3_u2", 1, 1000, 540, 1000, 600, 12, "3V3"),
+            _via("f3_3v3_v1", 620, 540, "3V3"),
+            _track("f3_3v3_bot", 2, 620, 540, 620, 600, 12, "3V3"),
+            _via("f3_gnd_v1", 410, 600, "GND"),
+            _via("f3_gnd_v2", 580, 600, "GND"),
+            _via("f3_gnd_v3", 1015.75, 600, "GND"),
         ]
     )
     _write_project(FIXTURES / "fixture3_fab_gate_traps", "fab_traps", {"PCB1": f3}, {"b1": "TrapBoard"})

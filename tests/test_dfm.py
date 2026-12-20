@@ -231,6 +231,128 @@ class DfmEngineTest(unittest.TestCase):
         self.assertIn("pcb_dfm", p0_pillars)
         self.assertEqual(actions[0]["priority"], "P0_BLOCKER")
 
+    def test_dfm04_pour_connectivity_four_cases_and_e2e_repro(self):
+        # Pads R1.1 (10,10) and R2.1 (20,10) on Top (layer 1), disconnected without copper bridge.
+        p1 = _pad("R1.1", 10.0, 10.0, w=1.0, h=1.0, net="3V3", layer_id=1)
+        p2 = _pad("R2.1", 20.0, 10.0, w=1.0, h=1.0, net="3V3", layer_id=1)
+
+        # 1) Remote same-layer pour island -> MUST still FAIL (DISCONNECTED_NET_ISLANDS)
+        remote_pour = {
+            "layer_id": 1,
+            "geometry_status": "polygon",
+            "polygons_mm": [[[35.0, 25.0], [40.0, 25.0], [40.0, 30.0], [35.0, 30.0]]],
+        }
+        r_remote = check_pcb_dfm(_insp(pads=[p1, p2], pours={"3V3": [remote_pour]}))
+        c4_remote = r_remote["checks"][3]
+        self.assertEqual(c4_remote["status"], "FAIL")
+        self.assertIn("DISCONNECTED_NET_ISLANDS", {f["code"] for f in c4_remote["findings"]})
+
+        # 2) Other-layer pour covering both X/Y positions without vias -> MUST still FAIL
+        bot_pour = {
+            "layer_id": 2,
+            "geometry_status": "polygon",
+            "polygons_mm": [[[5.0, 5.0], [25.0, 5.0], [25.0, 15.0], [5.0, 15.0]]],
+        }
+        r_other = check_pcb_dfm(_insp(pads=[p1, p2], pours={"3V3": [bot_pour]}))
+        c4_other = r_other["checks"][3]
+        self.assertEqual(c4_other["status"], "FAIL")
+        self.assertIn("DISCONNECTED_NET_ISLANDS", {f["code"] for f in c4_other["findings"]})
+
+        # 3) Real same-layer solid pour bridging both pads -> PASS
+        top_bridge = {
+            "layer_id": 1,
+            "geometry_status": "polygon",
+            "polygons_mm": [[[5.0, 5.0], [25.0, 5.0], [25.0, 15.0], [5.0, 15.0]]],
+        }
+        r_bridge = check_pcb_dfm(_insp(pads=[p1, p2], pours={"3V3": [top_bridge]}))
+        self.assertEqual(r_bridge["checks"][3]["status"], "PASS")
+
+        # 3b) Other-layer pour WITH two vias at both pads -> PASS
+        v1 = {"id": "v1", "net": "3V3", "cx_mm": 10.0, "cy_mm": 10.0, "hole_diameter_mm": 0.3, "outer_diameter_mm": 0.6}
+        v2 = {"id": "v2", "net": "3V3", "cx_mm": 20.0, "cy_mm": 10.0, "hole_diameter_mm": 0.3, "outer_diameter_mm": 0.6}
+        r_via_pour = check_pcb_dfm(_insp(pads=[p1, p2], vias=[v1, v2], pours={"3V3": [bot_pour]}))
+        self.assertEqual(r_via_pour["checks"][3]["status"], "PASS")
+
+        # 4) Missing / unparseable / multi-subpath pour geometry -> FAIL (POUR_GEOMETRY_UNKNOWN), never waived
+        unk_pour = {"layer_id": 1, "geometry_status": "unknown", "reason": "multi_subpath_or_void_pour", "polygons_mm": []}
+        r_unk = check_pcb_dfm(_insp(pads=[p1, p2], pours={"3V3": [unk_pour]}))
+        c4_unk = r_unk["checks"][3]
+        self.assertEqual(c4_unk["status"], "FAIL")
+        self.assertIn("POUR_GEOMETRY_UNKNOWN", {f["code"] for f in c4_unk["findings"]})
+
+        # Legacy dict without geometry_status also conservatively fails rather than waiving disconnect.
+        legacy_pour = {"layer_id": 1, "min_x_mm": 5.0, "min_y_mm": 5.0, "max_x_mm": 25.0, "max_y_mm": 15.0}
+        r_legacy = check_pcb_dfm(_insp(pads=[p1, p2], pours={"3V3": [legacy_pour]}))
+        self.assertEqual(r_legacy["checks"][3]["status"], "FAIL")
+        self.assertIn("POUR_GEOMETRY_UNKNOWN", {f["code"] for f in r_legacy["checks"][3]["findings"]})
+
+        # E2E reproduction matching Codex review appendix (linked=0, gap=2, gap_pour=2, multi_subpath=2)
+        import generate_fixtures as gf
+
+        nets = {"1": "3V3", "2": "GND"}
+        base = (
+            gf._fp_two_pad_smd("fp", "R0402")
+            + gf._device("dev", "RC0402FR-0710KL", "C60490", "0402")
+            + gf._std_pcb_header("uuid-PCB1", 50, 40)
+            + gf._comp("a", "R1", "dev", "fp", 1, nets, x=400, y=500)
+            + gf._comp("b", "R2", "dev", "fp", 1, nets, x=400, y=900)
+            + [
+                gf._track("g", 1, 420, 500, 420, 900, 12, "GND"),
+                gf._track("v", 1, 380, 500, 380, 650, 12, "3V3"),
+            ]
+        )
+        bridge = gf._track("link", 1, 380, 650, 380, 900, 12, "3V3")
+        remote = gf._rec(
+            {"type": "POUR", "ticket": 35, "id": "remote"},
+            {"layerId": 2, "netName": "3V3", "path": [["R", 1200, 1200, 100, 100, 0, 0]]},
+        )
+        ambiguous = gf._rec(
+            {"type": "POUR", "ticket": 36, "id": "ambig"},
+            {
+                "layerId": 1,
+                "netName": "3V3",
+                "path": [["R", 300, 1000, 200, 600, 0, 0], ["R", 350, 800, 100, 100, 0, 0]],
+            },
+        )
+        with tempfile.TemporaryDirectory() as td:
+            cfg = json.loads((FIXTURES / "order_eco.json").read_text(encoding="utf-8"))
+            cfg["std_diff_fee_fen"] = 100  # synthetic test value to isolate DFM-04 exit code
+            for name, extra, exp_exit, exp_status, exp_code in [
+                ("linked", [bridge], 0, "PASS", "ROUTING_CONNECTIVITY_OK"),
+                ("gap", [], 2, "FAIL", "DISCONNECTED_NET_ISLANDS"),
+                ("gap_pour", [remote], 2, "FAIL", "DISCONNECTED_NET_ISLANDS"),
+                ("gap_ambig_pour", [ambiguous], 2, "FAIL", "POUR_GEOMETRY_UNKNOWN"),
+            ]:
+                p = Path(td) / name
+                gf._write_project(p, name, {"PCB1": base + extra}, {"b1": "Board"})
+                h0 = compute_dir_sha256(p)
+                res = audit_board(p, order_config=cfg)
+                self.assertEqual(h0, compute_dir_sha256(p))
+                self.assertEqual(res["exit_code"], exp_exit, f"{name}: {res['pcb_dfm']}")
+                c4 = next(c for c in res["pcb_dfm"]["checks"] if c["rule_id"] == "DFM-04")
+                self.assertEqual(c4["status"], exp_status, name)
+                self.assertIn(exp_code, {f["code"] for f in c4["findings"]}, name)
+
+    def test_normal_fixtures_have_no_cross_net_track_overlaps(self):
+        from jlc_fabgate.dfm import _segment_to_segment_dist
+
+        for name in ("fixture1_small_2layer", "fixture3_fab_gate_traps", "fixture4_safety_guardrails"):
+            ins = inspect_eprj3(FIXTURES / name)
+            tbn = (ins.get("pcb_geometry") or {}).get("tracks_by_net") or {}
+            segs = [(net, t) for net, ts in tbn.items() for t in ts]
+            for i in range(len(segs)):
+                n1, t1 = segs[i]
+                for j in range(i + 1, len(segs)):
+                    n2, t2 = segs[j]
+                    if n1 == n2 or int(t1["layer_id"]) != int(t2["layer_id"]):
+                        continue
+                    d = _segment_to_segment_dist(
+                        t1["x1_mm"], t1["y1_mm"], t1["x2_mm"], t1["y2_mm"],
+                        t2["x1_mm"], t2["y1_mm"], t2["x2_mm"], t2["y2_mm"],
+                    )
+                    half = (float(t1.get("width_mm") or 0.0) + float(t2.get("width_mm") or 0.0)) / 2.0
+                    self.assertGreaterEqual(d, half, f"{name}: {n1} overlaps {n2} on L{t1['layer_id']}")
+
 
 class CatalogCsvImporterTest(unittest.TestCase):
     def test_import_cdfer_and_cn_csv_and_catalog_meta(self):

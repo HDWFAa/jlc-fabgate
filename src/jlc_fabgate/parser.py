@@ -496,6 +496,137 @@ def _extract_outline_segments_mm(active_recs: list[dict[str, Any]]) -> list[dict
     return out
 
 
+def _polygon_from_single_path_mil(path: list[Any]) -> list[tuple[float, float]] | None:
+    """Parse a simple solid closed boundary polygon in mil, or return None if ambiguous/unsupported."""
+    if not path or not isinstance(path, list):
+        return None
+    head = path[0]
+    if head == "R" and len(path) >= 5:
+        x, y, w, h = float(path[1]), float(path[2]), float(path[3]), float(path[4])
+        rot = float(path[5]) if len(path) >= 6 and isinstance(path[5], (int, float)) else 0.0
+        radius = float(path[6]) if len(path) >= 7 and isinstance(path[6], (int, float)) else 0.0
+        pts = _sample_rounded_rect_points(x, y, w, h, rot, radius)
+        return pts if len(pts) >= 3 else None
+    if head == "CIRCLE" and len(path) >= 4:
+        cx, cy, r = float(path[1]), float(path[2]), abs(float(path[3]))
+        if r <= 1e-6:
+            return None
+        steps = 36
+        return [
+            (cx + r * math.cos(2.0 * math.pi * k / steps), cy + r * math.sin(2.0 * math.pi * k / steps))
+            for k in range(steps)
+        ]
+
+    # Reject vertex streams containing curves/holes/unknown opcodes conservatively so DFM-04 never falsely passes.
+    pts: list[tuple[float, float]] = []
+    i = 0
+    n = len(path)
+    while i < n:
+        tok = path[i]
+        if isinstance(tok, str):
+            up = tok.upper()
+            if up in ("L", "M", "Z", "CLOSE"):
+                i += 1
+                continue
+            return None
+        if i + 1 < n and isinstance(path[i], (int, float)) and isinstance(path[i + 1], (int, float)):
+            pt = (float(path[i]), float(path[i + 1]))
+            if not pts or math.hypot(pt[0] - pts[-1][0], pt[1] - pts[-1][1]) > 1e-6:
+                pts.append(pt)
+            i += 2
+        else:
+            return None
+    if len(pts) >= 2 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) <= 1e-6:
+        pts.pop()
+    if len(pts) < 3:
+        return None
+    # Verify non-degenerate signed area (shoelace).
+    area2 = sum(pts[k][0] * pts[(k + 1) % len(pts)][1] - pts[(k + 1) % len(pts)][0] * pts[k][1] for k in range(len(pts)))
+    if abs(area2) <= 1e-6:
+        return None
+    return pts
+
+
+def _extract_pour_geometry_mm(layer_id: int, d: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract copper pour geometry conservatively.
+
+    Only single simple solid closed paths (`R`, `CIRCLE`, or straight-segment polygons without holes)
+    yield `geometry_status="polygon"`. Multi-subpath pours (which may carry voids/cutouts or disjoint
+    islands), curved vertex streams, or missing paths yield `geometry_status="unknown"` so DFM-04
+    refuses to falsely waive disconnected nets.
+    """
+    net_name = str(d.get("netName") or "").strip()
+    path = d.get("path")
+    has_void_keys = any(bool(d.get(k)) for k in ("cutout", "cutouts", "holes", "islands"))
+
+    sub_paths: list[list[Any]] = []
+    if isinstance(path, list) and path:
+        if isinstance(path[0], list):
+            sub_paths = [s for s in path if isinstance(s, list) and s]
+        else:
+            sub_paths = [path]
+
+    if not sub_paths:
+        return {
+            "layer_id": layer_id,
+            "geometry_status": "unknown",
+            "reason": "missing_pour_path",
+            "polygons_mm": [],
+            "min_x_mm": None,
+            "min_y_mm": None,
+            "max_x_mm": None,
+            "max_y_mm": None,
+        }
+
+    # Compute bbox conservatively even when exact topology is unknown.
+    all_pts: list[tuple[float, float]] = []
+    for sub in sub_paths:
+        all_pts.extend(_points_from_single_path(sub))
+    bbox = (
+        {
+            "min_x_mm": round(min(p[0] for p in all_pts) * MIL_TO_MM, 5),
+            "min_y_mm": round(min(p[1] for p in all_pts) * MIL_TO_MM, 5),
+            "max_x_mm": round(max(p[0] for p in all_pts) * MIL_TO_MM, 5),
+            "max_y_mm": round(max(p[1] for p in all_pts) * MIL_TO_MM, 5),
+        }
+        if all_pts
+        else {"min_x_mm": None, "min_y_mm": None, "max_x_mm": None, "max_y_mm": None}
+    )
+
+    if len(sub_paths) != 1 or has_void_keys:
+        return {
+            "layer_id": layer_id,
+            "geometry_status": "unknown",
+            "reason": "multi_subpath_or_void_pour" if len(sub_paths) != 1 else "pour_has_cutout_metadata",
+            "polygons_mm": [],
+            **bbox,
+        }
+
+    poly_mil = _polygon_from_single_path_mil(sub_paths[0])
+    if poly_mil is None:
+        return {
+            "layer_id": layer_id,
+            "geometry_status": "unknown",
+            "reason": "unsupported_pour_path",
+            "polygons_mm": [],
+            **bbox,
+        }
+
+    poly_mm = [[round(x * MIL_TO_MM, 5), round(y * MIL_TO_MM, 5)] for x, y in poly_mil]
+    xs = [p[0] for p in poly_mm]
+    ys = [p[1] for p in poly_mm]
+    return {
+        "layer_id": layer_id,
+        "geometry_status": "polygon",
+        "reason": None,
+        "polygons_mm": [poly_mm],
+        "min_x_mm": min(xs),
+        "min_y_mm": min(ys),
+        "max_x_mm": max(xs),
+        "max_y_mm": max(ys),
+    }
+
+
 def _transform_pad_geometry(
     designator: str,
     comp_data: dict[str, Any],
@@ -557,7 +688,10 @@ def _transform_pad_geometry(
     hy_mm = hy_mil * MIL_TO_MM
     pnum = str(pad.get("num") or "").strip()
 
+    # EasyEDA stores unequal-axis ELLIPSE/OVAL pads; DFM-01 treats non-circular pads
+    # using their rotated rectangular bounding box as a conservative approximation.
     is_circle = ptype in ("ELLIPSE", "CIRCLE", "ROUND") and abs(pw_mil - ph_mil) <= 1e-3 and pw_mil > 0
+    is_noncircular_ellipse = ptype in ("ELLIPSE", "OVAL") and not is_circle
     return {
         "designator": designator,
         "pad_num": pnum,
@@ -566,6 +700,8 @@ def _transform_pad_geometry(
         "layer_id": effective_layer,
         "is_tht": is_tht,
         "shape": "circle" if is_circle else "rect",
+        "raw_pad_type": ptype,
+        "geometry_approx": "rotated_rect_bbox_conservative" if is_noncircular_ellipse else "exact",
         "cx_mm": round(cx_mm, 5),
         "cy_mm": round(cy_mm, 5),
         "width_mm": round(pw_mil * MIL_TO_MM, 5),
@@ -1253,31 +1389,9 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
                     )
         elif lid in declared_copper and tp in ("POUR", "POURED"):
             net_name = str(d.get("netName") or "").strip()
-            path = d.get("path")
-            pts: list[tuple[float, float]] = []
-            if isinstance(path, list) and path:
-                if isinstance(path[0], list):
-                    for sub in path:
-                        if isinstance(sub, list):
-                            pts.extend(_points_from_single_path(sub))
-                else:
-                    pts.extend(_points_from_single_path(path))
-            if pts:
-                xs = [p[0] * MIL_TO_MM for p in pts]
-                ys = [p[1] * MIL_TO_MM for p in pts]
-                pours_by_net.setdefault(net_name, []).append(
-                    {
-                        "layer_id": lid,
-                        "min_x_mm": round(min(xs), 5),
-                        "min_y_mm": round(min(ys), 5),
-                        "max_x_mm": round(max(xs), 5),
-                        "max_y_mm": round(max(ys), 5),
-                    }
-                )
-            elif net_name:
-                pours_by_net.setdefault(net_name, []).append(
-                    {"layer_id": lid, "min_x_mm": None, "min_y_mm": None, "max_x_mm": None, "max_y_mm": None}
-                )
+            pour_rec = _extract_pour_geometry_mm(lid, d)
+            if pour_rec is not None and (net_name or pour_rec["geometry_status"] == "polygon"):
+                pours_by_net.setdefault(net_name, []).append(pour_rec)
 
     effective_copper = [info for info in declared_copper.values() if info["primitive_count"] > 0]
     empty_copper = [info for info in declared_copper.values() if info["primitive_count"] == 0]
