@@ -1,6 +1,6 @@
 {
   "soldermask_color": "green",
-  "surface_finish": "HASL",
+  "surface_finish": "OSP",
   "pcb_quantity": 5,
   "customer_panelize": false,
   "rail_currents_a": {

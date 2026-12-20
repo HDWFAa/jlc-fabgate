@@ -138,6 +138,120 @@ class FabGatesBoundaryTest(unittest.TestCase):
         self.assertIn("HIGH_DRILL_DENSITY", codes)
         self.assertIn("MULTILAYER_FINE_TRACE_LT_3_5MIL", codes)
 
+    def test_v41_1l_soldermask_and_enig_and_2l_mixed_color(self):
+        # 1L red soldermask -> blocked
+        r_1l_red = check_fab_gates(_board(layers=1, thickness=1.6), {"soldermask_color": "red", "surface_finish": "OSP"})
+        self.assertEqual(r_1l_red["free_pcb_coupon_2026"]["status"], "ineligible")
+        self.assertIn("SOLDERMASK_NOT_GREEN_1L", {f["code"] for f in r_1l_red["free_pcb_coupon_2026"]["findings"]})
+
+        # 1L green OSP -> eligible
+        r_1l_ok = check_fab_gates(_board(layers=1, thickness=1.6), {"soldermask_color": "green", "surface_finish": "OSP"})
+        self.assertEqual(r_1l_ok["free_pcb_coupon_2026"]["status"], "eligible")
+
+        # 1L ENIG -> blocked (ENIG_NOT_FREE_1L), manufacturable still True
+        r_1l_enig = check_fab_gates(_board(layers=1, thickness=1.6), {"surface_finish": "ENIG", "enig_area_pct": 10.0})
+        self.assertEqual(r_1l_enig["free_pcb_coupon_2026"]["status"], "ineligible")
+        self.assertIn("ENIG_NOT_FREE_1L", {f["code"] for f in r_1l_enig["free_pcb_coupon_2026"]["findings"]})
+        self.assertTrue(r_1l_enig["fab_manufacturability"]["manufacturable"])
+
+        # 2L mixed color purple + OSP -> eligible; 2L ENIG -> eligible with no-exam info
+        r_2l_purple = check_fab_gates(_board(layers=2, thickness=1.0), {"soldermask_color": "purple", "surface_finish": "OSP"})
+        self.assertEqual(r_2l_purple["free_pcb_coupon_2026"]["status"], "eligible")
+
+        r_2l_enig = check_fab_gates(_board(layers=2, thickness=1.6), {"surface_finish": "ENIG", "enig_area_pct": 15.0})
+        self.assertEqual(r_2l_enig["free_pcb_coupon_2026"]["status"], "eligible")
+        self.assertIn("ENIG_1_4L_NO_EXAM_REQUIRED", {f["code"] for f in r_2l_enig["free_pcb_coupon_2026"]["findings"]})
+
+    def test_v41_hasl_cancelled_osp_allowed_and_6l_policy(self):
+        for finish in ("HASL", "LEAD_FREE_HASL"):
+            r = check_fab_gates(_board(layers=2), {"surface_finish": finish})
+            self.assertEqual(r["free_pcb_coupon_2026"]["status"], "ineligible")
+            self.assertIn("HASL_FREE_COUPON_CANCELLED", {f["code"] for f in r["free_pcb_coupon_2026"]["findings"]})
+            self.assertTrue(r["fab_manufacturability"]["manufacturable"])
+            self.assertEqual(r["economic_smt_2026"]["status"], "eligible")
+
+        r_osp = check_fab_gates(_board(layers=2), {"surface_finish": "OSP"})
+        self.assertEqual(r_osp["free_pcb_coupon_2026"]["status"], "eligible")
+
+        r_6l = check_fab_gates(_board(layers=6, thickness=1.6), {"soldermask_color": "green", "surface_finish": "ENIG", "enig_area_pct": 15.0})
+        self.assertEqual(r_6l["free_pcb_coupon_2026"]["status"], "eligible")
+        self.assertIn("LAYER_6_NO_PHOTO_REQUIRED", {f["code"] for f in r_6l["free_pcb_coupon_2026"]["findings"]})
+
+    def test_v41_special_process_and_new_hidden_surcharges(self):
+        for flag in ("moisture_sensitive", "low_mid_temp_reflow", "sink_board", "clip_board"):
+            r_sp = check_fab_gates(_board(layers=2), {flag: True})
+            self.assertEqual(r_sp["economic_smt_2026"]["status"], "ineligible")
+            self.assertIn("ECO_SPECIAL_PROCESS_UNSUPPORTED", {f["code"] for f in r_sp["economic_smt_2026"]["findings"]})
+
+        # 10-layer < 3.5 mil -> +30% surcharge code (not 4-8L 20% code)
+        r_10l = check_fab_gates(_board(layers=10, min_trace_mil=3.2))
+        s10 = {s["code"] for s in r_10l["hidden_surcharges"]}
+        self.assertIn("MULTILAYER_10P_FINE_TRACE_LT_3_5MIL", s10)
+        self.assertNotIn("MULTILAYER_FINE_TRACE_LT_3_5MIL", s10)
+
+        # >= 600 mm oversize + flying probe >= 8000 + slot milling >= 80
+        r_big = check_fab_gates(
+            _board(w=600.0, h=100.0, layers=2),
+            {"flying_probe_test_points": 8000, "slot_milling_0_8_1_0_m_per_m2": 80.0},
+        )
+        sb = {s["code"] for s in r_big["hidden_surcharges"]}
+        self.assertIn("OVERSIZE_BOARD_GE_600MM", sb)
+        self.assertIn("FLYING_PROBE_GE_8000_PTS", sb)
+        self.assertIn("HIGH_SLOT_MILLING_DENSITY", sb)
+
+        # < 15 mm micro vcut + qty != 5 and max_side <= 30 mm
+        r_tiny = check_fab_gates(_board(w=14.9, h=29.0, layers=2), {"pcb_quantity": 20})
+        st = {s["code"] for s in r_tiny["hidden_surcharges"]}
+        self.assertIn("MICRO_VCUT_LT_15MM", st)
+        self.assertIn("SMALL_BOARD_SINGLE_SHIP_LE_30MM", st)
+
+        # ENIG > 30% surcharge includes paid reference metadata
+        r_enig = check_fab_gates(_board(layers=2), {"surface_finish": "ENIG", "enig_area_pct": 35.0})
+        enig_sur = next(s for s in r_enig["hidden_surcharges"] if s["code"] == "ENIG_AREA_SURCHARGE_GT_30PCT")
+        self.assertIsNotNone(enig_sur["evidence"]["paid_reference"])
+        self.assertIn("140元/㎡", enig_sur["message"])
+
+    def test_v41_legacy_layer_1_2_rules_fallback(self):
+        import json, tempfile
+        legacy_rules = {
+            "version": "legacy-test",
+            "verified_date": "2026-01-01",
+            "region": "CN",
+            "disclaimer": "test",
+            "pcb_free_coupon_2026": {
+                "allowed_copper_layers": [1, 2, 4, 6],
+                "min_side_mm": 10.0,
+                "max_side_mm": 100.0,
+                "layer_1_2": {"allowed_thickness_mm": [1.6], "allowed_soldermask": ["green", "red"]},
+                "layer_4_6": {"allowed_thickness_mm": [1.6], "allowed_soldermask": ["green"]},
+                "free_quantity": 5,
+                "bga_forced_enig_max_pad_mm": 0.25,
+                "enig_free_max_area_pct": 20.0,
+            },
+            "smt_economic_2026": {
+                "min_side_mm": 10.0,
+                "allowed_thickness_mm": [1.6],
+                "min_ic_pitch_mm": 0.35,
+                "min_bga_pitch_mm": 0.4,
+                "supported_soldermask": ["green", "red"],
+                "supported_surface_finish": ["OSP", "ENIG"],
+                "standard_smt_min_side_mm": 70.0,
+            },
+            "hidden_surcharges_2026": {
+                "max_drill_density_per_m2": 150000,
+                "multilayer_min_trace_width_mil": 3.5,
+                "multilayer_fine_trace_surcharge_pct": 20,
+                "multilayer_surcharge_layers": [4, 6, 8],
+                "enig_area_surcharge_pct_threshold": 30.0,
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            rp = Path(td) / "legacy.json"
+            rp.write_text(json.dumps(legacy_rules), encoding="utf-8")
+            r = check_fab_gates(_board(layers=1, thickness=1.6), {"soldermask_color": "red"}, rules_path=rp)
+            self.assertEqual(r["free_pcb_coupon_2026"]["status"], "eligible")
+            self.assertEqual(r["rules_version"], "legacy-test")
+
 
 class CatalogSnapshotTest(unittest.TestCase):
     def test_metadata_and_non_downgrade_matching(self):

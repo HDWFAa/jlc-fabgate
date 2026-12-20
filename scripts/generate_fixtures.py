@@ -412,7 +412,7 @@ def generate_all() -> None:
         json.dumps(
             {
                 "soldermask_color": "green",
-                "surface_finish": "HASL",
+                "surface_finish": "OSP",
                 "pcb_quantity": 5,
                 "customer_panelize": False,
                 "impedance_control": False,
@@ -443,7 +443,7 @@ def generate_all() -> None:
         json.dumps(
             {
                 "soldermask_color": "green",
-                "surface_finish": "HASL",
+                "surface_finish": "OSP",
                 "pcb_quantity": 5,
                 "customer_panelize": False,
                 "rail_currents_a": {"+5V": 2.0},

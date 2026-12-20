@@ -223,7 +223,7 @@ def _build_agent_actions(
                     "FAB-COUPON",
                     "P1_COST",
                     "fab_gates",
-                    "order_config" if f["code"] in ("QUANTITY_NOT_5", "CUSTOMER_PANELIZE_BREAKS_COUPON", "SOLDERMASK_NOT_GREEN_4_6L", "SOLDERMASK_NOT_FREE_1_2L", "THICKNESS_NOT_FREE_4_6L", "THICKNESS_NOT_FREE_1_2L") else "board",
+                    "order_config" if f["code"] in ("QUANTITY_NOT_5", "CUSTOMER_PANELIZE_BREAKS_COUPON", "SOLDERMASK_NOT_GREEN_4_6L", "SOLDERMASK_NOT_GREEN_1L", "SOLDERMASK_NOT_FREE_1_2L", "THICKNESS_NOT_FREE_4_6L", "THICKNESS_NOT_FREE_1_2L", "HASL_FREE_COUPON_CANCELLED", "ENIG_NOT_FREE_1L") else "board",
                     [f["code"]],
                     f["message"],
                     "若需核销 2026 免费打样券，请按门禁提示调整板框/阻焊色/板厚/表面处理或单片 5 片出货配置",

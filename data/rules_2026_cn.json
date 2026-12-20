@@ -1,8 +1,52 @@
 {
-  "version": "2026-cn-v3.0",
+  "version": "2026-cn-v4.1",
   "verified_date": "2026-12-20",
   "region": "CN",
-  "disclaimer": "规则参数基于 2026 年嘉立创国内公开制造规范与 2026-12 实单核验口径整理；实际下单请以嘉立创下单页实时计价与审核结果为准。",
+  "disclaimer": "规则参数基于 2026 年嘉立创国内站（jlc.com / szlcsc.com）公开制造规范与 Muse 实采交叉核验结果整理；图片表及差价费公式待登录下单页核实，实际下单请以嘉立创国内站实时计价与审核结果为准。",
+  "sources": [
+    {
+      "id": "server_guide_65083",
+      "title": "嘉立创 2026 免费打样券规则说明",
+      "url": "https://www.jlc.com/portal/server_guide_65083.html",
+      "updated_date": "2026-11-17"
+    },
+    {
+      "id": "q7i62511",
+      "title": "嘉立创喷锡打样券取消、OSP 全面替代公告",
+      "url": "https://www.jlc.com/portal/q7i62511.html",
+      "updated_date": "2026-08-07"
+    },
+    {
+      "id": "q7i65741",
+      "title": "取消 6 层沉金+盘中孔强制晒图与 1–4 层沉金券考试公告",
+      "url": "https://www.jlc.com/portal/q7i65741.html",
+      "updated_date": "2026-12-16"
+    },
+    {
+      "id": "server_guide_53841",
+      "title": "嘉立创 PCB 特殊工艺与加价规则说明",
+      "url": "https://www.jlc.com/portal/server_guide_53841.html",
+      "updated_date": "2026-09-15"
+    },
+    {
+      "id": "server_guide_30669",
+      "title": "嘉立创经济型/标准型 SMT 可接工艺说明",
+      "url": "https://www.jlc.com/portal/server_guide_30669.html",
+      "updated_date": "2026-08-31"
+    },
+    {
+      "id": "vtechnology",
+      "title": "嘉立创 PCB 工艺参数总览",
+      "url": "https://www.jlc.com/portal/vtechnology.html",
+      "updated_date": "2025-06-01"
+    },
+    {
+      "id": "q7i58163",
+      "title": "沉金面积超 30% 加价参考说明",
+      "url": "https://www.jlc.com/portal/q7i58163.html",
+      "updated_date": "2025-12-26"
+    }
+  ],
   "diff_fee_notice": {
     "status": "pending_local_order_verification",
     "note": "2026-12-10 第三方实单（one-less-reel）显示：满足经济型条件的单面小板订单切换标准型时，官网可能额外计收动态「差价费」（实测约 ¥200.53），导致标准型实付高于经济型约 ¥100。因此本引擎默认启用经济型优先策略，未提供官网实单差额或未被工艺强制升级标准型时，禁止按纸面公式盲推单面切标准型。完成 Day-1 官网实单核价后可在此更新实测日期与触发边界。"
@@ -11,20 +55,35 @@
     "allowed_copper_layers": [1, 2, 4, 6],
     "min_side_mm": 10.0,
     "max_side_mm": 100.0,
-    "layer_1_2": {
+    "layer_1": {
+      "allowed_thickness_mm": [0.8, 1.0, 1.2, 1.6],
+      "allowed_soldermask": ["green"],
+      "allow_mixed_color": false,
+      "allow_enig_free": false
+    },
+    "layer_2": {
       "allowed_thickness_mm": [0.8, 1.0, 1.2, 1.6],
       "allowed_soldermask": ["green", "red", "yellow", "blue", "white", "black", "purple"],
-      "allow_mixed_color": true
+      "allow_mixed_color": true,
+      "allow_enig_free": true
     },
     "layer_4_6": {
       "allowed_thickness_mm": [1.6],
       "allowed_soldermask": ["green"],
-      "allow_mixed_color": false
+      "allow_mixed_color": false,
+      "allow_enig_free": true
     },
     "free_quantity": 5,
     "allow_customer_panelize": false,
     "allow_impedance_control": false,
+    "allowed_free_surface_finish": ["OSP", "ENIG"],
+    "hasl_coupon_cancelled_date": "2026-08-07",
+    "layer_6_requires_photo": false,
+    "enig_1_4l_requires_exam": false,
+    "monthly_coupon_quota": 2,
+    "coupon_quota_note": "每月 2 张（有效期 30 天），FR-4 / 铝基板 / FPC 共享；6 层板、沉金板与 FPC 各限 1 张/月（server_guide_65083.html 2026-11-17）；取消 6 层板沉金+盘中孔强制晒图与 1–4 层沉金券考试（q7i65741.html 2026-12-16）。",
     "bga_forced_enig_max_pad_mm": 0.25,
+    "bga_forced_enig_note": "官方原话（vtechnology.html 2025-06-01）为“BGA 焊点 ≤ 0.25 mm 仅限沉金工艺”（非焊盘直径）；当前版图解析暂以 BGA 焊盘直径保守触发。",
     "enig_free_max_area_pct": 20.0,
     "enig_surcharge_min_area_pct": 30.0
   },
@@ -37,17 +96,76 @@
     "min_bga_pitch_mm": 0.40,
     "supported_soldermask": ["green", "black", "white", "blue", "red", "yellow", "purple"],
     "supported_surface_finish": ["HASL", "LEAD_FREE_HASL", "OSP", "ENIG"],
-    "standard_smt_min_side_mm": 70.0
+    "reflow_temp_c": 255,
+    "reflow_temp_tol_c": 5,
+    "standard_smt_min_side_mm": 70.0,
+    "standard_smt_min_side_operator_conflict": [">", "≥"],
+    "standard_smt_min_side_note": "server_guide_30669.html 写“大于 7×7 cm”，另一页写“70×70 mm（含）以上”，边界需登录下单页或客服确认。",
+    "unsupported_special_processes": [
+      "moisture_sensitive",
+      "low_mid_temp_reflow",
+      "sink_board",
+      "clip_board"
+    ],
+    "pending_login_matrix": {
+      "status": "need_login",
+      "source_url": "https://www.jlc.com/portal/server_guide_30669.html",
+      "items": [
+        "max_size_mm",
+        "allowed_thickness_mm_official_matrix",
+        "supported_soldermask_incl_matte_black_no_mask",
+        "supported_surface_finish_matrix",
+        "copper_2oz_kicks_economic",
+        "stamp_hole_vcut_routing_slot",
+        "irregular_shape",
+        "part_types_and_quantity_caps",
+        "special_materials_aluminum_fpc_rf",
+        "blind_buried_via_hdi",
+        "layers_thickness_finish_mask_matrix"
+      ]
+    }
   },
   "hidden_surcharges_2026": {
     "max_drill_density_per_m2": 150000,
     "multilayer_min_trace_width_mil": 3.5,
     "multilayer_fine_trace_surcharge_pct": 20,
     "multilayer_surcharge_layers": [4, 6, 8],
-    "enig_area_surcharge_pct_threshold": 30.0
+    "multilayer_10p_min_layers": 10,
+    "multilayer_10p_fine_trace_surcharge_pct": 30,
+    "oversize_board_length_mm": 600.0,
+    "oversize_sample_surcharge_fen": 20000,
+    "micro_vcut_min_side_mm": 15.0,
+    "small_board_single_ship_max_side_mm": 30.0,
+    "flying_probe_over_points_threshold": 8000,
+    "slot_milling_0_8_1_0_m_per_m2": 80.0,
+    "slot_milling_gt_1_0_m_per_m2": 120.0,
+    "enig_area_surcharge_pct_threshold": 30.0,
+    "enig_area_paid_reference": {
+      "basis": "两面沉金焊盘面积合计 / 两面总面积（金价 1000 元/克基准动态调整，仅作 info 展示，不自动写入整数分总额）",
+      "base_1u_fen_per_m2": 14000,
+      "excess_1u_fen_per_pct_m2": 560,
+      "base_2u_fen_per_m2": 24000,
+      "excess_2u_fen_per_pct_m2": 1120,
+      "base_6layer_plus_fen_per_m2": 10000,
+      "source_url": "https://www.jlc.com/portal/q7i58163.html",
+      "updated_date": "2025-12-26"
+    },
+    "pending_login_surcharge_tables": [
+      "drill_density_surcharge_formula",
+      "castellated_half_hole_fee",
+      "slot_hole_fee",
+      "gold_finger_bevel_fee",
+      "thick_copper_2oz_fee",
+      "four_wire_low_resistance_fee",
+      "specified_ink_soldermask_bridge_fee",
+      "flying_probe_fee_table",
+      "micro_vcut_fee_table",
+      "routing_milling_fee_table",
+      "small_board_single_ship_fee_table"
+    ]
   },
   "smt_rates_cn_fen": {
-    "version": "2026-cn-v3.0",
+    "version": "2026-cn-v4.1",
     "eco_start": 5000,
     "std_start": 20000,
     "eco_extended": 2000,

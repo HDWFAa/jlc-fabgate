@@ -51,7 +51,7 @@ def _normalize_color(raw: str | None) -> str:
 
 
 def _normalize_finish(raw: str | None) -> str:
-    val = (raw or "HASL").strip().upper()
+    val = (raw or "OSP").strip().upper()
     aliases = {
         "喷锡": "HASL",
         "有铅喷锡": "HASL",
@@ -90,7 +90,7 @@ def check_fab_gates(
     empty_layers = layers.get("empty_copper_layers", [])
 
     soldermask = _normalize_color(order.get("soldermask_color", "green"))
-    surface_finish = _normalize_finish(order.get("surface_finish", "HASL"))
+    surface_finish = _normalize_finish(order.get("surface_finish", "OSP"))
     quantity = int(order.get("pcb_quantity", 5))
     customer_panelize = bool(order.get("customer_panelize", asm.get("panelize_enabled", False)))
     factory_internal_panel = bool(order.get("factory_internal_panel", False))
@@ -166,23 +166,41 @@ def check_fab_gates(
                 {"width_mm": width_mm, "height_mm": height_mm, "max_side_mm": max_s},
             )
 
-    # Thickness & soldermask color by layer tier
-    if declared_layers in (1, 2):
-        tier = pcb_r["layer_1_2"]
+    # Thickness & soldermask color by layer tier (2026-11-17: 1L/4L/6L green-only, 2L mixed color ok)
+    tier_1 = pcb_r.get("layer_1") or pcb_r["layer_1_2"]
+    tier_2 = pcb_r.get("layer_2") or pcb_r["layer_1_2"]
+    if declared_layers == 1:
         if thickness_mm is None:
             add_coupon("UNKNOWN_THICKNESS", "warning", "板厚未知，需确认是否在 0.8 / 1.0 / 1.2 / 1.6 mm 免费档内")
-        elif not _approx_in(thickness_mm, tier["allowed_thickness_mm"]):
+        elif not _approx_in(thickness_mm, tier_1["allowed_thickness_mm"]):
             add_coupon(
                 "THICKNESS_NOT_FREE_1_2L",
                 "error",
-                f"1–2 层板厚 {thickness_mm} mm 不在免费券支持范围 {tier['allowed_thickness_mm']} mm 内",
+                f"1 层板厚 {thickness_mm} mm 不在免费券支持范围 {tier_1['allowed_thickness_mm']} mm 内",
                 {"thickness_mm": thickness_mm},
             )
-        if soldermask not in tier["allowed_soldermask"]:
+        if soldermask not in tier_1["allowed_soldermask"]:
+            add_coupon(
+                "SOLDERMASK_NOT_GREEN_1L",
+                "error",
+                f"单面板免费打样券仅支持绿油（green），当前阻焊色为 '{soldermask}'（server_guide_65083.html 2026-11-17）",
+                {"soldermask_color": soldermask, "required": "green"},
+            )
+    elif declared_layers == 2:
+        if thickness_mm is None:
+            add_coupon("UNKNOWN_THICKNESS", "warning", "板厚未知，需确认是否在 0.8 / 1.0 / 1.2 / 1.6 mm 免费档内")
+        elif not _approx_in(thickness_mm, tier_2["allowed_thickness_mm"]):
+            add_coupon(
+                "THICKNESS_NOT_FREE_1_2L",
+                "error",
+                f"2 层板厚 {thickness_mm} mm 不在免费券支持范围 {tier_2['allowed_thickness_mm']} mm 内",
+                {"thickness_mm": thickness_mm},
+            )
+        if soldermask not in tier_2["allowed_soldermask"]:
             add_coupon(
                 "SOLDERMASK_NOT_FREE_1_2L",
                 "error",
-                f"阻焊色 '{soldermask}' 不在 1–2 层免费券标准色范围内",
+                f"阻焊色 '{soldermask}' 不在双面板免费券标准色范围内",
                 {"soldermask_color": soldermask},
             )
     elif declared_layers in (4, 6):
@@ -257,7 +275,24 @@ def check_fab_gates(
                 {"min_bga_pad_mm": min_bga_pad_mm, "bga_refs": bga_refs},
             )
 
+    if effective_finish in ("HASL", "LEAD_FREE_HASL"):
+        cancel_date = pcb_r.get("hasl_coupon_cancelled_date", "2026-08-07")
+        add_coupon(
+            "HASL_FREE_COUPON_CANCELLED",
+            "error",
+            f"表面处理为 {effective_finish}：产线仍可付费制造，但自 {cancel_date} 起国内站喷锡免费打样券已全面取消，"
+            "由 OSP 全面替代（q7i62511.html）；请改选 OSP 以使用免费打样券",
+            {"effective_finish": effective_finish, "cancelled_date": cancel_date},
+        )
+
     if effective_finish == "ENIG":
+        if declared_layers == 1 and not tier_1.get("allow_enig_free", False):
+            add_coupon(
+                "ENIG_NOT_FREE_1L",
+                "error",
+                "单面板不支持沉金免费打样券（server_guide_65083.html 2026-11-17）；产线仍可付费制造，或改用双面板沉金券/OSP 免费券",
+                {"declared_copper_layers": 1, "effective_finish": "ENIG"},
+            )
         if enig_area_pct is None:
             add_coupon(
                 "ENIG_AREA_UNKNOWN",
@@ -274,6 +309,22 @@ def check_fab_gates(
                     f"沉金面积占比 {area_val:.1f}% 超过免费门槛 {pcb_r['enig_free_max_area_pct']:.0f}%，无法使用沉金免费券",
                     {"enig_area_pct": area_val},
                 )
+
+    # 2026-12-16 non-blocking coupon policy notices
+    if declared_layers == 6 and not pcb_r.get("layer_6_requires_photo", False):
+        add_coupon(
+            "LAYER_6_NO_PHOTO_REQUIRED",
+            "info",
+            "2026-12-16 起已取消 6 层板（沉金+盘中孔）免费打样强制晒图要求；6 层券每月限 1 张（与 FR-4/铝基板/FPC 共享每月 2 张总额度）",
+            {"layer_6_requires_photo": False, "monthly_coupon_quota": pcb_r.get("monthly_coupon_quota", 2)},
+        )
+    if effective_finish == "ENIG" and declared_layers in (1, 2, 4) and not pcb_r.get("enig_1_4l_requires_exam", False):
+        add_coupon(
+            "ENIG_1_4L_NO_EXAM_REQUIRED",
+            "info",
+            "2026-12-16 起已取消 1–4 层板领取沉金券需完成题库考试的要求；沉金券每月限 1 张（与 FR-4/铝基板/FPC 共享每月 2 张总额度）",
+            {"enig_1_4l_requires_exam": False, "monthly_coupon_quota": pcb_r.get("monthly_coupon_quota", 2)},
+        )
 
     coupon_status = "ineligible" if coupon_blockers > 0 else "needs_review" if coupon_reviews > 0 else "eligible"
 
@@ -363,6 +414,24 @@ def check_fab_gates(
             {"effective_finish": effective_finish},
         )
 
+    special_process_labels = {
+        "moisture_sensitive": "潮敏器件",
+        "low_mid_temp_reflow": "中低温回流焊",
+        "sink_board": "沉板结构",
+        "clip_board": "夹板式结构",
+    }
+    triggered_special = [key for key in special_process_labels if bool(order.get(key, False))]
+    if triggered_special:
+        labels = "、".join(special_process_labels[k] for k in triggered_special)
+        reflow_c = smt_r.get("reflow_temp_c", 255)
+        reflow_tol = smt_r.get("reflow_temp_tol_c", 5)
+        add_smt(
+            "ECO_SPECIAL_PROCESS_UNSUPPORTED",
+            "error",
+            f"检出经济型 SMT 不支持的特殊工艺（{labels}）；经济型回流焊固定 {reflow_c}±{reflow_tol}℃，必须升级标准型 SMT（server_guide_30669.html 2026-08-31）",
+            {"triggered_processes": triggered_special, "reflow_temp_c": reflow_c, "reflow_temp_tol_c": reflow_tol},
+        )
+
     eco_smt_status = "ineligible" if smt_blockers > 0 else "needs_review" if smt_reviews > 0 else "eligible"
 
     # ------------------------------------------------------------------
@@ -416,33 +485,120 @@ def check_fab_gates(
                 "evidence": {"drill_density_per_m2": drill_density},
             }
         )
-    if (
-        declared_layers in sur_r["multilayer_surcharge_layers"]
-        and min_trace_mil is not None
-        and float(min_trace_mil) < float(sur_r["multilayer_min_trace_width_mil"])
-    ):
+    if min_trace_mil is not None and float(min_trace_mil) < float(sur_r["multilayer_min_trace_width_mil"]):
+        min_10p = int(sur_r.get("multilayer_10p_min_layers", 10))
+        if declared_layers in sur_r["multilayer_surcharge_layers"]:
+            surcharges.append(
+                {
+                    "code": "MULTILAYER_FINE_TRACE_LT_3_5MIL",
+                    "severity": "warning",
+                    "message": (
+                        f"{declared_layers} 层板最小线宽 {min_trace_mil} mil < {sur_r['multilayer_min_trace_width_mil']} mil，"
+                        f"触发 4–8 层细线宽加价约 +{sur_r['multilayer_fine_trace_surcharge_pct']}%（server_guide_53841.html 2026-09-15）"
+                    ),
+                    "evidence": {"layers": declared_layers, "min_trace_width_mil": min_trace_mil, "surcharge_pct": sur_r["multilayer_fine_trace_surcharge_pct"]},
+                }
+            )
+        elif declared_layers is not None and int(declared_layers) >= min_10p:
+            pct_10p = int(sur_r.get("multilayer_10p_fine_trace_surcharge_pct", 30))
+            surcharges.append(
+                {
+                    "code": "MULTILAYER_10P_FINE_TRACE_LT_3_5MIL",
+                    "severity": "warning",
+                    "message": (
+                        f"{declared_layers} 层板最小线宽 {min_trace_mil} mil < {sur_r['multilayer_min_trace_width_mil']} mil，"
+                        f"触发 10 层及以上细线宽加价约 +{pct_10p}%（server_guide_53841.html 2026-09-15）"
+                    ),
+                    "evidence": {"layers": declared_layers, "min_trace_width_mil": min_trace_mil, "surcharge_pct": pct_10p},
+                }
+            )
+    if width_mm is not None and height_mm is not None:
+        max_dim = max(float(width_mm), float(height_mm))
+        min_dim = min(float(width_mm), float(height_mm))
+        oversize_mm = float(sur_r.get("oversize_board_length_mm", 600.0))
+        if max_dim >= oversize_mm:
+            surcharges.append(
+                {
+                    "code": "OVERSIZE_BOARD_GE_600MM",
+                    "severity": "warning",
+                    "message": (
+                        f"板长 {max_dim:g} mm ≥ {oversize_mm:g} mm，样板每款加收 ¥200 超大工程费（server_guide_53841.html 2026-09-15）"
+                    ),
+                    "evidence": {"max_side_mm": max_dim, "sample_surcharge_fen": sur_r.get("oversize_sample_surcharge_fen", 20000)},
+                }
+            )
+        micro_mm = float(sur_r.get("micro_vcut_min_side_mm", 15.0))
+        if min_dim < micro_mm:
+            surcharges.append(
+                {
+                    "code": "MICRO_VCUT_LT_15MM",
+                    "severity": "warning",
+                    "message": (
+                        f"单边尺寸 {min_dim:g} mm < {micro_mm:g} mm，触发微割费条件（具体费表属官网图片表，待登录核实）"
+                    ),
+                    "evidence": {"min_side_mm": min_dim, "threshold_mm": micro_mm},
+                }
+            )
+        small_ship_mm = float(sur_r.get("small_board_single_ship_max_side_mm", 30.0))
+        if quantity != int(pcb_r["free_quantity"]) and max_dim <= small_ship_mm:
+            surcharges.append(
+                {
+                    "code": "SMALL_BOARD_SINGLE_SHIP_LE_30MM",
+                    "severity": "warning",
+                    "message": (
+                        f"非 5 片订单且单片最大边 {max_dim:g} mm ≤ {small_ship_mm:g} mm，批量单片出货可能触发小板出货加价"
+                    ),
+                    "evidence": {"max_side_mm": max_dim, "pcb_quantity": quantity, "threshold_mm": small_ship_mm},
+                }
+            )
+    flying_probe_pts = order.get("flying_probe_test_points", feat.get("flying_probe_test_points"))
+    fp_threshold = int(sur_r.get("flying_probe_over_points_threshold", 8000))
+    if flying_probe_pts is not None and int(flying_probe_pts) >= fp_threshold:
         surcharges.append(
             {
-                "code": "MULTILAYER_FINE_TRACE_LT_3_5MIL",
+                "code": "FLYING_PROBE_GE_8000_PTS",
                 "severity": "warning",
                 "message": (
-                    f"{declared_layers} 层板最小线宽 {min_trace_mil} mil < {sur_r['multilayer_min_trace_width_mil']} mil，"
-                    f"触发 4–8 层细线宽加价约 +{sur_r['multilayer_fine_trace_surcharge_pct']}%"
+                    f"飞针测试点 {int(flying_probe_pts):,} 点 ≥ {fp_threshold:,} 点，触发超点飞针测试费（具体费表属官网图片表，待登录核实）"
                 ),
-                "evidence": {"layers": declared_layers, "min_trace_width_mil": min_trace_mil},
+                "evidence": {"flying_probe_test_points": int(flying_probe_pts), "threshold": fp_threshold},
+            }
+        )
+    slot_08 = order.get("slot_milling_0_8_1_0_m_per_m2")
+    slot_10 = order.get("slot_milling_gt_1_0_m_per_m2")
+    thr_08 = float(sur_r.get("slot_milling_0_8_1_0_m_per_m2", 80.0))
+    thr_10 = float(sur_r.get("slot_milling_gt_1_0_m_per_m2", 120.0))
+    if (slot_08 is not None and float(slot_08) >= thr_08) or (slot_10 is not None and float(slot_10) >= thr_10):
+        surcharges.append(
+            {
+                "code": "HIGH_SLOT_MILLING_DENSITY",
+                "severity": "warning",
+                "message": (
+                    f"锣槽密度达到铣边费触发门槛（0.8–1.0 mm ≥ {thr_08:g} m/㎡ 或 >1.0 mm ≥ {thr_10:g} m/㎡），具体费表待登录核实"
+                ),
+                "evidence": {
+                    "slot_milling_0_8_1_0_m_per_m2": slot_08,
+                    "slot_milling_gt_1_0_m_per_m2": slot_10,
+                },
             }
         )
     if effective_finish == "ENIG" and enig_area_pct is not None:
         if float(enig_area_pct) > float(sur_r["enig_area_surcharge_pct_threshold"]):
+            enig_ref = sur_r.get("enig_area_paid_reference")
+            ref_hint = (
+                "（参考基准 q7i58163.html：1U 140元/㎡ + 5.6元/%·㎡，2U 240元/㎡ + 11.2元/%·㎡，金价 1000 元/克基准动态调整，不自动写入整数分总额）"
+                if enig_ref
+                else ""
+            )
             surcharges.append(
                 {
                     "code": "ENIG_AREA_SURCHARGE_GT_30PCT",
                     "severity": "warning",
                     "message": (
                         f"沉金面积占比 {float(enig_area_pct):.1f}% > {sur_r['enig_area_surcharge_pct_threshold']:.0f}%，"
-                        "将触发大面积沉金额外付费加价"
+                        f"将触发大面积沉金额外付费加价{ref_hint}"
                     ),
-                    "evidence": {"enig_area_pct": float(enig_area_pct)},
+                    "evidence": {"enig_area_pct": float(enig_area_pct), "paid_reference": enig_ref},
                 }
             )
 
@@ -453,6 +609,8 @@ def check_fab_gates(
     manuf_notes: list[str] = []
     if width_mm is not None and height_mm is not None and (width_mm < 10.0 or height_mm < 10.0):
         manuf_notes.append("单片边长 < 10 mm 需加工艺边或拼板方可上产线")
+    if effective_finish in ("HASL", "LEAD_FREE_HASL"):
+        manuf_notes.append("喷锡（HASL/LEAD_FREE_HASL）产线仍可付费制造，仅 2026 免费打样券已取消并由 OSP 替代")
     if eco_smt_status == "ineligible":
         manuf_notes.append("经济型 SMT 不可接单，需改走标准型 SMT 产线")
     else:
