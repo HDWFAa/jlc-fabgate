@@ -663,15 +663,25 @@ def _transform_pad_geometry(
     comp_layer_id: int | None,
     pad: dict[str, Any],
     net_name: str,
+    fitted: bool = True,
 ) -> dict[str, Any] | None:
-    """Compute world-space pad center, rotated dimensions, and AABB in mm."""
+    """Compute world-space pad center, rotated dimensions, and AABB in mm.
+
+    Matches EasyEDA Pro doc coordinates verified against easyeda-viewer
+    (`src/core/render/pcb.ts` L190-206 and L1210-1221):
+    - `padOffsetX`/`padOffsetY` and `relativeAngle` belong to the drill hole,
+      NOT the copper pad center or rotation.
+    - Bottom-side placement (`comp_layer_id == 2`) applies `R(comp_angle) * M_y`
+      (mirror local Y first, then rotate by `comp_angle`) for both SMD and THT pads;
+      THT pads keep `effective_layer = 12`.
+    """
     comp_x = comp_data.get("x")
     comp_y = comp_data.get("y")
     if not isinstance(comp_x, (int, float)) or not isinstance(comp_y, (int, float)):
         return None
     comp_angle = float(comp_data.get("angle") or 0.0)
-    lx = float(pad.get("centerX") or 0.0) + float(pad.get("padOffsetX") or 0.0)
-    ly = float(pad.get("centerY") or 0.0) + float(pad.get("padOffsetY") or 0.0)
+    lx = float(pad.get("centerX") or 0.0)
+    ly = float(pad.get("centerY") or 0.0)
 
     pad_layer = pad.get("layerId")
     hole = pad.get("hole")
@@ -684,15 +694,12 @@ def _transform_pad_geometry(
         except (TypeError, ValueError):
             has_hole = False
     is_tht = pad_layer == 12 or has_hole
+    is_bottom = comp_layer_id == 2
 
-    # Bottom-side SMD placement mirrors local X around component origin.
-    if comp_layer_id == 2 and not is_tht:
-        lx = -lx
-        effective_layer = 2
-    elif is_tht:
-        effective_layer = 12
-    else:
-        effective_layer = 1 if comp_layer_id != 2 else 2
+    # Bottom-side placement applies R(comp_angle) * M_y (flip local Y first, then rotate).
+    if is_bottom:
+        ly = -ly
+    effective_layer = 12 if is_tht else (2 if is_bottom else 1)
 
     ang_rad = math.radians(comp_angle)
     ca, sa = math.cos(ang_rad), math.sin(ang_rad)
@@ -703,9 +710,9 @@ def _transform_pad_geometry(
     ptype = str(dp.get("padType") or "RECT").upper()
     pw_mil = abs(float(dp.get("width") or 0.0))
     ph_mil = abs(float(dp.get("height") or 0.0))
-    pad_rot = comp_angle + float(pad.get("padAngle") or 0.0) + float(pad.get("relativeAngle") or 0.0)
-    if comp_layer_id == 2 and not is_tht:
-        pad_rot = comp_angle - float(pad.get("padAngle") or 0.0) - float(pad.get("relativeAngle") or 0.0)
+    pad_angle = float(pad.get("padAngle") or 0.0)
+    # Under R(comp_angle) * M_y, local pad rotation flips sign before comp_angle is applied.
+    pad_rot = (comp_angle - pad_angle) if is_bottom else (comp_angle + pad_angle)
 
     prad = math.radians(pad_rot)
     pca, psa = abs(math.cos(prad)), abs(math.sin(prad))
@@ -729,6 +736,7 @@ def _transform_pad_geometry(
         "net": net_name,
         "layer_id": effective_layer,
         "is_tht": is_tht,
+        "fitted": fitted,
         "shape": "circle" if is_circle else "rect",
         "raw_pad_type": ptype,
         "geometry_approx": "rotated_rect_bbox_conservative" if is_noncircular_ellipse else "exact",
@@ -1049,6 +1057,45 @@ def _parse_schematic_enrichment(
                     entry["description"] = str(dev_attrs["LCSC Part Name"])
 
     return by_designator, parse_errors, untrusted_comments
+
+
+def _resolve_footprint_info(
+    fp_uuid: str,
+    dev_uuid: str,
+    footprint_data: dict[str, dict[str, Any]],
+    device_metas: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Resolve component footprint graphics following EasyEDA Pro lib resolution order.
+
+    Mirrors `easyeda-viewer/src/core/render/pcb.ts` L1200-1204:
+    1. Component `Footprint` attr pointing to an embedded `FOOTPRINT` segment.
+    2. Component `Footprint` attr pointing to a `DEVICE` meta segment whose
+       `attributes.Footprint` names the real `FOOTPRINT` segment.
+    3. Fallback to component `Device` meta segment's `attributes.Footprint`
+       (handles placed components such as `H1`/`H4`/`LED1`/`LED2` in RA6E2 whose
+       instance `Footprint` attribute is empty).
+    """
+    candidates: list[str] = []
+    if fp_uuid:
+        candidates.append(fp_uuid)
+        fp_dev_meta = device_metas.get(fp_uuid)
+        if isinstance(fp_dev_meta, dict):
+            fp_dev_attrs = fp_dev_meta.get("attributes") if isinstance(fp_dev_meta.get("attributes"), dict) else {}
+            nested_fp = str(fp_dev_attrs.get("Footprint") or "").strip()
+            if nested_fp:
+                candidates.append(nested_fp)
+    if dev_uuid and dev_uuid != fp_uuid:
+        dev_meta = device_metas.get(dev_uuid)
+        if isinstance(dev_meta, dict):
+            dev_attrs = dev_meta.get("attributes") if isinstance(dev_meta.get("attributes"), dict) else {}
+            dev_fp = str(dev_attrs.get("Footprint") or "").strip()
+            if dev_fp:
+                candidates.append(dev_fp)
+    for cand in candidates:
+        info = footprint_data.get(cand)
+        if info is not None:
+            return info
+    return {"title": "", "meta": {}, "pads": []}
 
 
 def _find_project_root_and_index(path: Path) -> tuple[Path, Path]:
@@ -1483,7 +1530,7 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
         dev_meta = device_metas.get(dev_uuid, {})
         dev_attrs = dev_meta.get("attributes", {}) if isinstance(dev_meta.get("attributes"), dict) else {}
         sym_uuid = str(cattrs.get("Symbol") or dev_attrs.get("Symbol") or dev_meta.get("symbol") or "")
-        fp_info = footprint_data.get(fp_uuid, {"title": "", "meta": {}, "pads": []})
+        fp_info = _resolve_footprint_info(fp_uuid, dev_uuid, footprint_data, device_metas)
 
         device_name = str(dev_meta.get("title") or "")
         if not device_name and isinstance(inner_attrs.get("DeviceName"), str):
@@ -1568,15 +1615,24 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
                 )
 
         # Resolve pin connections & world-space pad geometries.
+        # DNP components are excluded from BOM/cost/net_to_pins, but their physical PCB copper
+        # pads still exist on the board and must participate in DFM-01/DFM-04 checks.
         pin_name_map = sch_info.get("pin_names") or pcb_symbol_pins.get(sym_uuid) or {}
         comp_pad_nets = pad_nets_by_comp.get(cid, {})
-        if fitted:
+        if fitted or role == "DNP":
             comp_des = designator or cid
             for pad in fp_info["pads"]:
                 if not isinstance(pad, dict):
                     continue
                 pnum = str(pad.get("num") or "").strip()
-                pg = _transform_pad_geometry(comp_des, d, layer_id, pad, comp_pad_nets.get(pnum, ""))
+                pg = _transform_pad_geometry(
+                    comp_des,
+                    d,
+                    layer_id,
+                    pad,
+                    comp_pad_nets.get(pnum, ""),
+                    fitted=fitted,
+                )
                 if pg is not None:
                     pad_geometries.append(pg)
         pins: list[dict[str, str]] = []

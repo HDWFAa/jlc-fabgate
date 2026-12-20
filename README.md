@@ -22,7 +22,7 @@
 ### 环境要求
 - Python 3.12+（**核心内核零第三方依赖**，仅用标准库与内置 `sqlite3`；跨平台支持 Windows / macOS / Linux）
 
-### 1. 运行全套单元测试（60 项，含 176,850 组整数分算术、23 组替换对、铺铜间隙/扁平子路径、双面小计、表面处理白名单与零重叠回归）
+### 1. 运行全套单元测试（66 项，含 176,850 组整数分算术、23 组替换对、底层 `R(θ)·M_y` 镜像与钻孔偏移隔离、封装回退与 DNP 焊盘、铺铜间隙/扁平子路径、双面小计、表面处理白名单与零重叠回归）
 
 ```bash
 python -X utf8 -m unittest discover -s tests -v
@@ -95,9 +95,9 @@ MCP Server 与 CLI 复用同一套纯 Python 业务函数，提供完全一致�
 
 | 工程名称 | 实测阶段 | 解析板框 / 有效层 / 贴装面 | 离线库命中与 DFM 结果 | 关键检出实证 |
 | --- | --- | --- | --- | --- |
-| `NE555 呼吸灯 (CLI)`（本地 `lceda-pro` CLI 生成） | **v4.0 本地实测** | `40.64 × 30.48 mm`，2 层 / 顶贴（10 SMD + 1 THT） | SMD 命中率 **`10/10 (100%)`**（`30% → 100%`）；DFM **`4/4 PASS`**（最小板边铜距 `2.402 mm`、8/8 网络连通）；退出码 **`0`** | `C1`（`C72475` 100uF 电解电容）被安全护栏准确硬锁（无同封装基础库平替）；`C7593` 按国际站 Preferred 口径保守标为扩展库 |
-| [prompt-badge-4layer](https://github.com/easyeda/using-easyeda-cli-to-design-pcb-with-ai)（4 层 LED 徽章） | v3.0 本地实证 | `96.52 × 49.53 mm` vs `96.5 × 49.5 mm`（误差 ≤ 0.03 mm），4 层 / 顶贴 | 待本地备有原工程后补跑 v4.0 DFM 复测 | 自动排除 `嘉立创二维码5x5`；硬锁 `C7/C8`（晶振）与 `R1/R2`（`CC1/CC2`）；免费券与经济型双通过 |
-| [RA6E2-eprj3](https://github.com/easyeda/easyeda-viewer)（多板工程 `PCB1`） | v3.0 本地实证 | `53.34 × 22.86 mm`，2 层 / 双面贴装 | 待本地备有原工程后补跑 v4.0 DFM 复测 | 多板选择提示；检出双面踢出经济型与 `<70×70` 拼板耦合；发现 3 组安全全消除平替立省 `60.00 元` |
+| `NE555 呼吸灯 (CLI)`（本地 `lceda-pro` CLI 生成） | **v4.1 本地实测** | `40.64 × 30.48 mm`，2 层 / 顶贴（10 SMD + 1 THT） | SMD 命中率 **`10/10 (100%)`**（`30% → 100%`）；DFM **`PASS`**（`4/4`，`29` 焊盘 / `2` 过孔，最小板边铜距 `2.402 mm`、`8/8` 网络连通）；退出码 **`0`** | `C1`（`C72475` 100uF 电解电容）被安全护栏准确硬锁（无同封装基础库平替）；`C7593` 按国际站 Preferred 口径保守标为扩展库 |
+| [prompt-badge-4layer](https://github.com/easyeda/using-easyeda-cli-to-design-pcb-with-ai)（4 层 LED 徽章） | **v4.1 本地实测** | `96.52 × 49.53 mm` vs `96.5 × 49.5 mm`（误差 ≤ 0.03 mm），4 层 / 顶贴（293 SMD + 1 THT + 1 非 BOM） | SMD 命中率 **`17/17 (100%)`**；DFM **`WARN`**（`3 PASS / 1 WARN / 0 FAIL`，`719` 焊盘 / `380` 过孔，最小板边铜距 **`0.965 mm`**、`74/74` 网络连通）；退出码 **`0`** | 自动排除 `嘉立创二维码5x5`；`DFM-03` 合理检出 4 条 7–8 mil 细电源走线（`3V3`/`5V`/`GND`/`VBUS`）；修复 `relativeAngle` 误旋后 `J1.13`/`J1.14` 板边铜距由 `1.165 mm` 校准至 `0.965 mm` |
+| [RA6E2-eprj3](https://github.com/easyeda/easyeda-viewer)（多板工程 `PCB1`） | **v4.1 本地实测** | `53.34 × 22.86 mm`，2 层 / 双面贴装（31 SMD + 1 THT + 3 DNP） | SMD 命中 **`17/19`**（2 未知：`C84263`/`C84266` 拒补零）；DFM **`WARN`**（`3 PASS / 1 WARN / 0 FAIL`，`175` 焊盘 / `113` 过孔，最小板边铜距 `0.664 mm`、`46/46` 网络连通）；退出码 **`2`**（仅因 2 颗未知料号） | 多板选择提示；检出双面踢出经济型与 `<70×70` 拼板耦合；修复 `R(θ)·M_y` 镜像、DNP 焊盘（`H1`–`H3` 计入 DFM 但排除计费）与空 `Footprint` 属性回退（`H1`/`H4`/`LED1`/`LED2` 恢复）后，误报断路 8→0、误报单端悬空 26→0；`DFM-03` 检出 `+5V`（8 mil）/ `GND`（7 mil）细电源线；4 组安全全消除平替可省 **`80.00 元`** |
 
 ---
 
@@ -109,7 +109,7 @@ jlc-fabgate/
 ├── data/                        # rules_2026_cn.json (v4.1) + catalog_seed_cn.json (488 料) + catalog_snapshot.sqlite (136 KB)
 ├── scripts/                     # build_catalog_snapshot.py + import_catalog_csv.py + merge_muse_catalog.py + generate_fixtures.py + run_acceptance.py
 ├── fixtures/                    # 6 类原创 MIT 受控夹具 + order_*.json + cost_cases.csv + 实单对账模板
-├── tests/                       # unittest 全量回归（解析/门禁/DFM/铺铜与零重叠/CSV导入/23组替换对/算账/护栏/MCP/6 夹具端到端，共 60 项）
+├── tests/                       # unittest 全量回归（解析/镜像与回退/门禁/DFM/铺铜与零重叠/DNP/CSV导入/23组替换对/算账/护栏/MCP/6 夹具端到端，共 66 项）
 ├── skills/jlc-fabgate/SKILL.md  # 跨宿主 Agent Skill（含 agent_actions 自动修复循环协议）
 ├── docs/USAGE.md                # 零基础入门教程、order/override 字段说明与排错 FAQ
 ├── ACCEPTANCE.md                # 五段加权量化验收表（G1–G5）

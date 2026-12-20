@@ -10,6 +10,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from jlc_fabgate.parser import (
+    MIL_TO_MM,
+    _transform_pad_geometry,
     compute_dir_sha256,
     inspect_eprj3,
     parse_document_file,
@@ -248,6 +250,196 @@ class ParserTest(unittest.TestCase):
             r1 = inspect_eprj3(proj, board_id="PCB2")
             self.assertEqual(r1["status"], "ok")
             self.assertEqual(r1["selected_board"]["pcb_title"], "PCB2")
+
+    def test_bottom_smd_transform_r_theta_my_all_quadrants(self):
+        pad = {
+            "num": "1",
+            "layerId": 1,
+            "centerX": 10.0,
+            "centerY": 20.0,
+            "padAngle": 0.0,
+            "defaultPad": {"padType": "RECT", "width": 30.0, "height": 15.0},
+            "hole": None,
+        }
+        # R(theta) * M_y applied to (10, 20): first (10, -20), then rotate CCW by theta.
+        expected = {
+            0.0: (10.0, -20.0, 0.0),
+            90.0: (20.0, 10.0, 90.0),
+            180.0: (-10.0, 20.0, 180.0),
+            270.0: (-20.0, -10.0, 270.0),
+        }
+        for angle, (dx_mil, dy_mil, exp_rot) in expected.items():
+            pg = _transform_pad_geometry(
+                "U1", {"x": 100.0, "y": 200.0, "angle": angle}, 2, pad, "NET1"
+            )
+            self.assertIsNotNone(pg)
+            self.assertEqual(pg["layer_id"], 2)
+            self.assertFalse(pg["is_tht"])
+            self.assertTrue(pg["fitted"])
+            self.assertAlmostEqual(pg["cx_mm"], (100.0 + dx_mil) * MIL_TO_MM, delta=1e-4)
+            self.assertAlmostEqual(pg["cy_mm"], (200.0 + dy_mil) * MIL_TO_MM, delta=1e-4)
+            self.assertAlmostEqual(pg["rot_deg"], exp_rot, delta=1e-3)
+
+    def test_bottom_tht_mirror_and_asymmetric_pad_angle(self):
+        pad = {
+            "num": "1",
+            "layerId": 12,
+            "centerX": 10.0,
+            "centerY": 20.0,
+            "padAngle": 30.0,
+            "defaultPad": {"padType": "RECT", "width": 40.0, "height": 20.0},
+            "hole": {"holeType": "ROUND", "width": 16.0, "height": 16.0},
+        }
+        # comp_angle=45, padAngle=30 on bottom -> R(45)*M_y gives (10, -20) rotated by 45 deg
+        # and pad_rot = 45 - 30 = 15 deg (NOT 45 + 30 = 75 deg).
+        pg = _transform_pad_geometry(
+            "J1", {"x": 0.0, "y": 0.0, "angle": 45.0}, 2, pad, "SIG"
+        )
+        self.assertIsNotNone(pg)
+        self.assertEqual(pg["layer_id"], 12)
+        self.assertTrue(pg["is_tht"])
+        import math
+        c45, s45 = math.cos(math.radians(45.0)), math.sin(math.radians(45.0))
+        self.assertAlmostEqual(pg["cx_mm"], (10.0 * c45 - (-20.0) * s45) * MIL_TO_MM, delta=1e-4)
+        self.assertAlmostEqual(pg["cy_mm"], (10.0 * s45 + (-20.0) * c45) * MIL_TO_MM, delta=1e-4)
+        self.assertAlmostEqual(pg["rot_deg"], 15.0, delta=1e-3)
+        hx = (20.0 * abs(math.cos(math.radians(15.0))) + 10.0 * abs(math.sin(math.radians(15.0)))) * MIL_TO_MM
+        hy = (20.0 * abs(math.sin(math.radians(15.0))) + 10.0 * abs(math.cos(math.radians(15.0)))) * MIL_TO_MM
+        self.assertAlmostEqual(pg["max_x_mm"] - pg["cx_mm"], hx, delta=1e-4)
+        self.assertAlmostEqual(pg["max_y_mm"] - pg["cy_mm"], hy, delta=1e-4)
+        self.assertGreater(pg["max_x_mm"] - pg["cx_mm"], pg["max_y_mm"] - pg["cy_mm"])
+
+    def test_drill_offset_and_relative_angle_do_not_move_copper_pad(self):
+        pad = {
+            "num": "1",
+            "layerId": 1,
+            "centerX": -20.0,
+            "centerY": 10.0,
+            "padOffsetX": 15.0,
+            "padOffsetY": -12.0,
+            "padAngle": 0.0,
+            "relativeAngle": 90.0,
+            "defaultPad": {"padType": "RECT", "width": 40.0, "height": 20.0},
+            "hole": {"holeType": "SLOT", "width": 10.0, "height": 20.0},
+        }
+        pg_top = _transform_pad_geometry(
+            "J2", {"x": 100.0, "y": 50.0, "angle": 0.0}, 1, pad, "USB"
+        )
+        self.assertIsNotNone(pg_top)
+        self.assertAlmostEqual(pg_top["cx_mm"], 80.0 * MIL_TO_MM, delta=1e-4)
+        self.assertAlmostEqual(pg_top["cy_mm"], 60.0 * MIL_TO_MM, delta=1e-4)
+        self.assertAlmostEqual(pg_top["rot_deg"], 0.0, delta=1e-3)
+        self.assertAlmostEqual(pg_top["max_x_mm"] - pg_top["min_x_mm"], 40.0 * MIL_TO_MM, delta=1e-4)
+        self.assertAlmostEqual(pg_top["max_y_mm"] - pg_top["min_y_mm"], 20.0 * MIL_TO_MM, delta=1e-4)
+
+        # Bottom SMD with non-zero padOffset/relativeAngle also keeps copper anchored on centerX/Y and padAngle.
+        smd_pad = {**pad, "layerId": 1, "hole": None}
+        pg_bot = _transform_pad_geometry(
+            "C1", {"x": 100.0, "y": 50.0, "angle": 90.0}, 2, smd_pad, "3V3"
+        )
+        self.assertIsNotNone(pg_bot)
+        # R(90) * M_y * (-20, 10) = R(90) * (-20, -10) = (10, -20)
+        self.assertAlmostEqual(pg_bot["cx_mm"], 110.0 * MIL_TO_MM, delta=1e-4)
+        self.assertAlmostEqual(pg_bot["cy_mm"], 30.0 * MIL_TO_MM, delta=1e-4)
+        self.assertAlmostEqual(pg_bot["rot_deg"], 90.0, delta=1e-3)
+
+    def test_footprint_fallback_from_device_meta_when_component_attr_empty(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "fp_fallback"
+            root.mkdir(parents=True, exist_ok=True)
+            (root / "pcb").mkdir(exist_ok=True)
+            (root / "sch" / "Schematic1").mkdir(parents=True, exist_ok=True)
+            idx = {
+                "name": "fp-fallback",
+                "format": "folder",
+                "profile": {
+                    "boards": {"b1": {"uuid": "b1", "title": "Board1"}},
+                    "pcbs": {"p1": {"uuid": "p1", "title": "PCB1", "board": "b1"}},
+                    "schematics": {"s1": {"uuid": "s1", "name": "Schematic1", "board": "b1"}},
+                    "sheets": {"sh1": {"uuid": "sh1", "title": "P1", "schematic_uuid": "s1"}},
+                },
+            }
+            (root / "fp-fallback.eprj3").write_text(json.dumps(idx), encoding="utf-8")
+            lines = [
+                # Embedded DEVICE whose attributes.Footprint points to fp-hdr3
+                _rec({"type": "DOCHEAD", "ticket": 1}, {"docType": "DEVICE", "uuid": "dev-h4", "client": "c1"}),
+                _rec(
+                    {"type": "META", "ticket": 1, "id": "META"},
+                    {
+                        "title": "HDR-M_2.54_1x3P",
+                        "attributes": {
+                            "Footprint": "fp-hdr3",
+                            "Supplier Footprint": "插件",
+                            "Add into BOM": "yes",
+                        },
+                    },
+                ),
+                # Embedded DEVICE whose attributes.Footprint points to fp-hdr4 (DNP)
+                _rec({"type": "DOCHEAD", "ticket": 1}, {"docType": "DEVICE", "uuid": "dev-h1", "client": "c1"}),
+                _rec(
+                    {"type": "META", "ticket": 1, "id": "META"},
+                    {
+                        "title": "HDR-M_2.54_1x4P",
+                        "attributes": {
+                            "Footprint": "fp-hdr4",
+                            "Supplier Footprint": "插件",
+                            "Add into BOM": "no",
+                        },
+                    },
+                ),
+                # Embedded FOOTPRINT for 3-pin header
+                _rec({"type": "DOCHEAD", "ticket": 1}, {"docType": "FOOTPRINT", "uuid": "fp-hdr3", "client": "c1"}),
+                _rec({"type": "META", "ticket": 1, "id": "META"}, {"title": "HDR-TH_3P-P2.54-V-M"}),
+                _rec({"type": "PAD", "ticket": 1, "id": "p1"}, {"layerId": 12, "num": "1", "centerX": -100, "centerY": 0, "hole": {"holeType": "ROUND", "width": 40, "height": 40}, "defaultPad": {"padType": "RECT", "width": 65, "height": 65}}),
+                _rec({"type": "PAD", "ticket": 2, "id": "p2"}, {"layerId": 12, "num": "2", "centerX": 0, "centerY": 0, "hole": {"holeType": "ROUND", "width": 40, "height": 40}, "defaultPad": {"padType": "ELLIPSE", "width": 65, "height": 65}}),
+                _rec({"type": "PAD", "ticket": 3, "id": "p3"}, {"layerId": 12, "num": "3", "centerX": 100, "centerY": 0, "hole": {"holeType": "ROUND", "width": 40, "height": 40}, "defaultPad": {"padType": "ELLIPSE", "width": 65, "height": 65}}),
+                # Embedded FOOTPRINT for 4-pin header
+                _rec({"type": "DOCHEAD", "ticket": 1}, {"docType": "FOOTPRINT", "uuid": "fp-hdr4", "client": "c1"}),
+                _rec({"type": "META", "ticket": 1, "id": "META"}, {"title": "HDR-TH_4P-P2.54-V-M"}),
+                _rec({"type": "PAD", "ticket": 1, "id": "q1"}, {"layerId": 12, "num": "1", "centerX": -150, "centerY": 0, "hole": {"holeType": "ROUND", "width": 40, "height": 40}, "defaultPad": {"padType": "RECT", "width": 65, "height": 65}}),
+                _rec({"type": "PAD", "ticket": 2, "id": "q2"}, {"layerId": 12, "num": "2", "centerX": -50, "centerY": 0, "hole": {"holeType": "ROUND", "width": 40, "height": 40}, "defaultPad": {"padType": "ELLIPSE", "width": 65, "height": 65}}),
+                _rec({"type": "PAD", "ticket": 3, "id": "q3"}, {"layerId": 12, "num": "3", "centerX": 50, "centerY": 0, "hole": {"holeType": "ROUND", "width": 40, "height": 40}, "defaultPad": {"padType": "ELLIPSE", "width": 65, "height": 65}}),
+                _rec({"type": "PAD", "ticket": 4, "id": "q4"}, {"layerId": 12, "num": "4", "centerX": 150, "centerY": 0, "hole": {"holeType": "ROUND", "width": 40, "height": 40}, "defaultPad": {"padType": "ELLIPSE", "width": 65, "height": 65}}),
+                # PCB segment
+                _rec({"type": "DOCHEAD", "ticket": 10}, {"docType": "PCB", "uuid": "p1", "client": "c1"}),
+                _rec({"type": "CANVAS", "ticket": 1, "id": "CANVAS"}, {"originX": 0, "originY": 0, "unit": "mil"}),
+                _rec({"type": "LAYER", "ticket": 1, "id": '["LAYER",1]'}, {"layerType": "TOP", "layerName": "Top Layer", "use": True}),
+                _rec({"type": "LAYER", "ticket": 1, "id": '["LAYER",2]'}, {"layerType": "BOTTOM", "layerName": "Bottom Layer", "use": True}),
+                _rec({"type": "LAYER", "ticket": 1, "id": '["LAYER",11]'}, {"layerType": "OUTLINE", "layerName": "Board Outline", "use": True}),
+                _rec({"type": "POLY", "ticket": 1, "id": "out"}, {"layerId": 11, "width": 10, "path": ["R", 0, 1000, 1600, 1000, 0, 0]}),
+                # H4: empty Footprint attr -> must fall back to dev-h4 -> fp-hdr3 (3 pads)
+                _rec({"type": "COMPONENT", "ticket": 1, "id": "c-h4"}, {"layerId": 1, "x": 500, "y": 500, "angle": 0, "attrs": {}}),
+                _rec({"type": "ATTR", "ticket": 1, "id": "a1"}, {"parentId": "c-h4", "key": "Designator", "value": "H4"}),
+                _rec({"type": "ATTR", "ticket": 1, "id": "a2"}, {"parentId": "c-h4", "key": "Device", "value": "dev-h4"}),
+                _rec({"type": "ATTR", "ticket": 1, "id": "a3"}, {"parentId": "c-h4", "key": "Footprint", "value": ""}),
+                _rec({"type": "PAD_NET", "ticket": 1, "id": '["PAD_NET","c-h4","1","p1"]'}, {"padNet": "GND"}),
+                # H1: Footprint attr points to DEVICE segment dev-h1 -> must resolve fp-hdr4 (4 pads, DNP)
+                _rec({"type": "COMPONENT", "ticket": 1, "id": "c-h1"}, {"layerId": 1, "x": 1100, "y": 500, "angle": 0, "attrs": {}}),
+                _rec({"type": "ATTR", "ticket": 1, "id": "b1"}, {"parentId": "c-h1", "key": "Designator", "value": "H1"}),
+                _rec({"type": "ATTR", "ticket": 1, "id": "b2"}, {"parentId": "c-h1", "key": "Device", "value": "dev-h1"}),
+                _rec({"type": "ATTR", "ticket": 1, "id": "b3"}, {"parentId": "c-h1", "key": "Footprint", "value": "dev-h1"}),
+                _rec({"type": "PAD_NET", "ticket": 1, "id": '["PAD_NET","c-h1","1","q1"]'}, {"padNet": "SWCLK"}),
+            ]
+            (root / "pcb" / "PCB1.epcb2").write_text("\n".join(lines), encoding="utf-8")
+            (root / "sch" / "Schematic1" / "P1.esch2").write_text(
+                _rec({"type": "DOCHEAD", "ticket": 1}, {"docType": "SCH_PAGE", "uuid": "sh1", "client": "c1"}),
+                encoding="utf-8",
+            )
+            res = inspect_eprj3(root)
+            self.assertEqual(res["status"], "ok")
+            by_des = {c["designator"]: c for c in res["components"]}
+            self.assertEqual(by_des["H4"]["footprint"], "HDR-TH_3P-P2.54-V-M")
+            self.assertEqual(by_des["H4"]["pad_count"], 3)
+            self.assertEqual(by_des["H4"]["tht_pad_count"], 3)
+            self.assertEqual(by_des["H4"]["assembly_role"], "THT")
+            self.assertEqual(by_des["H1"]["footprint"], "HDR-TH_4P-P2.54-V-M")
+            self.assertEqual(by_des["H1"]["pad_count"], 4)
+            self.assertEqual(by_des["H1"]["tht_pad_count"], 4)
+            self.assertEqual(by_des["H1"]["assembly_role"], "DNP")
+            pad_geoms = res["pcb_geometry"]["pad_geometries"]
+            self.assertEqual(len(pad_geoms), 7)
+            self.assertTrue(all(p["fitted"] for p in pad_geoms if p["designator"] == "H4"))
+            self.assertTrue(all(not p["fitted"] for p in pad_geoms if p["designator"] == "H1"))
 
 
 if __name__ == "__main__":

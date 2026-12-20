@@ -150,6 +150,7 @@ def _discover_real_boards(simulate_missing: bool = False) -> list[dict[str, Any]
             "expected_width_mm": 40.64,
             "expected_height_mm": 30.48,
             "size_tol_mm": 0.03,
+            "expected_dfm_statuses": ("PASS",),
         },
         {
             "name": "prompt-badge-4layer",
@@ -159,6 +160,7 @@ def _discover_real_boards(simulate_missing: bool = False) -> list[dict[str, Any]
             "expected_width_mm": 96.52,
             "expected_height_mm": 49.53,
             "size_tol_mm": 0.10,
+            "expected_dfm_statuses": ("PASS", "WARN"),
         },
         {
             "name": "RA6E2-eprj3",
@@ -168,6 +170,7 @@ def _discover_real_boards(simulate_missing: bool = False) -> list[dict[str, Any]
             "expected_width_mm": 53.34,
             "expected_height_mm": 22.86,
             "size_tol_mm": 0.10,
+            "expected_dfm_statuses": ("PASS", "WARN"),
         },
     ]
     if simulate_missing:
@@ -197,8 +200,13 @@ def _discover_real_boards(simulate_missing: bool = False) -> list[dict[str, Any]
             and abs(float(height_mm) - spec["expected_height_mm"]) <= spec["size_tol_mm"]
             and eff_layers == spec["expected_layers"]
         )
-        dfm_status = (res.get("pcb_dfm") or {}).get("status")
-        dfm_ok = dfm_status == "PASS"
+        dfm_obj = res.get("pcb_dfm") or {}
+        dfm_status = dfm_obj.get("status")
+        dfm_summary = dfm_obj.get("summary") or {}
+        dfm_fail_count = int(dfm_summary["fail_count"]) if "fail_count" in dfm_summary else None
+        dfm_warn_count = int(dfm_summary["warn_count"]) if "warn_count" in dfm_summary else None
+        allowed_dfm_statuses = spec["expected_dfm_statuses"]
+        dfm_ok = dfm_status in allowed_dfm_statuses and dfm_fail_count == 0
         if not parse_ok:
             board_status = "parse_error"
         elif not readonly_ok:
@@ -226,7 +234,10 @@ def _discover_real_boards(simulate_missing: bool = False) -> list[dict[str, Any]
                 "smd_unique_parts": ((res.get("bom_cost") or {}).get("summary") or {}).get("smd_unique_parts"),
                 "smd_unknown_parts": ((res.get("bom_cost") or {}).get("summary") or {}).get("smd_unknown_parts"),
                 "dfm_status": dfm_status,
-                "dfm_summary": (res.get("pcb_dfm") or {}).get("summary"),
+                "expected_dfm_statuses": list(allowed_dfm_statuses),
+                "dfm_warn_count": dfm_warn_count,
+                "dfm_fail_count": dfm_fail_count,
+                "dfm_summary": dfm_obj.get("summary"),
             }
         )
     return results

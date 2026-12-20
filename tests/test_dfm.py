@@ -408,6 +408,106 @@ class DfmEngineTest(unittest.TestCase):
                 self.assertEqual(r["exit_code"], exp_exit, name)
                 self.assertIn(exp_code, {f["code"] for f in c4["findings"]}, name)
 
+    def test_bottom_smd_rotations_layer2_connectivity_and_edge_clearance(self):
+        import generate_fixtures as gf
+        from jlc_fabgate.parser import MIL_TO_MM
+
+        # Asymmetric footprint so X-mirror vs Y-mirror produces distinct endpoints at 90/270 deg.
+        fp_asym = [
+            gf._rec({"type": "DOCHEAD", "ticket": 1}, {"docType": "FOOTPRINT", "uuid": "fp-asym", "client": "c1"}),
+            gf._rec({"type": "META", "ticket": 1, "id": "META"}, {"title": "ASYM-0402"}),
+            gf._rec({"type": "PAD", "ticket": 1, "id": "p1"}, {"layerId": 1, "num": "1", "centerX": -20, "centerY": 10, "padAngle": 0, "hole": None, "defaultPad": {"padType": "RECT", "width": 20, "height": 20}}),
+            gf._rec({"type": "PAD", "ticket": 2, "id": "p2"}, {"layerId": 1, "num": "2", "centerX": 20, "centerY": 10, "padAngle": 0, "hole": None, "defaultPad": {"padType": "RECT", "width": 20, "height": 20}}),
+        ]
+
+        def r_my(lx: float, ly: float, deg: float) -> tuple[float, float]:
+            ly = -ly
+            rad = math.radians(deg)
+            return lx * math.cos(rad) - ly * math.sin(rad), lx * math.sin(rad) + ly * math.cos(rad)
+
+        for angle in (0, 90, 180, 270):
+            dx1, dy1 = r_my(-20, 10, angle)
+            dx2, dy2 = r_my(20, 10, angle)
+            cx, cy = 400.0, 500.0
+            rx, ry = 800.0, 500.0
+            rdx1, rdy1 = r_my(-20, 10, 0)
+            rdx2, rdy2 = r_my(20, 10, 0)
+            lines = (
+                fp_asym
+                + gf._device("dev", "RC0402FR-0710KL", "C60490", "0402")
+                + gf._std_pcb_header("uuid-PCB1", 50, 40)
+                + gf._comp("b1", "R1", "dev", "fp-asym", 2, {"1": "SIG_A", "2": "SIG_B"}, x=cx, y=cy, angle=angle)
+                + gf._comp("b2", "R2", "dev", "fp-asym", 2, {"1": "SIG_A", "2": "SIG_B"}, x=rx, y=ry, angle=0)
+                + [
+                    gf._track("t1", 2, cx + dx1, cy + dy1, rx + rdx1, ry + rdy1, 10, "SIG_A"),
+                    gf._track("t2", 2, cx + dx2, cy + dy2, rx + rdx2, ry + rdy2, 10, "SIG_B"),
+                ]
+            )
+            with tempfile.TemporaryDirectory() as td:
+                p = Path(td) / f"bot_{angle}"
+                gf._write_project(p, p.name, {"PCB1": lines}, {"b1": "Board"})
+                ins = inspect_eprj3(p)
+                r1_p1 = next(pd for pd in ins["pcb_geometry"]["pad_geometries"] if pd["pin_id"] == "R1.1")
+                self.assertEqual(r1_p1["layer_id"], 2)
+                self.assertAlmostEqual(r1_p1["cx_mm"], (cx + dx1) * MIL_TO_MM, delta=1e-4)
+                self.assertAlmostEqual(r1_p1["cy_mm"], (cy + dy1) * MIL_TO_MM, delta=1e-4)
+                dfm = check_pcb_dfm(ins)
+                by_id = {c["rule_id"]: c for c in dfm["checks"]}
+                self.assertEqual(by_id["DFM-01"]["status"], "PASS", f"angle={angle}")
+                self.assertEqual(by_id["DFM-04"]["status"], "PASS", f"angle={angle}")
+
+    def test_dnp_header_pads_checked_by_dfm_and_excluded_from_bom_cost(self):
+        import generate_fixtures as gf
+        from jlc_fabgate.catalog import OfflineCatalog
+        from jlc_fabgate.cost import analyze_bom_cost
+
+        fp_hdr = [
+            gf._rec({"type": "DOCHEAD", "ticket": 1}, {"docType": "FOOTPRINT", "uuid": "fp-hdr2", "client": "c1"}),
+            gf._rec({"type": "META", "ticket": 1, "id": "META"}, {"title": "HDR-TH_2P"}),
+            gf._rec({"type": "PAD", "ticket": 1, "id": "h1"}, {"layerId": 12, "num": "1", "centerX": 0, "centerY": 0, "hole": {"holeType": "ROUND", "width": 36, "height": 36}, "defaultPad": {"padType": "RECT", "width": 60, "height": 60}}),
+            gf._rec({"type": "PAD", "ticket": 2, "id": "h2"}, {"layerId": 12, "num": "2", "centerX": 100, "centerY": 0, "hole": {"holeType": "ROUND", "width": 36, "height": 36}, "defaultPad": {"padType": "ELLIPSE", "width": 60, "height": 60}}),
+        ]
+        dev_hdr = [
+            gf._rec({"type": "DOCHEAD", "ticket": 1}, {"docType": "DEVICE", "uuid": "dev-hdr2", "client": "c1"}),
+            gf._rec({"type": "META", "ticket": 1, "id": "META"}, {"title": "HDR-1x2P", "attributes": {"Supplier Footprint": "插件", "Add into BOM": "no"}}),
+        ]
+        # Place R1 inside board and DNP header H1 near board edge (y=35 mil -> edge distance = 35 - 30 = 5 mil = 0.127 mm < 0.30 mm).
+        # H1.1 shares net P000 with R1.1 (routed), H1.2 shares GND with R1.2 (routed).
+        lines = (
+            gf._fp_two_pad_smd("fp-r", "R0402")
+            + fp_hdr
+            + gf._device("dev-r", "RC0402FR-0710KL", "C60490", "0402")
+            + dev_hdr
+            + gf._std_pcb_header("uuid-PCB1", 50, 40)
+            + gf._comp("r1", "R1", "dev-r", "fp-r", 1, {"1": "P000", "2": "GND"}, x=400, y=500)
+            + gf._comp("h1", "H1", "dev-hdr2", "fp-hdr2", 1, {"1": "P000", "2": "GND"}, x=400, y=35)
+            + [
+                gf._track("t1", 1, 380, 500, 400, 35, 10, "P000"),
+                gf._track("t2", 1, 420, 500, 500, 35, 10, "GND"),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "dnp_hdr"
+            gf._write_project(p, p.name, {"PCB1": lines}, {"b1": "Board"})
+            ins = inspect_eprj3(p)
+            dfm = check_pcb_dfm(ins)
+            by_id = {c["rule_id"]: c for c in dfm["checks"]}
+            # DFM-04 MUST NOT falsely emit SINGLE_PAD_FLOATING_NET on P000 or GND!
+            self.assertEqual(by_id["DFM-04"]["status"], "PASS", by_id["DFM-04"])
+            self.assertEqual(by_id["DFM-04"]["routed_net_count"], 2)
+            # DFM-01 MUST catch the DNP header pad violating the 0.30 mm board-edge clearance rule!
+            self.assertEqual(by_id["DFM-01"]["status"], "FAIL", by_id["DFM-01"])
+            self.assertIn("H1.1", {f.get("target") for f in by_id["DFM-01"]["findings"]})
+
+            # DNP component MUST remain excluded from BOM/SMT billing and netlist peer table.
+            with OfflineCatalog() as cat:
+                bc = analyze_bom_cost(ins["components"], catalog=cat, order_config={"full_reel_coupon_k": 0})
+            self.assertEqual(bc["summary"]["smd_unique_parts"], 1)
+            self.assertEqual(bc["summary"]["dnp_component_count"], 1)
+            self.assertEqual(bc["dnp_excluded"], ["H1"])
+            self.assertEqual({x["designator"] for x in ins["netlist"]["P000"]}, {"R1"})
+            self.assertTrue(all(not pg["fitted"] for pg in ins["pcb_geometry"]["pad_geometries"] if pg["designator"] == "H1"))
+
 
 class CatalogCsvImporterTest(unittest.TestCase):
     def test_import_cdfer_and_cn_csv_and_catalog_meta(self):
