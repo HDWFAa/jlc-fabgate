@@ -1,14 +1,16 @@
-"""Per-gate machine-checkable acceptance runner for JLC FabGate v4.0 (G1-G5).
+"""Per-gate machine-checkable acceptance runner for JLC FabGate v4.1 (G1-G5).
 
 Unlike an all-in-one boolean summary, each gate executes its own unittest modules,
-checks its own concrete evidence on disk, reports median/P95 query latency statistics
-across 500 batches after warmup, and marks any missing real boards or manual evidence
-explicitly as `partial` rather than `true`.
+checks its own concrete evidence on disk (including real-board identity, dimensions,
+readonly SHA-256, and DFM status for every configured board), reports median/P95
+query latency statistics across 500 batches after warmup, and marks any missing
+real boards or manual evidence explicitly as `partial` rather than `true`.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import json
 import os
@@ -29,6 +31,7 @@ from jlc_fabgate.audit import audit_board
 from jlc_fabgate.catalog import OfflineCatalog
 
 CATALOG_DB = ROOT / "data" / "catalog_snapshot.sqlite"
+CATALOG_SEED = ROOT / "data" / "catalog_seed_cn.json"
 DEFAULT_ORDER = ROOT / "fixtures" / "order_eco.json"
 NE555_LCSCS = ["C14663", "C21190", "C2146", "C22775", "C2286", "C25804", "C31850", "C57112", "C72475", "C7593"]
 
@@ -52,6 +55,18 @@ def _run_modules(modules: list[str]) -> dict[str, Any]:
 
 def _catalog_stats_and_benchmark() -> dict[str, Any]:
     size_bytes = CATALOG_DB.stat().st_size if CATALOG_DB.exists() else 0
+    seed_bytes = CATALOG_SEED.read_bytes() if CATALOG_SEED.exists() else b""
+    seed_sha256 = hashlib.sha256(seed_bytes).hexdigest() if seed_bytes else ""
+    seed_data = json.loads(seed_bytes.decode("utf-8")) if seed_bytes else {"parts": []}
+    seed_parts = seed_data.get("parts") or []
+    pending_login = sorted(p["lcsc"] for p in seed_parts if p.get("cn_verified_status") == "pending_login")
+    pending_source = sorted(
+        p["lcsc"]
+        for p in seed_parts
+        if p.get("cn_verified_status") == "pending_source"
+        or (p.get("cn_verified_status") == "verified" and not str(p.get("source_url") or "").strip())
+    )
+
     conn = sqlite3.connect(CATALOG_DB)
     try:
         integrity = str(conn.execute("PRAGMA integrity_check").fetchone()[0])
@@ -68,6 +83,12 @@ def _catalog_stats_and_benchmark() -> dict[str, Any]:
             "extended_count": int(row[2]),
             "built_at": str(row[3]),
             "source_sha256": str(row[4]),
+            "seed_sha256_matches": bool(seed_sha256 and str(row[4]) == seed_sha256),
+            "seed_part_count": len(seed_parts),
+            "pending_login_count": len(pending_login),
+            "pending_login_parts": pending_login,
+            "pending_source_count": len(pending_source),
+            "pending_source_parts": pending_source,
             "size_bytes": size_bytes,
             "integrity_check": integrity,
         }
@@ -78,6 +99,12 @@ def _catalog_stats_and_benchmark() -> dict[str, Any]:
             "extended_count": 0,
             "built_at": "",
             "source_sha256": "",
+            "seed_sha256_matches": False,
+            "seed_part_count": len(seed_parts),
+            "pending_login_count": len(pending_login),
+            "pending_login_parts": pending_login,
+            "pending_source_count": len(pending_source),
+            "pending_source_parts": pending_source,
             "size_bytes": size_bytes,
             "integrity_check": integrity,
         }
@@ -115,32 +142,90 @@ def _catalog_stats_and_benchmark() -> dict[str, Any]:
 def _discover_real_boards(simulate_missing: bool = False) -> list[dict[str, Any]]:
     home = Path.home()
     specs = [
-        ("NE555 呼吸灯 (CLI)", os.environ.get("JLC_FABGATE_NE555_DIR") or str(home / "Documents" / "LCEDA-Pro" / "projects" / "NE555 呼吸灯 (CLI)"), None),
-        ("prompt-badge-4layer", os.environ.get("JLC_FABGATE_PROMPT_BADGE_DIR") or "", None),
-        ("RA6E2-eprj3", os.environ.get("JLC_FABGATE_RA6E2_DIR") or "", "PCB1"),
+        {
+            "name": "NE555 呼吸灯 (CLI)",
+            "path": os.environ.get("JLC_FABGATE_NE555_DIR") or str(home / "Documents" / "LCEDA-Pro" / "projects" / "NE555 呼吸灯 (CLI)"),
+            "board_id": None,
+            "expected_layers": 2,
+            "expected_width_mm": 40.64,
+            "expected_height_mm": 30.48,
+            "size_tol_mm": 0.03,
+        },
+        {
+            "name": "prompt-badge-4layer",
+            "path": os.environ.get("JLC_FABGATE_PROMPT_BADGE_DIR") or "",
+            "board_id": None,
+            "expected_layers": 4,
+            "expected_width_mm": 96.52,
+            "expected_height_mm": 49.53,
+            "size_tol_mm": 0.10,
+        },
+        {
+            "name": "RA6E2-eprj3",
+            "path": os.environ.get("JLC_FABGATE_RA6E2_DIR") or "",
+            "board_id": "PCB1",
+            "expected_layers": 2,
+            "expected_width_mm": 53.34,
+            "expected_height_mm": 22.86,
+            "size_tol_mm": 0.10,
+        },
     ]
     if simulate_missing:
-        specs[1] = ("prompt-badge-4layer", str(ROOT / "__missing_simulated_board__"), None)
+        specs[1]["path"] = str(ROOT / "__missing_simulated_board__")
     results: list[dict[str, Any]] = []
     order = json.loads(DEFAULT_ORDER.read_text(encoding="utf-8"))
-    for name, raw_path, board_id in specs:
+    for spec in specs:
+        name = spec["name"]
+        raw_path = spec["path"]
         path = Path(raw_path) if raw_path else None
         if not path or not path.exists():
-            results.append({"name": name, "status": "missing", "path": raw_path or None})
+            results.append({"name": name, "status": "missing", "board_status": "missing", "path": raw_path or None})
             continue
-        res = audit_board(path, order_config=order, board_id=board_id)
+        res = audit_board(path, order_config=order, board_id=spec["board_id"])
+        insp = res.get("inspection") or {}
+        geom = insp.get("geometry") or {}
+        layers = insp.get("layers") or {}
+        width_mm = geom.get("width_mm")
+        height_mm = geom.get("height_mm")
+        eff_layers = layers.get("effective_copper_count")
+        readonly_ok = res.get("readonly_sha256_verified") is True
+        parse_ok = res["exit_code"] != 3 and insp.get("status") != "error"
+        identity_ok = (
+            isinstance(width_mm, (int, float))
+            and isinstance(height_mm, (int, float))
+            and abs(float(width_mm) - spec["expected_width_mm"]) <= spec["size_tol_mm"]
+            and abs(float(height_mm) - spec["expected_height_mm"]) <= spec["size_tol_mm"]
+            and eff_layers == spec["expected_layers"]
+        )
+        dfm_status = (res.get("pcb_dfm") or {}).get("status")
+        dfm_ok = dfm_status == "PASS"
+        if not parse_ok:
+            board_status = "parse_error"
+        elif not readonly_ok:
+            board_status = "readonly_violation"
+        elif not identity_ok:
+            board_status = "identity_mismatch"
+        elif not dfm_ok:
+            board_status = "dfm_failed"
+        else:
+            board_status = "passed"
         results.append(
             {
                 "name": name,
                 "status": "audited",
+                "board_status": board_status,
                 "exit_code": res["exit_code"],
+                "parse_ok": parse_ok,
+                "identity_ok": identity_ok,
+                "dfm_ok": dfm_ok,
                 "readonly_sha256_verified": res.get("readonly_sha256_verified"),
                 "readonly_sha256": res.get("readonly_sha256"),
-                "width_mm": ((res.get("inspection") or {}).get("geometry") or {}).get("width_mm"),
-                "height_mm": ((res.get("inspection") or {}).get("geometry") or {}).get("height_mm"),
+                "effective_copper_layers": eff_layers,
+                "width_mm": width_mm,
+                "height_mm": height_mm,
                 "smd_unique_parts": ((res.get("bom_cost") or {}).get("summary") or {}).get("smd_unique_parts"),
                 "smd_unknown_parts": ((res.get("bom_cost") or {}).get("summary") or {}).get("smd_unknown_parts"),
-                "dfm_status": (res.get("pcb_dfm") or {}).get("status"),
+                "dfm_status": dfm_status,
                 "dfm_summary": (res.get("pcb_dfm") or {}).get("summary"),
             }
         )
@@ -154,7 +239,7 @@ def _gate_status(auto_ok: bool, missing_items: list[str]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="JLC FabGate v4.0 per-gate acceptance runner (G1-G5)")
+    parser = argparse.ArgumentParser(description="JLC FabGate v4.1 per-gate acceptance runner (G1-G5)")
     parser.add_argument(
         "--simulate-missing-board",
         action="store_true",
@@ -162,10 +247,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    print("=== JLC FabGate v4.0 分项独立机检验收 (G1–G5) ===")
+    print("=== JLC FabGate v4.1 分项独立机检验收 (G1–G5) ===")
     g1_tests = _run_modules(["test_parser.py", "test_fixtures_e2e.py"])
     g2_tests = _run_modules(["test_fab_gates.py", "test_fixtures_e2e.py"])
-    g3_tests = _run_modules(["test_cost.py"])
+    g3_tests = _run_modules(["test_cost.py", "test_catalog_swaps.py"])
     g4_tests = _run_modules(["test_dfm.py", "test_fixtures_e2e.py"])
     g5_tests = _run_modules(["test_guardrails.py", "test_mcp.py"])
 
@@ -174,27 +259,35 @@ def main(argv: list[str] | None = None) -> int:
     audited_boards = [b for b in real_boards if b["status"] == "audited"]
     missing_boards = [b["name"] for b in real_boards if b["status"] != "audited"]
 
-    g1_auto_ok = g1_tests["passed"] and all(b.get("readonly_sha256_verified") is True for b in audited_boards)
+    g1_auto_ok = g1_tests["passed"] and all(
+        b["readonly_sha256_verified"] is True and b["parse_ok"] and b["identity_ok"] for b in audited_boards
+    )
     g2_auto_ok = g2_tests["passed"]
     g3_auto_ok = (
         g3_tests["passed"]
         and cat["integrity_check"] == "ok"
-        and cat["part_count"] >= 300
+        and cat["part_count"] >= 488
+        and cat["part_count"] == cat["seed_part_count"]
+        and cat["seed_sha256_matches"] is True
         and cat["size_bytes"] < 500 * 1024
         and cat["lookup_10_parts_bench"]["hits_per_batch"] == len(NE555_LCSCS)
     )
-    g4_auto_ok = g4_tests["passed"] and all(b.get("dfm_status") == "PASS" for b in audited_boards if b["name"] == "NE555 呼吸灯 (CLI)")
+    g4_auto_ok = g4_tests["passed"] and all(b["dfm_ok"] for b in audited_boards)
     g5_auto_ok = g5_tests["passed"]
 
-    g1_missing = [f"缺少本地真实工程同版本复核：{name}" for name in missing_boards]
-    g2_missing = ["尚未在线核验嘉立创官网现行免费券/SMT 最新政策条款"]
+    g1_missing = [f"未配置或未找到本地真实工程复核路径：{name}" for name in missing_boards]
+    g2_missing = ["尚未在线核验嘉立创官网现行免费券/SMT 最新政策条款与图片表规则"]
     g3_missing = ["嘉立创国内 SMT 官网脱敏实单报价截图（含差价费明细）待人工补录"]
+    if cat["pending_login_count"] > 0:
+        g3_missing.append(f"{cat['pending_login_count']} 颗料号标记为 pending_login，待登录 jlc-smt.com 复核")
+    if cat["pending_source_count"] > 0:
+        g3_missing.append(f"{cat['pending_source_count']} 颗料号缺少 source_url（{', '.join(cat['pending_source_parts'])}），待补录来源")
     if cat["lookup_10_parts_bench"]["p95_ms"] >= 1.0:
         g3_missing.append(
             f"10 料逐条查询 P95={cat['lookup_10_parts_bench']['p95_ms']} ms（中位数 {cat['lookup_10_parts_bench']['median_ms']} ms），未满足 P95 < 1 ms"
         )
-    g4_missing = [f"缺少本地真实工程 v4.0 DFM 复测：{name}" for name in missing_boards]
-    g4_missing.append("跨网短路（同层异网铜距/重叠）未纳入 v4.0 DFM-01–DFM-04 检查范围")
+    g4_missing = [f"未配置或未找到本地真实工程 v4.1 DFM 复测路径：{name}" for name in missing_boards]
+    g4_missing.append("跨网短路（同层异网铜距/重叠）未纳入 v4.1 DFM-01–DFM-04 检查范围")
     g5_missing = [
         "150 秒 1080p 中文字幕演示视频与真实 AI 客户端连续修板录屏待人工补录",
         "立创开源平台活动页正式提交选题待完成",

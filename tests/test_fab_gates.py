@@ -295,6 +295,26 @@ class CatalogSnapshotTest(unittest.TestCase):
             self.assertEqual(cat.get_part("C720477")["library"], "basic")
             self.assertIn("XL2EL89CSI-111YLC-12M", cat.get_part("C9002")["description"])
 
+    def test_free_coupon_surface_finish_whitelist(self):
+        from jlc_fabgate.audit import audit_board
+
+        proj = ROOT / "fixtures" / "fixture1_small_2layer"
+        cases = [
+            ("OSP", {}, "eligible", 0, None),
+            ("ENIG", {"enig_area_pct": 10.0}, "eligible", 0, None),
+            ("HASL", {}, "ineligible", 0, "HASL_FREE_COUPON_CANCELLED"),
+            ("IMMERSION_SILVER", {}, "ineligible", 0, "SURFACE_FINISH_NOT_FREE_COUPON"),
+            ("OSPP", {}, "needs_review", 2, "SURFACE_FINISH_UNKNOWN"),
+        ]
+        for finish, extra, exp_status, exp_exit, exp_code in cases:
+            with self.subTest(finish=finish):
+                res = audit_board(proj, order_config={"surface_finish": finish, "full_reel_coupon_k": 0, **extra})
+                gate = res["fab_gates"]["free_pcb_coupon_2026"]
+                self.assertEqual(gate["status"], exp_status, f"{finish}: {gate}")
+                self.assertEqual(res["exit_code"], exp_exit, f"{finish}: {res['exit_code']}")
+                if exp_code:
+                    self.assertIn(exp_code, {f["code"] for f in gate["findings"]}, finish)
+
 
 if __name__ == "__main__":
     unittest.main()

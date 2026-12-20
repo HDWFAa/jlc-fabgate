@@ -80,6 +80,17 @@ class CatalogSwapsTest(unittest.TestCase):
             self.assertIn(lcsc, by_lcsc)
             self.assertEqual(by_lcsc[lcsc].get("cn_verified_status"), "pending_login")
 
+        # No record may claim "verified" with an empty source_url; C82868/C6637747 are pending_source.
+        for lcsc in ("C82868", "C6637747"):
+            self.assertEqual(by_lcsc[lcsc].get("cn_verified_status"), "pending_source")
+            self.assertEqual(by_lcsc[lcsc].get("source_url"), "")
+        verified_missing_url = [
+            p["lcsc"]
+            for p in seed["parts"]
+            if p.get("cn_verified_status") == "verified" and not str(p.get("source_url") or "").strip()
+        ]
+        self.assertEqual(verified_missing_url, [])
+
 
 if __name__ == "__main__":
     unittest.main()

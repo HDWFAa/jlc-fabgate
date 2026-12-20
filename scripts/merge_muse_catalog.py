@@ -159,6 +159,8 @@ def merge_muse_catalog(
         if cat == "capacitor" and rec.get("value_farads") is None:
             raise ValueError(f"电容缺少 value_farads：{lcsc}")
 
+        src_url = str(rec.get("source_url") or "").strip()
+        cn_status = "verified" if src_url else "pending_source"
         new_part: dict[str, Any] = {
             "lcsc": lcsc,
             "mpn": str(rec["mpn"]),
@@ -175,8 +177,8 @@ def merge_muse_catalog(
             "esr_mohm": _norm_float(rec.get("esr_mohm")),
             "library": lib,
             "description": str(rec.get("description") or ""),
-            "cn_verified_status": "verified",
-            "source_url": str(rec.get("source_url") or ""),
+            "cn_verified_status": cn_status,
+            "source_url": src_url,
             "checked_date": str(rec.get("checked_date") or verified_date),
         }
         by_lcsc[lcsc] = new_part

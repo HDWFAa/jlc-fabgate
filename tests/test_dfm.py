@@ -353,6 +353,61 @@ class DfmEngineTest(unittest.TestCase):
                     half = (float(t1.get("width_mm") or 0.0) + float(t2.get("width_mm") or 0.0)) / 2.0
                     self.assertGreaterEqual(d, half, f"{name}: {n1} overlaps {n2} on L{t1['layer_id']}")
 
+    def test_dfm04_pour_gap_and_flat_multi_subpath_regressions(self):
+        import generate_fixtures as gf
+
+        def rect(a: int, b: int) -> list[int]:
+            return [370, a, 390, a, 390, b, 370, b, 370, a]
+
+        def pour(idx: int, path: list) -> str:
+            return gf._rec({"type": "POUR", "ticket": 35 + idx, "id": f"pour{idx}"}, {"layerId": 1, "netName": "3V3", "path": path})
+
+        nets = {"1": "3V3", "2": "GND"}
+        base = (
+            gf._fp_two_pad_smd("fp", "R0402")
+            + gf._device("dev", "RC0402FR-0710KL", "C60490", "0402")
+            + gf._std_pcb_header("uuid-PCB1", 50, 40)
+            + gf._comp("a", "R1", "dev", "fp", 1, nets, x=400, y=500)
+            + gf._comp("b", "R2", "dev", "fp", 1, nets, x=400, y=900)
+            + [gf._track("g", 1, 420, 500, 420, 900, 12, "GND")]
+        )
+        with tempfile.TemporaryDirectory() as td:
+            # 1) Electrical gap between two same-layer pours: 0 mil touches, 1/2/10 mil MUST FAIL.
+            for gap_mil, exp_status, exp_exit, exp_code in [
+                (0, "PASS", 0, "ROUTING_CONNECTIVITY_OK"),
+                (1, "FAIL", 2, "DISCONNECTED_NET_ISLANDS"),
+                (2, "FAIL", 2, "DISCONNECTED_NET_ISLANDS"),
+                (10, "FAIL", 2, "DISCONNECTED_NET_ISLANDS"),
+            ]:
+                p = Path(td) / f"gap_{gap_mil}"
+                extra = [pour(1, rect(480, 700)), pour(2, rect(700 + gap_mil, 920))]
+                gf._write_project(p, p.name, {"PCB1": base + extra}, {"b1": "Board"})
+                h0 = compute_dir_sha256(p)
+                r = audit_board(p, order_config={"full_reel_coupon_k": 0})
+                self.assertEqual(h0, compute_dir_sha256(p))
+                c4 = r["pcb_dfm"]["checks"][3]
+                self.assertEqual(c4["status"], exp_status, f"gap={gap_mil}")
+                self.assertEqual(r["exit_code"], exp_exit, f"gap={gap_mil}")
+                self.assertIn(exp_code, {f["code"] for f in c4["findings"]}, f"gap={gap_mil}")
+
+            # 2) Nested multi-subpath, flat M...Z M...Z multi-subpath, and valid single M...Z subpath.
+            a, b = rect(480, 520), rect(880, 920)
+            bridge = rect(480, 920)
+            for name, path, exp_status, exp_exit, exp_code in [
+                ("nested_multi", [a, b], "FAIL", 2, "POUR_GEOMETRY_UNKNOWN"),
+                ("flat_mz_multi", ["M", *a, "Z", "M", *b, "Z"], "FAIL", 2, "POUR_GEOMETRY_UNKNOWN"),
+                ("single_mz_bridge", ["M", *bridge, "Z"], "PASS", 0, "ROUTING_CONNECTIVITY_OK"),
+            ]:
+                p = Path(td) / name
+                gf._write_project(p, name, {"PCB1": base + [pour(1, path)]}, {"b1": "Board"})
+                h0 = compute_dir_sha256(p)
+                r = audit_board(p, order_config={"full_reel_coupon_k": 0})
+                self.assertEqual(h0, compute_dir_sha256(p))
+                c4 = r["pcb_dfm"]["checks"][3]
+                self.assertEqual(c4["status"], exp_status, name)
+                self.assertEqual(r["exit_code"], exp_exit, name)
+                self.assertIn(exp_code, {f["code"] for f in c4["findings"]}, name)
+
 
 class CatalogCsvImporterTest(unittest.TestCase):
     def test_import_cdfer_and_cn_csv_and_catalog_meta(self):

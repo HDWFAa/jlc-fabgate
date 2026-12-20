@@ -9,7 +9,7 @@
 **JLC FabGate v4.1** 定位为 **「AI 驱动硬件开发流水线的最后一公里确定性投板闸门（Hardware CI Gate & Agent Critic）」**。面向嘉立创 EDA 专业版（`.eprj3` 文件夹工程），在手动导出 Gerber / BOM 前，或上游 AI Agent 通过 `lceda-pro` CLI 生成与修改工程后，用 100% 确定性的只读解析、几何 DFM、规则引擎与离线元器件库把关四道防线：
 
 1. **支柱一：2026 工艺与免费券门禁（`rules.py`）**：分开判定产线可行性、**2026 PCB 免费打样券**与**2026 经济型 SMT 准入**，精准落实 **2026-08 喷锡券取消、OSP 全面替代**、**单/四/六层仅绿油与单面禁沉金免费**、10/70/100 mm 边界、10 层+ `<3.5 mil` `+30%` 与超 60 cm / `<15 mm` / 飞针 ≥8000 / 锣槽 / 潮敏等经济型踢出与隐性加价、空白内层假多层、BGA ≤ 0.25 mm 强制沉金击穿 OSP 券、以及 `< 70×70 mm` 小板被迫拼板反向失券耦合陷阱。
-2. **支柱二：PCB 物理级 DFM 几何检查引擎（`dfm.py`）**：纯标准库数学几何实现四大制造级门禁——**DFM-01 板边安全距与越界**（`<0.30 mm` FAIL / `0.30–0.50 mm` WARN；宽高不等椭圆/跑道焊盘采用 `rotated_rect_bbox_conservative` 旋转矩形外包保守近似）、**DFM-02 板框闭合性**（`0.05 mm` 端点容差与多环提醒）、**DFM-03 电源线宽 IPC-2221 载流温升核算**（ΔT=10°C / 20°C）、**DFM-04 电气连通性与未布线/悬空/并查集断路核查**（含 **P0 铺铜修复**：按层校验单子路径简单闭合实心铜区连通性，多子路径/含弧/空路径/遗留格式铺铜保守阻断为 `POUR_GEOMETRY_UNKNOWN` 退出码 `2`）。*注：跨网短路（同层异网铜距/走线重叠）尚未纳入 DFM-01–DFM-04 范围。*
+2. **支柱二：PCB 物理级 DFM 几何检查引擎（`dfm.py`）**：纯标准库数学几何实现四大制造级门禁——**DFM-01 板边安全距与越界**（`<0.30 mm` FAIL / `0.30–0.50 mm` WARN；宽高不等椭圆/跑道焊盘采用 `rotated_rect_bbox_conservative` 旋转矩形外包保守近似）、**DFM-02 板框闭合性**（`0.05 mm` 端点容差与多环提醒）、**DFM-03 电源线宽 IPC-2221 载流温升核算**（ΔT=10°C / 20°C）、**DFM-04 电气连通性与未布线/悬空/并查集断路核查**（按层校验单子路径简单闭合实心铜区连通性，采用 `GEOM_TOUCH_TOL_MM = 0.001 mm` 分离浮点误差与物理铜宽，嵌套及扁平 `M…Z M…Z` 多子路径/含弧/空路径/遗留格式铺铜保守阻断为 `POUR_GEOMETRY_UNKNOWN` 退出码 `2`）。*注：跨网短路（同层异网铜距/走线重叠）尚未纳入 DFM-01–DFM-04 范围。*
 3. **支柱三：488 料国内校准离线库快照与整数分精算（`catalog.py` + `cost.py`）**：内置带构建日期、来源 SHA-256 与 `catalog_meta` 表的只读 SQLite 离线库（`488` 颗高频料：`353` 基础 / `135` 扩展，`136 KB`，经 Muse 国内站实采纠偏 5 处库别反转并增补 101 颗扩展料；附 `scripts/import_catalog_csv.py` 与 `scripts/merge_muse_catalog.py`）；自动排除 **DNP** 与 **非 BOM 图元**，拆分 **SMD / THT 插件**，全程使用**整数分**算术并注明双面标准型起步 ¥400 与国内公开实单「差价费」预警。
 4. **支柱四：阻容级电气安全护栏与 `agent_actions` 闭环协议（`guardrails.py` + `audit.py`）**：硬锁敏感引脚与晶振负载回路（附 ST `CD00221665` 公式），拦截 **1117 输出低 ESR 振荡**（精确区分 TI `LM1117` SNOS412Q `0.3–22 Ω` 与 `AMS1117` `"22 µF solid tantalum on the output"`），预警高压轨小封装 Class II MLCC 直流偏置，执行**同料号全消除校验**，并输出优先级排序的机器可执行 **`agent_actions`** JSON 修复清单（`P0_BLOCKER` / `P1_COST` / `P2_DFM_WARN` / `P3_MANUAL_VERIFY`），贯通「`lceda-pro` CLI 造板 → FabGate 验板 → 迭代修板」生态闭环。
 
@@ -22,7 +22,7 @@
 ### 环境要求
 - Python 3.12+（**核心内核零第三方依赖**，仅用标准库与内置 `sqlite3`；跨平台支持 Windows / macOS / Linux）
 
-### 1. 运行全套单元测试（58 项，含 176,850 组整数分算术、23 组替换对、铺铜连通与零重叠回归）
+### 1. 运行全套单元测试（60 项，含 176,850 组整数分算术、23 组替换对、铺铜间隙/扁平子路径、双面小计、表面处理白名单与零重叠回归）
 
 ```bash
 python -X utf8 -m unittest discover -s tests -v
@@ -109,7 +109,7 @@ jlc-fabgate/
 ├── data/                        # rules_2026_cn.json (v4.1) + catalog_seed_cn.json (488 料) + catalog_snapshot.sqlite (136 KB)
 ├── scripts/                     # build_catalog_snapshot.py + import_catalog_csv.py + merge_muse_catalog.py + generate_fixtures.py + run_acceptance.py
 ├── fixtures/                    # 6 类原创 MIT 受控夹具 + order_*.json + cost_cases.csv + 实单对账模板
-├── tests/                       # unittest 全量回归（解析/门禁/DFM/铺铜与零重叠/CSV导入/23组替换对/算账/护栏/MCP/6 夹具端到端，共 58 项）
+├── tests/                       # unittest 全量回归（解析/门禁/DFM/铺铜与零重叠/CSV导入/23组替换对/算账/护栏/MCP/6 夹具端到端，共 60 项）
 ├── skills/jlc-fabgate/SKILL.md  # 跨宿主 Agent Skill（含 agent_actions 自动修复循环协议）
 ├── docs/USAGE.md                # 零基础入门教程、order/override 字段说明与排错 FAQ
 ├── ACCEPTANCE.md                # 五段加权量化验收表（G1–G5）

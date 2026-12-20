@@ -261,7 +261,27 @@ def analyze_bom_cost(
         if type(coupon_k) is not int or coupon_k < 0:
             raise ValueError("full_reel_coupon_k 必须为非负整数或 null")
 
-    # Economic line eligibility from fab_gates (if provided).
+    # Mounting sides awareness: std_start=20000 covers single-sided only (eng 150 + stencil 50).
+    mounting_sides = order.get("mounting_sides") or (
+        fab_gates.get("evaluated_params", {}).get("mounting_sides") if fab_gates else None
+    )
+    std_start_breakdown_note: str | None = None
+    std_start_for_sides_fen: int | None = None
+    std_start_effective = rates.std_start
+    if mounting_sides == "both":
+        std_start_effective = int(load_rates_meta().get("std_double_side_start_fen", 40000))
+        std_start_for_sides_fen = std_start_effective
+        std_start_breakdown_note = (
+            "双面贴装须走标准型 SMT：双面起步费构成 = 工程费 ¥300.00（¥150/面 × 2）"
+            " + 钢网费 ¥100.00（¥50/面 × 2）= ¥400.00（请勿误套单面 std_start=¥200.00 口径）"
+        )
+    elif mounting_sides in ("top", "bottom"):
+        std_start_for_sides_fen = rates.std_start
+        std_start_breakdown_note = (
+            "单面标准型起步费构成：工程费 ¥150.00 + 钢网费 ¥50.00 = ¥200.00"
+        )
+
+    # Economic line eligibility from fab_gates (if provided) and mounting sides.
     eco_eligible = True
     eco_ineligible_reasons: list[str] = []
     if fab_gates:
@@ -271,6 +291,9 @@ def analyze_bom_cost(
             eco_ineligible_reasons = [
                 f["message"] for f in eco_gate.get("findings", []) if f.get("severity") == "error"
             ]
+    if mounting_sides == "both" and eco_eligible:
+        eco_eligible = False
+        eco_ineligible_reasons.append("双面贴装须走标准型 SMT，经济型产线仅支持单面贴装")
 
     unknown_reasons: list[str] = []
     if unknown_count > 0:
@@ -278,7 +301,7 @@ def analyze_bom_cost(
     if coupon_k is None and extended_count > 0:
         unknown_reasons.append("整盘购料换料减免券数量 K 未知，暂不合并估算优惠后换料费")
 
-    # Compute exact integer-fen economic SMT subtotal only when all SMD libraries & K are known.
+    # Compute exact integer-fen SMT subtotals only when all SMD libraries & K are known.
     eco_subtotal_fen: int | None = None
     eco_after_swap_fen: int | None = None
     std_subtotal_fen: int | None = None
@@ -292,21 +315,35 @@ def analyze_bom_cost(
         else:
             eff_k = 0 if (coupon_k is None) else min(coupon_k, extended_count)
             counts = Counts(smd_unique_total, extended_count, eff_k)
-            comp_base = compare(counts, None, rates)
-            eco_subtotal_fen = comp_base.eco_fen
-            std_subtotal_fen = comp_base.std_fen
-            theoretical_threshold_fen = comp_base.threshold_fen
+            if mounting_sides == "both":
+                # Standard-only double-sided calculation: apply double-sided start fee directly;
+                # single-sided economic subtotal & cross-tier threshold do not apply.
+                std_rates = Rates(
+                    version=rates.version,
+                    eco_start=rates.eco_start,
+                    std_start=std_start_effective,
+                    eco_extended=rates.eco_extended,
+                    std_per_type=rates.std_per_type,
+                    eco_discounted=rates.eco_discounted,
+                    std_discounted=rates.std_discounted,
+                )
+                std_subtotal_fen = compare(counts, None, std_rates).std_fen
+            else:
+                comp_base = compare(counts, None, rates)
+                eco_subtotal_fen = comp_base.eco_fen
+                std_subtotal_fen = comp_base.std_fen
+                theoretical_threshold_fen = comp_base.threshold_fen
 
-            # Compute post-swap economic subtotal (reducing extended count by fully eliminated parts).
-            new_e = max(0, extended_count - eliminable_part_count)
-            new_k = min(eff_k, new_e)
-            new_counts = Counts(smd_unique_total, new_e, new_k)
-            eco_after_swap_fen = compare(new_counts, None, rates).eco_fen
+                # Compute post-swap economic subtotal (reducing extended count by fully eliminated parts).
+                new_e = max(0, extended_count - eliminable_part_count)
+                new_k = min(eff_k, new_e)
+                new_counts = Counts(smd_unique_total, new_e, new_k)
+                eco_after_swap_fen = compare(new_counts, None, rates).eco_fen
     elif smd_unique_total == 0:
-        eco_subtotal_fen = 0
-        eco_after_swap_fen = 0
+        eco_subtotal_fen = 0 if mounting_sides != "both" else None
+        eco_after_swap_fen = 0 if mounting_sides != "both" else None
         std_subtotal_fen = 0
-        theoretical_threshold_fen = 0
+        theoretical_threshold_fen = 0 if mounting_sides != "both" else None
 
     # Cross-tier comparison & official differential-fee ("差价费") policy.
     x_fen_input = order.get("std_minus_eco_other_fen")
@@ -328,24 +365,6 @@ def analyze_bom_cost(
     cross_tier_recommendation: str
     cross_tier_net_fen: int | None = None
     diff_fee_warning: str | None = None
-
-    # Mounting sides awareness: std_start=20000 covers single-sided only (eng 150 + stencil 50).
-    mounting_sides = order.get("mounting_sides") or (
-        fab_gates.get("evaluated_params", {}).get("mounting_sides") if fab_gates else None
-    )
-    std_start_breakdown_note: str | None = None
-    std_start_for_sides_fen: int | None = None
-    if mounting_sides == "both":
-        std_start_for_sides_fen = 40000
-        std_start_breakdown_note = (
-            "双面贴装须走标准型 SMT：双面起步费构成 = 工程费 ¥300.00（¥150/面 × 2）"
-            " + 钢网费 ¥100.00（¥50/面 × 2）= ¥400.00（请勿误套单面 std_start=¥200.00 口径）"
-        )
-    elif mounting_sides in ("top", "bottom"):
-        std_start_for_sides_fen = rates.std_start
-        std_start_breakdown_note = (
-            "单面标准型起步费构成：工程费 ¥150.00 + 钢网费 ¥50.00 = ¥200.00"
-        )
 
     if not eco_eligible:
         cross_tier_recommendation = "standard_required_by_process"

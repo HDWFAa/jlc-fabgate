@@ -178,10 +178,26 @@ class BomLedgerBehaviorTest(unittest.TestCase):
             {"designator": "R2", "lcsc": "C60490", "assembly_role": "SMD", "fitted": True, "library": "extended"},
         ]
         res_both = analyze_bom_cost(comps, catalog=None, order_config={"mounting_sides": "both"})
+        self.assertFalse(res_both["summary"]["eco_eligible"])
         self.assertEqual(res_both["summary"]["std_start_for_sides_fen"], 40000)
+        self.assertEqual(res_both["summary"]["std_subtotal_fen"], 41600)  # 40000 + 2 * 800
+        self.assertIsNone(res_both["summary"]["eco_subtotal_fen"])
+        self.assertIsNone(res_both["summary"]["eco_after_safe_swap_fen"])
+        self.assertIsNone(res_both["summary"]["theoretical_threshold_fen"])
+        self.assertIsNone(res_both["summary"]["cross_tier_net_fen"])
+        self.assertIsNone(res_both["diff_fee_warning"])
+        self.assertEqual(res_both["summary"]["cross_tier_recommendation"], "standard_required_by_process")
         self.assertIn("¥300.00", res_both["std_start_breakdown_note"])
         self.assertIn("¥100.00", res_both["std_start_breakdown_note"])
         self.assertIn("¥400.00", res_both["std_start_breakdown_note"])
+
+        # Single unique extended part split across top & bottom (Codex review repro: 40000 + 800 = 40800)
+        comps_1_both = [{"designator": "R1", "lcsc": "C60490", "assembly_role": "SMD", "fitted": True, "library": "extended"}]
+        res_1_both = analyze_bom_cost(comps_1_both, catalog=None, order_config={"mounting_sides": "both", "full_reel_coupon_k": 0})
+        self.assertEqual(res_1_both["summary"]["std_start_for_sides_fen"], 40000)
+        self.assertEqual(res_1_both["summary"]["std_subtotal_fen"], 40800)
+        self.assertIsNone(res_1_both["summary"]["eco_subtotal_fen"])
+        self.assertIsNone(res_1_both["summary"]["theoretical_threshold_fen"])
 
         sample = json.loads((ROOT / "fixtures" / "real_order_reconciliation.example.json").read_text(encoding="utf-8"))
         self.assertEqual(sample["evidence_level"], "public_case")

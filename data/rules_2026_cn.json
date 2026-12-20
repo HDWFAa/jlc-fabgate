@@ -86,6 +86,7 @@
     "allow_customer_panelize": false,
     "allow_impedance_control": false,
     "allowed_free_surface_finish": ["OSP", "ENIG"],
+    "known_unsupported_free_surface_finish": ["HASL", "LEAD_FREE_HASL", "IMMERSION_SILVER", "IMMERSION_TIN", "HARD_GOLD", "GOLD_FINGER"],
     "hasl_coupon_cancelled_date": "2026-08-07",
     "layer_6_requires_photo": false,
     "enig_1_4l_requires_exam": false,

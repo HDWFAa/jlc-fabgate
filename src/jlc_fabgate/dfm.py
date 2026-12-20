@@ -584,6 +584,11 @@ def _check_dfm_03_power_ampacity(
     )
 
 
+# Floating-point / mil-to-mm rounding tolerance (1 um = 0.039 mil) kept strictly separate from
+# physical copper half-widths/radii so electrical gaps (even 1 mil = 0.0254 mm) are never bridged.
+GEOM_TOUCH_TOL_MM = 0.001
+
+
 def _layers_compatible(l1: int, l2: int) -> bool:
     return l1 == 12 or l2 == 12 or l1 == l2
 
@@ -810,27 +815,27 @@ def _check_dfm_04_connectivity(
                 if d <= vr + tw_half + 0.08:
                     uf.union(v_off + vi, t_off + ti_idx)
 
-        # Pour <-> Pour (same layer only, geometric contact/overlap)
+        # Pour <-> Pour (same layer only, geometric contact/overlap with 1 um rounding epsilon only)
         for i in range(n_pours):
             li, pi_poly, pi_bbox = known_pours[i]
             for j in range(i + 1, n_pours):
                 lj, pj_poly, pj_bbox = known_pours[j]
                 if not _layers_compatible(li, lj):
                     continue
-                if _polygon_touches_polygon(pi_poly, pi_bbox, pj_poly, pj_bbox, tol=0.05):
+                if _polygon_touches_polygon(pi_poly, pi_bbox, pj_poly, pj_bbox, tol=GEOM_TOUCH_TOL_MM):
                     uf.union(p_off + i, p_off + j)
 
-        # Pour <-> Track (same layer) & Pour <-> Via (all copper layers)
+        # Pour <-> Track (same layer) & Pour <-> Via (all copper layers) using exact physical copper radius + 1 um epsilon
         for qi, (ql, q_poly, _) in enumerate(known_pours):
             for ti_idx, t in enumerate(tracks):
                 if not _layers_compatible(ql, int(t["layer_id"])):
                     continue
-                tol = max(float(t.get("width_mm") or 0.0) / 2.0, 0.05)
+                tol = max(float(t.get("width_mm") or 0.0) / 2.0, 0.0) + GEOM_TOUCH_TOL_MM
                 if _segment_touches_polygon(t["x1_mm"], t["y1_mm"], t["x2_mm"], t["y2_mm"], q_poly, tol=tol):
                     uf.union(p_off + qi, t_off + ti_idx)
             for vi, v in enumerate(net_vias):
                 vr = float(v.get("outer_diameter_mm") or 0.0) / 2.0
-                if _point_in_polygon_or_on_edge(float(v["cx_mm"]), float(v["cy_mm"]), q_poly, tol=vr + 0.08):
+                if _point_in_polygon_or_on_edge(float(v["cx_mm"]), float(v["cy_mm"]), q_poly, tol=vr + GEOM_TOUCH_TOL_MM):
                     uf.union(p_off + qi, v_off + vi)
 
         # Pad <-> Track / Via / Pour / Pad
@@ -853,7 +858,7 @@ def _check_dfm_04_connectivity(
             for qi, (ql, q_poly, _) in enumerate(known_pours):
                 if not _layers_compatible(pl, ql):
                     continue
-                if _pad_touches_polygon(pad, q_poly, tol=0.05):
+                if _pad_touches_polygon(pad, q_poly, tol=GEOM_TOUCH_TOL_MM):
                     uf.union(pi, p_off + qi)
             for pj in range(pi + 1, n_pads):
                 p2 = geom_pads[pj]

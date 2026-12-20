@@ -5217,7 +5217,7 @@
       "esr_mohm": null,
       "library": "extended",
       "description": "22kΩ ±1% 62.5mW 0402 厚膜电阻（扩展库，基础库替代 C25768）",
-      "cn_verified_status": "verified",
+      "cn_verified_status": "pending_source",
       "source_url": "",
       "checked_date": "2026-12-20"
     },
@@ -5335,7 +5335,7 @@
       "esr_mohm": null,
       "library": "extended",
       "description": "47kΩ ±1% 125mW 0402 厚膜电阻（扩展库，基础库替代 C25792）",
-      "cn_verified_status": "verified",
+      "cn_verified_status": "pending_source",
       "source_url": "",
       "checked_date": "2026-12-20"
     },

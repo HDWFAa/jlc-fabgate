@@ -275,6 +275,17 @@ def check_fab_gates(
                 {"min_bga_pad_mm": min_bga_pad_mm, "bga_refs": bga_refs},
             )
 
+    allowed_free_finishes = {
+        str(f).strip().upper() for f in pcb_r.get("allowed_free_surface_finish", ["OSP", "ENIG"])
+    }
+    known_unsupported_finishes = {
+        str(f).strip().upper()
+        for f in pcb_r.get(
+            "known_unsupported_free_surface_finish",
+            ["HASL", "LEAD_FREE_HASL", "IMMERSION_SILVER", "IMMERSION_TIN", "HARD_GOLD", "GOLD_FINGER"],
+        )
+    }
+
     if effective_finish in ("HASL", "LEAD_FREE_HASL"):
         cancel_date = pcb_r.get("hasl_coupon_cancelled_date", "2026-08-07")
         add_coupon(
@@ -284,6 +295,21 @@ def check_fab_gates(
             "由 OSP 全面替代（q7i62511.html）；请改选 OSP 以使用免费打样券",
             {"effective_finish": effective_finish, "cancelled_date": cancel_date},
         )
+    elif effective_finish not in allowed_free_finishes:
+        if effective_finish in known_unsupported_finishes:
+            add_coupon(
+                "SURFACE_FINISH_NOT_FREE_COUPON",
+                "error",
+                f"表面处理为 {effective_finish}：不在 2026 免费打样券允许白名单（{', '.join(sorted(allowed_free_finishes))}）内，无法核销免费券",
+                {"effective_finish": effective_finish, "allowed_free_surface_finish": sorted(allowed_free_finishes)},
+            )
+        else:
+            add_coupon(
+                "SURFACE_FINISH_UNKNOWN",
+                "warning",
+                f"表面处理 '{effective_finish}' 未识别，不在 2026 免费打样券白名单（{', '.join(sorted(allowed_free_finishes))}）内，需人工确认是否支持免费券",
+                {"effective_finish": effective_finish, "allowed_free_surface_finish": sorted(allowed_free_finishes)},
+            )
 
     if effective_finish == "ENIG":
         if declared_layers == 1 and not tier_1.get("allow_enig_free", False):

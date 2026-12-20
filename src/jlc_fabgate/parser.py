@@ -517,17 +517,36 @@ def _polygon_from_single_path_mil(path: list[Any]) -> list[tuple[float, float]] 
             for k in range(steps)
         ]
 
-    # Reject vertex streams containing curves/holes/unknown opcodes conservatively so DFM-04 never falsely passes.
+    # Reject vertex streams containing curves/holes/unknown opcodes or multiple flat subpaths (e.g. M...Z M...Z)
+    # conservatively so DFM-04 never merges disjoint islands into one polygon.
     pts: list[tuple[float, float]] = []
     i = 0
     n = len(path)
+    saw_move = False
+    saw_close = False
     while i < n:
         tok = path[i]
         if isinstance(tok, str):
             up = tok.upper()
-            if up in ("L", "M", "Z", "CLOSE"):
+            if up == "M":
+                if saw_move or pts or saw_close:
+                    return None
+                saw_move = True
                 i += 1
                 continue
+            if up in ("Z", "CLOSE"):
+                if saw_close or not pts:
+                    return None
+                saw_close = True
+                i += 1
+                continue
+            if up == "L":
+                if saw_close:
+                    return None
+                i += 1
+                continue
+            return None
+        if saw_close:
             return None
         if i + 1 < n and isinstance(path[i], (int, float)) and isinstance(path[i + 1], (int, float)):
             pt = (float(path[i]), float(path[i + 1]))
@@ -598,6 +617,17 @@ def _extract_pour_geometry_mm(layer_id: int, d: dict[str, Any]) -> dict[str, Any
             "layer_id": layer_id,
             "geometry_status": "unknown",
             "reason": "multi_subpath_or_void_pour" if len(sub_paths) != 1 else "pour_has_cutout_metadata",
+            "polygons_mm": [],
+            **bbox,
+        }
+
+    # Also detect flat multi-subpath streams inside a single path array (e.g. ["M", ..., "Z", "M", ..., "Z"]).
+    str_ops = [tok.upper() for tok in sub_paths[0] if isinstance(tok, str)]
+    if str_ops.count("M") > 1 or any(op in ("Z", "CLOSE") for op in str_ops[:-1]):
+        return {
+            "layer_id": layer_id,
+            "geometry_status": "unknown",
+            "reason": "multi_subpath_or_void_pour",
             "polygons_mm": [],
             **bbox,
         }
