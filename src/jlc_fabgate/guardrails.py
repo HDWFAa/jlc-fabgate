@@ -1,0 +1,428 @@
+"""Deterministic R/C physical safety guardrails (Stage 3 / v0.5).
+
+Three-state output for every evaluated R/C component:
+- BLOCKED: hard-locked, never recommend replacement
+- NEEDS_REVIEW: manual engineering review required, never counted in savings
+- CANDIDATE: safe non-downgrading Basic replacement candidate (subject to whole-part elimination)
+
+Zero AI guessing: schematic/PCB comments are ignored as untrusted passive text.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+SENSITIVE_PIN_TOKENS = {
+    "FB",
+    "VFB",
+    "ADJ",
+    "CC1",
+    "CC2",
+    "PROG",
+    "ISET",
+    "ISENSE",
+    "CS",
+    "OSC",
+    "XTAL",
+    "XI",
+    "XO",
+    "OSCIN",
+    "OSCOUT",
+    "XCIN",
+    "XOUT",
+    "COMP",
+    "VREF",
+    "SENSE",
+}
+
+SENSITIVE_NET_RE = re.compile(
+    r"(?:^|[_\-\s/])(FB|VFB|ADJ|CC1|CC2|PROG|ISET|ISENSE|XTAL|OSC|OSCIN|OSCOUT|XCIN|XOUT|COMP|VREF)(?:$|[_\-\s/\d])",
+    re.IGNORECASE,
+)
+
+LDO_1117_RE = re.compile(r"(AMS|LM|LD|AZ|AS|AP|NCP)1117", re.IGNORECASE)
+CRYSTAL_DEV_RE = re.compile(r"(XTAL|OSC|MHZ|KHZ|晶振|XL2SI|X3225|X3215)", re.IGNORECASE)
+GROUND_NET_RE = re.compile(r"^(GND|AGND|DGND|PGND|VSS|GND_.*|.*_GND)$", re.IGNORECASE)
+RAIL_VOLT_RE = re.compile(r"(?:^|[+_\-\s])(\d{1,2}(?:\.\d+)?)\s*V(?:$|[_\-\sA-Z0-9])", re.IGNORECASE)
+
+CLASS2_DIELECTRICS = {"X5R", "X7R", "X6S", "Y5V", "Z5U"}
+PACKAGE_SIZE_RANK = {"0201": 1, "0402": 2, "0603": 3, "0805": 4, "1206": 5, "1210": 6, "1812": 7, "2220": 8}
+
+
+def _is_rc_component(comp: dict[str, Any], cat_entry: dict[str, Any] | None) -> str | None:
+    """Return 'resistor' or 'capacitor' if component is an R/C part, else None."""
+    if cat_entry and cat_entry.get("category") in ("resistor", "capacitor"):
+        return str(cat_entry["category"])
+    des = str(comp.get("designator") or "").strip().upper()
+    if re.match(r"^R\d+", des):
+        return "resistor"
+    if re.match(r"^C\d+", des):
+        return "capacitor"
+    return None
+
+
+def _extract_declared_rail_voltage(net_name: str, user_rails: dict[str, float]) -> float | None:
+    """Extract explicitly declared nominal voltage (V) from net name or user rail map.
+
+    Never guesses unlabeled nets (returns None).
+    """
+    if net_name in user_rails:
+        return float(user_rails[net_name])
+    upper = net_name.strip().upper()
+    for k, v in user_rails.items():
+        if k.strip().upper() == upper:
+            return float(v)
+    if GROUND_NET_RE.match(upper):
+        return 0.0
+    # Handle 3V3 / 1V8 notation
+    m_v = re.search(r"(?:^|[+_\-])(\d+)V(\d+)(?:$|[_\-])", upper)
+    if m_v:
+        return float(f"{m_v.group(1)}.{m_v.group(2)}")
+    # Handle +12V / 12V / VBUS_20V / 24V / +5V
+    m = RAIL_VOLT_RE.search(upper)
+    if m:
+        try:
+            return float(m.group(1))
+        except ValueError:
+            return None
+    return None
+
+
+def _pin_name_is_sensitive(pin_name: str) -> str | None:
+    tokens = [t for t in re.split(r"[^A-Z0-9]+", pin_name.strip().upper()) if t]
+    for tok in tokens:
+        if tok in SENSITIVE_PIN_TOKENS:
+            return tok
+    return None
+
+
+def _find_1117_output_nets(
+    components: list[dict[str, Any]], netlist: dict[str, list[dict[str, str]]]
+) -> dict[str, list[str]]:
+    """Map net_name -> list of 1117 LDO designators whose output pin drives that net."""
+    out_nets: dict[str, list[str]] = {}
+    for comp in components:
+        if not comp.get("fitted", True):
+            continue
+        dev = f"{comp.get('device_name', '')} {comp.get('value', '')} {comp.get('description', '')}"
+        if not LDO_1117_RE.search(dev):
+            continue
+        ldo_des = comp.get("designator", "U?")
+        for pin in comp.get("pins", []):
+            net = str(pin.get("net") or "").strip()
+            if not net or GROUND_NET_RE.match(net):
+                continue
+            pname = str(pin.get("pin_name") or "").strip().upper()
+            pnum = str(pin.get("pin_number") or "").strip()
+            # Standard 1117 SOT-223 pinout: 1=ADJ/GND, 2=VOUT, 3=VIN, 4=TAB(VOUT).
+            if any(k in pname for k in ("OUT", "VOUT", "VO", "TAB")) or (pname == pnum and pnum in ("2", "4")):
+                out_nets.setdefault(net, []).append(ldo_des)
+    return out_nets
+
+
+def _find_crystal_designators(components: list[dict[str, Any]]) -> set[str]:
+    crystals: set[str] = set()
+    for comp in components:
+        des = str(comp.get("designator") or "").strip().upper()
+        dev = f"{comp.get('device_name', '')} {comp.get('description', '')}"
+        if re.match(r"^[XY]\d+", des) or CRYSTAL_DEV_RE.search(dev):
+            crystals.add(comp.get("designator", ""))
+    return crystals
+
+
+def check_safety_guardrails(
+    board_inspection: dict[str, Any],
+    catalog: Any,
+    order_config: dict[str, Any] | None = None,
+    overrides: dict[str, str] | None = None,
+    eco_extended_fee_fen: int = 2000,
+) -> dict[str, Any]:
+    """Run deterministic R/C safety guardrails and whole-part elimination reconciliation."""
+    order = order_config or {}
+    user_rails: dict[str, float] = {
+        str(k): float(v) for k, v in (order.get("rail_voltages") or {}).items()
+    }
+    overrides = {k.upper(): v.lower() for k, v in (overrides or {}).items()}
+
+    components = board_inspection.get("components", [])
+    netlist: dict[str, list[dict[str, str]]] = board_inspection.get("netlist") or {}
+    netlist_available = len(netlist) > 0
+
+    ldo_1117_nets = _find_1117_output_nets(components, netlist)
+    crystal_refs = _find_crystal_designators(components)
+
+    items: list[dict[str, Any]] = []
+    # Track per-LCSC extended parts to perform whole-part elimination reconciliation.
+    extended_groups: dict[str, list[dict[str, Any]]] = {}
+
+    for comp in components:
+        if comp.get("assembly_role") != "SMD" or not comp.get("fitted", True):
+            continue
+        lcsc = (comp.get("lcsc") or "").strip().upper() or None
+        cat_entry = catalog.get_part(lcsc) if (lcsc and catalog is not None) else None
+        rc_kind = _is_rc_component(comp, cat_entry)
+        if rc_kind is None:
+            continue
+
+        # Determine library status (with user override support).
+        if lcsc and lcsc in overrides:
+            library = overrides[lcsc]
+        elif cat_entry is not None:
+            library = cat_entry["library"]
+        elif comp.get("library") in ("basic", "extended"):
+            library = comp["library"]
+        else:
+            library = "unknown"
+
+        des = comp.get("designator", "")
+        comp_pins = comp.get("pins", [])
+        connected_nets = sorted({str(p.get("net") or "").strip() for p in comp_pins if p.get("net")})
+
+        reasons: list[dict[str, Any]] = []
+        state = "CANDIDATE"  # downgraded to NEEDS_REVIEW or BLOCKED by deterministic rules
+
+        def mark(new_state: str, code: str, message: str, evidence: Any = None) -> None:
+            nonlocal state
+            rank = {"CANDIDATE": 0, "NEEDS_REVIEW": 1, "BLOCKED": 2}
+            if rank[new_state] > rank[state]:
+                state = new_state
+            reasons.append({"state": new_state, "code": code, "message": message, "evidence": evidence})
+
+        # ------------------------------------------------------------------
+        # Check A: High-Voltage Rail Class II MLCC DC-Bias Warning (applies to ALL MLCCs, basic or extended!)
+        # ------------------------------------------------------------------
+        declared_rail_voltages: dict[str, float] = {}
+        unknown_rail_nets: list[str] = []
+        for net in connected_nets:
+            v = _extract_declared_rail_voltage(net, user_rails)
+            if v is not None:
+                if v > 0:
+                    declared_rail_voltages[net] = v
+            elif not GROUND_NET_RE.match(net):
+                unknown_rail_nets.append(net)
+
+        max_rail_v = max(declared_rail_voltages.values()) if declared_rail_voltages else None
+        pkg = (cat_entry.get("package") if cat_entry else comp.get("package") or "").strip().upper()
+        dielectric = (cat_entry.get("dielectric") if cat_entry else None)
+        cap_type = (cat_entry.get("cap_type") if cat_entry else None)
+        rated_v = cat_entry.get("voltage_v") if cat_entry else None
+
+        if rc_kind == "capacitor" and max_rail_v is not None and max_rail_v >= 9.0:
+            diel_upper = str(dielectric or "").upper()
+            if diel_upper in CLASS2_DIELECTRICS:
+                small_pkg = pkg in ("0201", "0402", "0603")
+                low_margin = rated_v is not None and float(rated_v) < max_rail_v * 2.5
+                if small_pkg or (rated_v is not None and float(rated_v) < max_rail_v * 2.0):
+                    mark(
+                        "NEEDS_REVIEW",
+                        "HV_RAIL_CLASS2_MLCC_DC_BIAS",
+                        f"高压轨（{max_rail_v:g}V）上使用小封装 Class II MLCC（{pkg} {diel_upper}"
+                        f"{f' {rated_v:g}V' if rated_v else ''}），直流偏置可能导致有效容值大幅衰减；"
+                        "禁止向更小封装降容，请人工核算偏置曲线与耐压余量",
+                        {
+                            "declared_rails": declared_rail_voltages,
+                            "package": pkg,
+                            "dielectric": diel_upper,
+                            "rated_voltage_v": rated_v,
+                        },
+                    )
+
+        # ------------------------------------------------------------------
+        # Check B: AMS1117 / LM1117 Output Capacitor Low-ESR Oscillation Guardrail
+        # ------------------------------------------------------------------
+        if rc_kind == "capacitor":
+            matched_1117 = {net: ldo_1117_nets[net] for net in connected_nets if net in ldo_1117_nets}
+            if matched_1117:
+                is_tant_or_elec = str(cap_type or "").upper() in ("TANTALUM", "ELECTROLYTIC") or (
+                    cat_entry is not None
+                    and cat_entry.get("esr_mohm") is not None
+                    and float(cat_entry["esr_mohm"]) >= 50.0
+                )
+                if is_tant_or_elec:
+                    mark(
+                        "BLOCKED",
+                        "LDO_1117_LOW_ESR_OSCILLATION",
+                        f"该电容挂接于 1117 稳压器输出端（{matched_1117}），原器件为高 ESR 钽/电解电容；"
+                        "严禁在未确认具体厂商手册 ESR 稳定区的情况下平替为低 ESR（< 50 mΩ）贴片 MLCC，以防环路振荡",
+                        {"ldo_1117_nets": matched_1117, "cap_type": cap_type, "esr_mohm": cat_entry.get("esr_mohm") if cat_entry else None},
+                    )
+                else:
+                    mark(
+                        "NEEDS_REVIEW",
+                        "LDO_1117_OUTPUT_CAP_ESR_REVIEW",
+                        f"该电容挂接于 1117 稳压器输出端（{matched_1117}），缺少原厂手册 ESR 稳定区间确认，强制转人工复核且不计入省钱金额",
+                        {"ldo_1117_nets": matched_1117, "cap_type": cap_type},
+                    )
+
+        # ------------------------------------------------------------------
+        # Check C: Sensitive Pin & Circuit Hard-Lock (BLOCKED)
+        # ------------------------------------------------------------------
+        if not netlist_available:
+            mark(
+                "NEEDS_REVIEW",
+                "NETLIST_UNAVAILABLE",
+                "工程未能提取有效网表，无法确认是否挂接敏感引脚，强制转人工复核（不计入安全省钱）",
+            )
+        else:
+            for net in connected_nets:
+                if GROUND_NET_RE.match(net):
+                    continue
+                m_net = SENSITIVE_NET_RE.search(net)
+                if m_net:
+                    mark(
+                        "BLOCKED",
+                        "SENSITIVE_NET_HARD_LOCK",
+                        f"连接至敏感功能网络 '{net}'（命中 {m_net.group(1).upper()}），硬锁禁止自动平替",
+                        {"net": net, "matched_token": m_net.group(1).upper()},
+                    )
+                for peer in netlist.get(net, []):
+                    p_des = peer.get("designator", "")
+                    if p_des == des:
+                        continue
+                    tok = _pin_name_is_sensitive(str(peer.get("pin_name") or ""))
+                    if tok:
+                        mark(
+                            "BLOCKED",
+                            "SENSITIVE_PIN_HARD_LOCK",
+                            f"通过网络 '{net}' 直接连接至 {p_des} 的敏感引脚 {peer.get('pin_name')}（命中 {tok}），硬锁禁止自动平替",
+                            {"net": net, "peer_designator": p_des, "peer_pin": peer.get("pin_name"), "token": tok},
+                        )
+                    if p_des in crystal_refs:
+                        mark(
+                            "BLOCKED",
+                            "CRYSTAL_LOAD_CIRCUIT_HARD_LOCK",
+                            f"通过网络 '{net}' 直接挂接晶振/振荡器 {p_des}（{peer.get('device_name', '')}），晶振负载网络硬锁禁止自动平替",
+                            {"net": net, "crystal_designator": p_des},
+                        )
+
+        # ------------------------------------------------------------------
+        # Check D: Non-Downgrade Basic Replacement Search (for extended R/C)
+        # ------------------------------------------------------------------
+        best_candidate: dict[str, Any] | None = None
+        if library == "extended":
+            if cat_entry is None:
+                mark(
+                    "NEEDS_REVIEW",
+                    "MISSING_CATALOG_PARAMS",
+                    f"扩展料号 {lcsc or '缺失'} 未命中离线库参数，无法验证不降级条件，转人工复核",
+                )
+            else:
+                cands = catalog.find_basic_rc_candidates(cat_entry, allow_package_downsize=False)
+                if cands:
+                    best_candidate = {
+                        "lcsc": cands[0]["lcsc"],
+                        "mpn": cands[0]["mpn"],
+                        "package": cands[0]["package"],
+                        "description": cands[0]["description"],
+                    }
+                else:
+                    # Check if a smaller-package Basic exists — explicitly block downsizing on HV rails or generally!
+                    mark(
+                        "BLOCKED",
+                        "NO_NON_DOWNGRADE_BASIC",
+                        f"离线基础库中无同封装（{pkg}）且不降级（阻/容值、精度、耐压、功率、温漂）的基础库平替料号",
+                        {"orig_lcsc": lcsc, "package": pkg},
+                    )
+        elif library == "unknown":
+            mark(
+                "NEEDS_REVIEW",
+                "UNKNOWN_LIBRARY_STATUS",
+                f"料号 {lcsc or '缺失'} 库归属未知，禁止推荐替换",
+            )
+        else:
+            # Already basic: keep state if it has HV MLCC or 1117 warning/block, else no swap needed.
+            if not reasons:
+                state = "ALREADY_BASIC"
+
+        item = {
+            "designator": des,
+            "lcsc": lcsc,
+            "rc_kind": rc_kind,
+            "package": pkg,
+            "value": comp.get("value") or (cat_entry.get("description") if cat_entry else ""),
+            "library": library,
+            "rail_voltage_v": max_rail_v,
+            "rail_voltage_status": "declared" if max_rail_v is not None else "unknown",
+            "state": state,
+            "recommended_replacement": best_candidate if state == "CANDIDATE" else None,
+            "whole_part_override": None,
+            "reasons": reasons,
+        }
+        items.append(item)
+        if library == "extended" and lcsc:
+            extended_groups.setdefault(lcsc, []).append(item)
+
+    # ------------------------------------------------------------------
+    # Rule 4: Whole-Part Elimination Reconciliation across same LCSC part
+    # ------------------------------------------------------------------
+    part_eliminations: list[dict[str, Any]] = []
+    for lcsc, group in sorted(extended_groups.items()):
+        refs = [g["designator"] for g in group]
+        blocked_refs = [g["designator"] for g in group if g["state"] == "BLOCKED"]
+        review_refs = [g["designator"] for g in group if g["state"] == "NEEDS_REVIEW"]
+        cand_refs = [g["designator"] for g in group if g["state"] == "CANDIDATE"]
+
+        if len(cand_refs) == len(group) and group[0].get("recommended_replacement"):
+            part_eliminations.append(
+                {
+                    "lcsc": lcsc,
+                    "designators": refs,
+                    "status": "full_elimination_safe",
+                    "saving_fen": eco_extended_fee_fen,
+                    "replacement": group[0]["recommended_replacement"],
+                    "reason": f"全板 {len(refs)} 处位号（{', '.join(refs)}）均通过安全护栏，整料号完全消除可省 {eco_extended_fee_fen / 100:.2f} 元换料费",
+                }
+            )
+        else:
+            locked = blocked_refs + review_refs
+            for g in group:
+                if g["state"] == "CANDIDATE":
+                    g["whole_part_override"] = "ZERO_SAVING_PARTIAL_ELIMINATION"
+                    g["recommended_replacement"] = None
+                    g["reasons"].append(
+                        {
+                            "state": "NEEDS_REVIEW",
+                            "code": "PARTIAL_REPLACEMENT_ZERO_SAVING",
+                            "message": (
+                                f"同扩展料号 {lcsc} 共有 {len(refs)} 处位号，其中 {', '.join(locked)} 被安全护栏拦截/待复核；"
+                                "原料号仍需保留在飞达中，替换本位号无法减少 ¥20 换料费（净收益 ¥0），故不推荐部分替换"
+                            ),
+                            "evidence": {"lcsc": lcsc, "locked_refs": locked, "all_refs": refs},
+                        }
+                    )
+            part_eliminations.append(
+                {
+                    "lcsc": lcsc,
+                    "designators": refs,
+                    "status": "partial_blocked_zero_saving" if cand_refs else "all_blocked",
+                    "saving_fen": 0,
+                    "replacement": None,
+                    "locked_designators": locked,
+                    "reason": (
+                        f"料号 {lcsc} 的位号 {', '.join(locked)} 未通过安全护栏，"
+                        f"{'其余位号部分替换无法消除原料号，换料费降幅为 ¥0，整组取消推荐' if cand_refs else '全组锁定不可替换'}"
+                    ),
+                }
+            )
+
+    blocked_count = sum(1 for i in items if i["state"] == "BLOCKED")
+    review_count = sum(1 for i in items if i["state"] == "NEEDS_REVIEW")
+    candidate_count = sum(1 for i in items if i["state"] == "CANDIDATE" and i["whole_part_override"] is None)
+
+    return {
+        "netlist_available": netlist_available,
+        "summary": {
+            "evaluated_rc_count": len(items),
+            "blocked_count": blocked_count,
+            "needs_review_count": review_count,
+            "safe_candidate_count": candidate_count,
+            "full_eliminations": sum(1 for p in part_eliminations if p["status"] == "full_elimination_safe"),
+            "partial_zero_saving_groups": sum(
+                1 for p in part_eliminations if p["status"] == "partial_blocked_zero_saving"
+            ),
+            "total_verified_saving_fen": sum(p["saving_fen"] for p in part_eliminations),
+        },
+        "items": items,
+        "part_eliminations": part_eliminations,
+    }
