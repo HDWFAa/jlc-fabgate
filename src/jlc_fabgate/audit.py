@@ -320,22 +320,52 @@ def _build_agent_actions(
                         )
                 elif cid == "DFM-05":
                     ev = f.get("evidence") or {}
+                    if code in (
+                        "DFM05_APPROX_PADS_UNVERIFIED",
+                        "DFM05_UNKNOWN_SPAN_VIAS_UNVERIFIED",
+                        "DFM05_UNVERIFIED_ARCS",
+                    ):
+                        sample_ids = (
+                            ev.get("pad_ids")
+                            or ev.get("via_ids")
+                            or [a.get("id") for a in ev.get("arcs") or [] if isinstance(a, dict) and a.get("id")]
+                        ) or []
+                        add(
+                            "DFM-CLR",
+                            "verify_unverified_geometry_drc",
+                            code,
+                            "P2_DFM_WARN",
+                            "pcb_dfm",
+                            "board",
+                            [raw_target],
+                            raw_msg,
+                            "在嘉立创 EDA 中执行原生 DRC，人工复核未覆盖的近似焊盘/未知跨度过孔/超误差界圆弧跨网间距",
+                            untrusted_data={
+                                "items": [str(x) for x in sample_ids[:10]],
+                                "requires_native_drc": True,
+                            },
+                        )
+                        continue
                     item_a = ev.get("item_a") or {}
                     item_b = ev.get("item_b") or {}
                     net_a = str(item_a.get("net") or "")
                     net_b = str(item_b.get("net") or "")
-                    id_a = str(item_a.get("id") or "")
-                    id_b = str(item_b.get("id") or "")
+                    id_a = str(item_a.get("parent_id") or item_a.get("id") or "")
+                    id_b = str(item_b.get("parent_id") or item_b.get("id") or "")
                     layer_rep = ev.get("layer_id", f.get("layer_id", "?"))
-                    ud_clr = {
+                    ud_clr: dict[str, Any] = {
                         "nets": [n for n in (net_a, net_b) if n],
                         "items": [it for it in (id_a, id_b) if it],
                         "layer_id": layer_rep,
                         "clearance_mm": ev.get("clearance_mm"),
                     }
+                    if ev.get("worst_location_mm") is not None:
+                        ud_clr["worst_location_mm"] = ev["worst_location_mm"]
                     safe_pair = f"{_safe_label(net_a, 24)} <-> {_safe_label(net_b, 24)}"
                     if sev == "fail":
                         is_short = code == "CROSS_NET_SHORT"
+                        if ev.get("segment_hit_count", 1) > 1:
+                            ud_clr["segment_hit_count"] = ev["segment_hit_count"]
                         add(
                             "DFM-CLR",
                             "fix_cross_net_short" if is_short else "increase_cross_net_clearance",
@@ -353,6 +383,13 @@ def _build_agent_actions(
                             untrusted_data=ud_clr,
                         )
                     elif sev == "warn":
+                        if "violation_pair_count" in ev:
+                            ud_clr["violation_pair_count"] = ev["violation_pair_count"]
+                        if "unique_primitive_pair_count" in ev:
+                            ud_clr["unique_primitive_pair_count"] = ev["unique_primitive_pair_count"]
+                        base_ids = ev.get("base_primitive_ids")
+                        if isinstance(base_ids, list) and base_ids:
+                            ud_clr["primitive_id_sample"] = [str(x) for x in base_ids[:10]]
                         add(
                             "DFM-CLR",
                             "review_cross_net_clearance",
@@ -806,6 +843,7 @@ def audit_board(
 
     result: dict[str, Any] = {
         **common_meta,
+        "uncovered_checks": list(pcb_dfm.get("uncovered_checks") or UNCOVERED_CHECKS),
         "exit_code": exit_code,
         "status": "needs_attention" if exit_code == EXIT_UNKNOWN else "ok",
         "readonly_sha256_before": sha_before,

@@ -27,8 +27,10 @@ from jlc_fabgate.parser import (
     MIL_TO_MM,
     POUR_ARC_MAX_SAG_MM,
     POUR_ARC_MAX_SEGMENTS,
+    _extract_pour_geometry_mm,
     _extract_poured_fill_geometry_mm,
     _sample_arc_adaptive_mil,
+    _sample_arc_adaptive_mil_info,
     _transform_pad_geometry,
 )
 from jlc_fabgate.validation import UNCOVERED_CHECKS
@@ -149,12 +151,50 @@ class TestCurvedAndVoidedPourFill(unittest.TestCase):
             self.assertLessEqual(sag_mm, POUR_ARC_MAX_SAG_MM + 1e-6)
             prev = cur
 
-        # Huge radius arc (5000 mm) must be capped at POUR_ARC_MAX_SEGMENTS to prevent DoS.
+        # Huge radius arc (5000 mm) exceeds 0.005 mm sagitta under DoS cap -> fail closed by default.
         huge_mil = 5000.0 / MIL_TO_MM
-        huge_pts = _sample_arc_adaptive_mil(huge_mil, 0.0, 0.0, huge_mil, 90.0)
+        self.assertIsNone(_sample_arc_adaptive_mil(huge_mil, 0.0, 0.0, huge_mil, 90.0))
+        huge_pts, huge_sag, huge_err, _ = _sample_arc_adaptive_mil_info(
+            huge_mil, 0.0, 0.0, huge_mil, 90.0, allow_over_sag=True
+        )
         self.assertIsNotNone(huge_pts)
         assert huge_pts is not None
         self.assertEqual(len(huge_pts), POUR_ARC_MAX_SEGMENTS)
+        self.assertGreater(huge_sag, POUR_ARC_MAX_SAG_MM)
+        self.assertEqual(huge_err, "arc_chord_error_exceeds_limit")
+
+        # G04: 359.9 deg and 359.99 deg arcs (chord 100 mil) exceed 0.005 mm chord error at 128 segs -> unknown!
+        for ang, min_sag in ((359.9, 0.43), (359.99, 4.30)):
+            with self.subTest(angle_deg=ang):
+                self.assertIsNone(_sample_arc_adaptive_mil(0.0, 0.0, 100.0, 0.0, ang))
+                pts_ov, sag_ov, err_ov, _ = _sample_arc_adaptive_mil_info(
+                    0.0, 0.0, 100.0, 0.0, ang, allow_over_sag=True
+                )
+                self.assertIsNotNone(pts_ov)
+                self.assertEqual(err_ov, "arc_chord_error_exceeds_limit")
+                self.assertGreater(sag_ov, min_sag)
+                poured_big_arc = {"pourFill": [{"fill": True, "path": [[0, 0, "ARC", ang, 10, 0, 0, 0]]}]}
+                r_big = _extract_poured_fill_geometry_mm(1, "p_big", {"pourType": "SOLID"}, poured_big_arc)
+                self.assertEqual(r_big["geometry_status"], "unknown")
+                self.assertEqual(r_big["reason"], "arc_chord_error_exceeds_limit")
+                self.assertGreater(r_big["chord_error_mm"], min_sag)
+
+        # Full-circle CIRCLE and spoke ARC exceeding segment cap must also return unknown.
+        huge_circle = {"pourFill": [{"fill": True, "path": [["CIRCLE", 0, 0, huge_mil / 10.0]]}]}
+        r_hc = _extract_poured_fill_geometry_mm(1, "p_hc", {"pourType": "SOLID"}, huge_circle)
+        self.assertEqual(r_hc["geometry_status"], "unknown")
+        self.assertEqual(r_hc["reason"], "arc_chord_error_exceeds_limit")
+        self.assertGreater(r_hc["chord_error_mm"], POUR_ARC_MAX_SAG_MM)
+
+        huge_spoke = {
+            "pourFill": [
+                {"fill": True, "path": [[0, 0, 100, 0, 100, 100, 0, 100, 0, 0]]},
+                {"fill": False, "strokeWidth": 1, "path": [[0, 0, "ARC", 359.9, 10, 0]]},
+            ]
+        }
+        r_hs = _extract_poured_fill_geometry_mm(1, "p_hs", {"pourType": "SOLID"}, huge_spoke)
+        self.assertEqual(r_hs["geometry_status"], "unknown")
+        self.assertEqual(r_hs["reason"], "arc_chord_error_exceeds_limit")
 
         # Full 360 deg / zero-chord non-zero arc must fail closed.
         self.assertIsNone(_sample_arc_adaptive_mil(0.0, 0.0, 0.0, 100.0, 360.0))
@@ -223,11 +263,140 @@ class TestCurvedAndVoidedPourFill(unittest.TestCase):
         self.assertEqual(dfm04_void["status"], "FAIL")
         self.assertEqual(dfm04_void["findings"][0]["code"], "DISCONNECTED_NET_ISLANDS")
 
-        # Pad on outer solid ring (2.0, 2.0) and pad on nested depth-2 island (12.7, 12.7) -> CONNECTED!
+        # Pad on outer solid ring (2.0, 2.0) and pad on nested depth-2 island (12.7, 12.7) WITHOUT bridge -> DISCONNECTED! (G01)
         p_island = _pad("U3.1", "GND", 12.7, 12.7, width_mm=0.5, height_mm=0.5)
         dfm_isl = check_pcb_dfm(_base_inspection(pads=[p_ring, p_island], pours_by_net={"GND": [pour]}))
         dfm04_isl = next(c for c in dfm_isl["checks"] if c["rule_id"] == "DFM-04")
-        self.assertEqual(dfm04_isl["status"], "PASS")
+        self.assertEqual(dfm04_isl["status"], "FAIL")
+        self.assertEqual(dfm04_isl["findings"][0]["code"], "DISCONNECTED_NET_ISLANDS")
+
+        # Bridging outer ring (2.0, 2.0) to nested island (12.7, 12.7) via a track restores PASS.
+        t_bridge = _track("tb", 1, 2.0, 2.0, 12.7, 12.7, 0.2)
+        dfm_br = check_pcb_dfm(_base_inspection(pads=[p_ring, p_island], tracks_by_net={"GND": [t_bridge]}, pours_by_net={"GND": [pour]}))
+        dfm04_br = next(c for c in dfm_br["checks"] if c["rule_id"] == "DFM-04")
+        self.assertEqual(dfm04_br["status"], "PASS")
+
+        # Bridging outer ring to nested island via a thermal-relief spoke also restores PASS.
+        poured_spoked = {
+            "pourFill": [
+                poured["pourFill"][0],
+                {"fill": False, "strokeWidth": 1, "path": [[10, 50, "L", 45, 50]]},
+            ]
+        }
+        pour_spoked = _extract_poured_fill_geometry_mm(1, "p_void_sp", {"pourType": "SOLID"}, poured_spoked)
+        self.assertEqual(pour_spoked["geometry_status"], "polygon")
+        dfm_sp = check_pcb_dfm(_base_inspection(pads=[p_ring, p_island], pours_by_net={"GND": [pour_spoked]}))
+        dfm04_sp = next(c for c in dfm_sp["checks"] if c["rule_id"] == "DFM-04")
+        self.assertEqual(dfm04_sp["status"], "PASS")
+
+    def test_g01_disjoint_solid_islands_fail_regardless_of_subpath_grouping(self):
+        # 0.1x units -> scale 10x -> A = (0..1000 mil = 0..25.4 mm), Z = (1100..1500 mil = 27.94..38.1 mm), gap = 2.54 mm.
+        rect_a = [0, 0, 100, 0, 100, 100, 0, 100, 0, 0]
+        rect_z = [110, 0, 150, 0, 150, 100, 110, 100, 110, 0]
+        cases = [
+            ("grouped_single_item", {"pourFill": [{"fill": True, "strokeWidth": 0, "path": [rect_a, rect_z]}]}),
+            (
+                "split_two_items",
+                {
+                    "pourFill": [
+                        {"fill": True, "strokeWidth": 0, "path": rect_a},
+                        {"fill": True, "strokeWidth": 0, "path": rect_z},
+                    ]
+                },
+            ),
+        ]
+        for label, poured in cases:
+            with self.subTest(label=label):
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td) / f"g01_{label}"
+                    (root / "pcb").mkdir(parents=True)
+                    (root / "sch" / "S1").mkdir(parents=True)
+                    idx = {
+                        "name": root.name,
+                        "profile": {
+                            "boards": {"b1": {"title": "B1", "uuid": "b1"}},
+                            "pcbs": {"p1": {"title": "PCB1", "uuid": "pcb1", "board": "b1"}},
+                            "schematics": {},
+                            "sheets": {},
+                        },
+                    }
+                    (root / f"{root.name}.eprj3").write_text(json.dumps(idx), encoding="utf-8")
+                    fp_uuid = "fp-1"
+                    # Pad centers at (2, 2) mm and (30, 12.7) mm in mil.
+                    p1x, p1y = 2.0 / MIL_TO_MM, 2.0 / MIL_TO_MM
+                    p2x, p2y = 30.0 / MIL_TO_MM, 12.7 / MIL_TO_MM
+                    pcb_lines = [
+                        _rec({"type": "DOCHEAD", "ticket": 1}, {"docType": "FOOTPRINT", "uuid": fp_uuid, "client": "c1"}),
+                        _rec({"type": "META", "ticket": 1, "id": "META"}, {"title": "TP"}),
+                        _rec(
+                            {"type": "PAD", "ticket": 1, "id": "p1"},
+                            {"num": "1", "layerId": 1, "centerX": 0, "centerY": 0, "defaultPad": {"padType": "RECT", "width": 23.622, "height": 23.622}},
+                        ),
+                        _rec({"type": "DOCHEAD", "ticket": 1}, {"docType": "PCB", "uuid": "pcb1", "client": "c1"}),
+                        _rec({"type": "CANVAS", "ticket": 1, "id": "CANVAS"}, {"unit": "mil"}),
+                        _rec({"type": "LAYER", "ticket": 1, "id": "1"}, {"layerId": 1, "layerType": "TOP", "layerName": "Top", "use": True}),
+                        _rec({"type": "LAYER", "ticket": 1, "id": "2"}, {"layerId": 2, "layerType": "BOTTOM", "layerName": "Bottom", "use": True}),
+                        _rec({"type": "POLY", "ticket": 1, "id": "ol"}, {"layerId": 11, "path": ["R", 0, 1200, 1600, 1200]}),
+                        _rec({"type": "COMPONENT", "ticket": 1, "id": "c1"}, {"layerId": 1, "x": p1x, "y": p1y, "angle": 0, "attrs": {"Designator": "TP1", "Footprint": fp_uuid}}),
+                        _rec({"type": "COMPONENT", "ticket": 1, "id": "c2"}, {"layerId": 1, "x": p2x, "y": p2y, "angle": 0, "attrs": {"Designator": "TP2", "Footprint": fp_uuid}}),
+                        _rec({"type": "PAD_NET", "ticket": 1, "id": ["PAD_NET", "c1", "1", "p1"]}, {"padNet": "TEST"}),
+                        _rec({"type": "PAD_NET", "ticket": 1, "id": ["PAD_NET", "c2", "1", "p1"]}, {"padNet": "TEST"}),
+                        _rec({"type": "POUR", "ticket": 1, "id": "pr1"}, {"layerId": 1, "netName": "TEST", "pourType": {"pourType": "SOLID"}, "path": [["R", 0, 1000, 1500, 1000]]}),
+                        _rec({"type": "POURED", "ticket": 1, "id": ["POURED", "pr1"]}, poured),
+                    ]
+                    (root / "pcb" / "PCB1.epcb2").write_text("\n".join(pcb_lines), encoding="utf-8")
+                    (root / "sch" / "S1" / "P1.esch2").write_text(
+                        _rec({"type": "DOCHEAD", "ticket": 1}, {"docType": "SCH_PAGE", "uuid": "s1", "client": "c1"}),
+                        encoding="utf-8",
+                    )
+                    res = audit_board(root)
+                    self.assertEqual(res["exit_code"], EXIT_UNKNOWN)
+                    dfm04 = next(c for c in res["pcb_dfm"]["checks"] if c["rule_id"] == "DFM-04")
+                    self.assertEqual(dfm04["status"], "FAIL")
+                    self.assertIn("DISCONNECTED_NET_ISLANDS", {f["code"] for f in dfm04["findings"]})
+
+    def test_g06_ambiguous_pour_rect_params_stroke_and_same_winding_fail_closed(self):
+        # Same-winding nested rings: even-odd punches hole, EasyEDA viewer's nonzero fills solid -> unknown!
+        same_winding = {
+            "pourFill": [
+                {
+                    "fill": True,
+                    "strokeWidth": 0,
+                    "path": [
+                        [0, 0, 100, 0, 100, 100, 0, 100, 0, 0],
+                        [20, 20, 40, 20, 40, 40, 20, 40, 20, 20],
+                    ],
+                }
+            ]
+        }
+        r_sw = _extract_poured_fill_geometry_mm(1, "p_sw", {"pourType": "SOLID"}, same_winding)
+        self.assertEqual(r_sw["geometry_status"], "unknown")
+        self.assertEqual(r_sw["reason"], "ambiguous_fill_rule_same_winding")
+
+        # Rotated or rounded R in pourFill disagrees with geom.ts -> unknown!
+        for label, r_item in (
+            ("rotated", ["R", 0, 100, 50, 50, 45]),
+            ("rounded", ["R", 0, 100, 50, 50, 0, 5]),
+            ("rot_and_round", ["R", 0, 100, 50, 50, 30, 5]),
+        ):
+            with self.subTest(label=label):
+                r_res = _extract_poured_fill_geometry_mm(
+                    1, "p_r", {"pourType": "SOLID"}, {"pourFill": [{"fill": True, "strokeWidth": 0, "path": [r_item]}]}
+                )
+                self.assertEqual(r_res["geometry_status"], "unknown")
+                self.assertEqual(r_res["reason"], "ambiguous_pour_rect_params")
+
+        # Explicit strokeWidth > 0 on a filled pourFill item widens copper in pcb.ts -> unknown!
+        r_stw = _extract_poured_fill_geometry_mm(
+            1, "p_stw", {"pourType": "SOLID"}, {"pourFill": [{"fill": True, "strokeWidth": 2, "path": [[0, 0, 10, 0, 10, 10, 0, 10, 0, 0]]}]}
+        )
+        self.assertEqual(r_stw["geometry_status"], "unknown")
+        self.assertEqual(r_stw["reason"], "ambiguous_pour_fill_stroke_width")
+
+        # Rotated R in unpoured POUR.path -> unknown!
+        r_unp = _extract_pour_geometry_mm(1, {"netName": "GND", "path": ["R", 0, 100, 50, 50, 15]})
+        self.assertEqual(r_unp["geometry_status"], "unknown")
+        self.assertEqual(r_unp["reason"], "ambiguous_pour_rect_rotation")
 
     def test_thermal_relief_spokes_connect_pad_inside_void(self):
         # Outer 0..1000 mil, hole 200..400 mil (5.08..10.16 mm), spoke from hole center (300,300) to (100,300).
@@ -466,6 +635,211 @@ class TestDFM05CrossNetClearance(unittest.TestCase):
             md = render_audit_markdown(res)
             for line in md.splitlines():
                 self.assertFalse(line.lstrip().startswith("## INJECTED_HEADER"), f"Injected header: {line}")
+
+    def test_g02_adaptive_arc_trace_catches_short_and_dedups_by_parent_id(self):
+        # L1 net A semicircle from (40, 0) to (-40, 0) mm, +180 deg CCW, width 0.15 mm.
+        # Net B circular pad diameter 0.15 mm at polar (40.14 mm, pi/32) -> true clearance = -0.010 mm!
+        r_arc_mm = 40.0
+        pad_r_polar = 40.14
+        theta = math.pi / 32.0
+        px_mm = pad_r_polar * math.cos(theta)
+        py_mm = pad_r_polar * math.sin(theta)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "g02_arc_short"
+            (root / "pcb").mkdir(parents=True)
+            (root / "sch" / "S1").mkdir(parents=True)
+            idx = {
+                "name": "g02_arc_short",
+                "profile": {
+                    "boards": {"b1": {"title": "B1", "uuid": "b1"}},
+                    "pcbs": {"p1": {"title": "PCB1", "uuid": "pcb1", "board": "b1"}},
+                    "schematics": {},
+                    "sheets": {},
+                },
+            }
+            (root / "g02_arc_short.eprj3").write_text(json.dumps(idx), encoding="utf-8")
+            fp_uuid = "fp-c"
+            d_mil = 0.15 / MIL_TO_MM
+            pcb_lines = [
+                _rec({"type": "DOCHEAD", "ticket": 1}, {"docType": "FOOTPRINT", "uuid": fp_uuid, "client": "c1"}),
+                _rec({"type": "META", "ticket": 1, "id": "META"}, {"title": "PAD_C"}),
+                _rec(
+                    {"type": "PAD", "ticket": 1, "id": "p1"},
+                    {"num": "1", "layerId": 1, "centerX": 0, "centerY": 0, "defaultPad": {"padType": "ELLIPSE", "width": d_mil, "height": d_mil}},
+                ),
+                _rec({"type": "DOCHEAD", "ticket": 1}, {"docType": "PCB", "uuid": "pcb1", "client": "c1"}),
+                _rec({"type": "CANVAS", "ticket": 1, "id": "CANVAS"}, {"unit": "mil"}),
+                _rec({"type": "LAYER", "ticket": 1, "id": "1"}, {"layerId": 1, "layerType": "TOP", "layerName": "Top", "use": True}),
+                _rec({"type": "LAYER", "ticket": 1, "id": "2"}, {"layerId": 2, "layerType": "BOTTOM", "layerName": "Bottom", "use": True}),
+                _rec({"type": "POLY", "ticket": 1, "id": "ol"}, {"layerId": 11, "path": ["R", -2000, 2000, 4000, 4000]}),
+                _rec(
+                    {"type": "ARC", "ticket": 1, "id": "arcA"},
+                    {
+                        "layerId": 1,
+                        "netName": "NET_A",
+                        "startX": r_arc_mm / MIL_TO_MM,
+                        "startY": 0.0,
+                        "endX": -r_arc_mm / MIL_TO_MM,
+                        "endY": 0.0,
+                        "angle": 180.0,
+                        "width": 0.15 / MIL_TO_MM,
+                    },
+                ),
+                _rec(
+                    {"type": "COMPONENT", "ticket": 1, "id": "cB"},
+                    {
+                        "layerId": 1,
+                        "x": px_mm / MIL_TO_MM,
+                        "y": py_mm / MIL_TO_MM,
+                        "angle": 0,
+                        "attrs": {"Designator": "TP1", "Footprint": fp_uuid},
+                    },
+                ),
+                _rec({"type": "PAD_NET", "ticket": 1, "id": ["PAD_NET", "cB", "1", "p1"]}, {"padNet": "NET_B"}),
+            ]
+            (root / "pcb" / "PCB1.epcb2").write_text("\n".join(pcb_lines), encoding="utf-8")
+            (root / "sch" / "S1" / "P1.esch2").write_text(
+                _rec({"type": "DOCHEAD", "ticket": 1}, {"docType": "SCH_PAGE", "uuid": "s1", "client": "c1"}),
+                encoding="utf-8",
+            )
+            res = audit_board(root)
+            self.assertEqual(res["exit_code"], EXIT_UNKNOWN)
+            arc_segs = res["inspection"]["pcb_geometry"]["tracks_by_net"]["NET_A"]
+            self.assertGreater(len(arc_segs), 16)
+            self.assertTrue(all(s["parent_id"] == "arcA" for s in arc_segs))
+            self.assertTrue(all(s["chord_error_mm"] <= POUR_ARC_MAX_SAG_MM + 2e-5 for s in arc_segs))
+
+            dfm05 = next(c for c in res["pcb_dfm"]["checks"] if c["rule_id"] == "DFM-05")
+            self.assertEqual(dfm05["status"], "FAIL")
+            self.assertEqual(dfm05["short_count"], 1)
+            self.assertEqual(dfm05["findings"][0]["code"], "CROSS_NET_SHORT")
+            self.assertEqual(dfm05["findings"][0]["clearance_mm"], 0.0)
+            ev0 = dfm05["findings"][0]["evidence"]
+            self.assertEqual({ev0["item_a"]["parent_id"], ev0["item_b"]["parent_id"]}, {"arcA", "TP1.1"})
+
+        # Sub-sagitta overlap (-0.002 mm) must also be caught via exact sub-arc distance check!
+        pad_sub = _pad("TP2.1", "NET_B", 40.148 * math.cos(theta), 40.148 * math.sin(theta), shape="circle", width_mm=0.15, height_mm=0.15)
+        r_sub = _check_dfm_05_cross_net_clearance([pad_sub], [], {"NET_A": arc_segs}, [1, 2])
+        self.assertEqual(r_sub["status"], "FAIL")
+        self.assertEqual(r_sub["short_count"], 1)
+
+        # Rounding guard on a valid arc (arc_unverified=False, chord_error_mm=0.00501) must NOT false-positive.
+        seg_valid_guard = {**_track("arcOk#0", 1, 0.0, 0.0, 1.0, 0.0, 0.15), "parent_id": "arcOk", "chord_error_mm": 0.00501, "arc_unverified": False}
+        dfm_vg = check_pcb_dfm(_base_inspection(tracks_by_net={"NET_OK": [seg_valid_guard]}))
+        dfm05_vg = next(c for c in dfm_vg["checks"] if c["rule_id"] == "DFM-05")
+        self.assertEqual(dfm05_vg["status"], "PASS")
+        self.assertEqual(dfm05_vg["unverified_arc_count"], 0)
+
+        # Oversized / invalid ARC tracks must downgrade PASS -> WARN and populate uncovered_checks.
+        r_ua = check_pcb_dfm(
+            {
+                **_base_inspection(),
+                "pcb_geometry": {
+                    **_base_inspection()["pcb_geometry"],
+                    "unverified_arcs": [{"id": "arcHuge", "parent_id": "arcHuge", "layer_id": 1, "net": "NET_X", "reason": "arc_chord_error_exceeds_limit", "chord_error_mm": 0.45}],
+                },
+            }
+        )
+        dfm05_ua = next(c for c in r_ua["checks"] if c["rule_id"] == "DFM-05")
+        self.assertEqual(dfm05_ua["status"], "WARN")
+        self.assertIn("DFM05_UNVERIFIED_ARCS", {f["code"] for f in dfm05_ua["findings"]})
+        self.assertIn("unverified_arc_track_cross_net_clearance", r_ua["uncovered_checks"])
+
+    def test_g03_approx_pads_and_unknown_vias_never_silently_pass(self):
+        p_a = _pad("U1.1", "NET_A", 10.0, 10.0, shape="rect", width_mm=1.0, height_mm=1.0, geometry_approx="rotated_rect_bbox_conservative")
+        p_b = _pad("U2.1", "NET_B", 10.0, 10.0, shape="rect", width_mm=1.0, height_mm=1.0, geometry_approx="rotated_rect_bbox_conservative")
+        dfm = check_pcb_dfm(_base_inspection(pads=[p_a, p_b]))
+        dfm05 = next(c for c in dfm["checks"] if c["rule_id"] == "DFM-05")
+        self.assertEqual(dfm05["status"], "WARN")
+        self.assertEqual(dfm05["skipped_approx_pads"], 2)
+        f_codes = {f["code"] for f in dfm05["findings"]}
+        self.assertIn("DFM05_APPROX_PADS_UNVERIFIED", f_codes)
+        self.assertNotIn("CROSS_NET_CLEARANCE_OK", f_codes)
+        ap_f = next(f for f in dfm05["findings"] if f["code"] == "DFM05_APPROX_PADS_UNVERIFIED")
+        self.assertEqual(ap_f["evidence"]["nearby_cross_net_pair_count"], 1)
+        self.assertIn("approx_pad_cross_net_clearance", dfm["uncovered_checks"])
+        self.assertFalse(dfm["geometry_coverage_complete"])
+
+        v_unk = {"id": "v_unk", "net": "VCC", "cx_mm": 5.0, "cy_mm": 5.0, "outer_diameter_mm": 0.5, "layer_span_known": False}
+        dfm_v = check_pcb_dfm(_base_inspection(vias=[v_unk]))
+        dfm05_v = next(c for c in dfm_v["checks"] if c["rule_id"] == "DFM-05")
+        self.assertEqual(dfm05_v["status"], "WARN")
+        self.assertIn("DFM05_UNKNOWN_SPAN_VIAS_UNVERIFIED", {f["code"] for f in dfm05_v["findings"]})
+        self.assertIn("unknown_span_via_cross_net_clearance", dfm_v["uncovered_checks"])
+
+    def test_g05_min_clearance_scope_disclosed_as_candidate_radius(self):
+        # Four 0.6 mm square pads: true min clearance is 0.13 mm ((1,1) vs (1.73,1)), outside 0.127 mm radius.
+        pads = [
+            _pad("U1.1", "N1", 1.0, 1.0),
+            _pad("U2.1", "N2", 1.73, 1.0),
+            _pad("U3.1", "N3", 5.0, 5.0),
+            _pad("U4.1", "N4", 5.71, 5.71),
+        ]
+        res = _check_dfm_05_cross_net_clearance(pads, [], {}, [1, 2])
+        self.assertEqual(res["status"], "PASS")
+        self.assertEqual(res["min_clearance_scope"], "within_candidate_search_radius")
+        self.assertEqual(res["min_checked_clearance_mm"], res["min_clearance_mm"])
+        self.assertEqual(res["candidate_search_radius_mm"], CROSS_NET_CLEARANCE_WARN_MM)
+        self.assertEqual(res["findings"][0]["evidence"]["min_clearance_scope"], "within_candidate_search_radius")
+
+    def test_g07_connected_net_with_unknown_pour_reports_incomplete_coverage(self):
+        p1 = _pad("R1.1", "VCC", 10.0, 10.0)
+        p2 = _pad("R2.1", "VCC", 20.0, 10.0)
+        unk_pour = {"pour_id": "pr_unk", "layer_id": 1, "geometry_status": "unknown", "reason": "unsupported_pour_opcode", "polygons_mm": []}
+        bridge = {"VCC": [_track("t1", 1, 10.0, 10.0, 20.0, 10.0, 0.3)]}
+        dfm = check_pcb_dfm(_base_inspection(pads=[p1, p2], tracks_by_net=bridge, pours_by_net={"VCC": [unk_pour]}))
+        dfm04 = next(c for c in dfm["checks"] if c["rule_id"] == "DFM-04")
+        self.assertEqual(dfm04["status"], "PASS")
+        self.assertFalse(dfm04["geometry_coverage_complete"])
+        self.assertEqual(dfm04["unverified_geometry"]["unknown_pour_count"], 1)
+        self.assertEqual(dfm04["unverified_geometry"]["items"][0]["id"], "pr_unk")
+        self.assertIn("unknown_pour_geometry_connectivity", dfm["uncovered_checks"])
+        self.assertFalse(dfm["geometry_coverage_complete"])
+        self.assertIn("DFM04_UNVERIFIED_GEOMETRY_NOTE", {f["code"] for f in dfm04["findings"]})
+
+    def test_g08_gjk_boundary_0_001_mm_classifies_as_short_without_jitter(self):
+        obb = _pad("U1.1", "NET_A", 0.0, 0.0, shape="rect", width_mm=2.0, height_mm=1.0, rot_deg=140.435349575)
+        ell = _pad("U2.1", "NET_B", 0.489082041, -1.919804273, shape="ellipse", width_mm=2.0, height_mm=1.0, rot_deg=288.872768936)
+        r_oe = _check_dfm_05_cross_net_clearance([obb, ell], [], {}, [1, 2])
+        self.assertEqual(r_oe["status"], "FAIL")
+        self.assertEqual(r_oe["short_count"], 1)
+        self.assertEqual(r_oe["clearance_fail_count"], 0)
+        self.assertEqual(r_oe["findings"][0]["code"], "CROSS_NET_SHORT")
+        self.assertEqual(r_oe["findings"][0]["clearance_mm"], 0.001)
+
+        # Two ellipses separated by exactly 0.001 mm at arbitrary angle.
+        ang = 37.0
+        rad = math.radians(ang)
+        dist_c = 1.0 + 0.001  # along minor axis (b = 0.5 mm each)
+        e1 = _pad("E1.1", "NET_A", 0.0, 0.0, shape="ellipse", width_mm=2.0, height_mm=1.0, rot_deg=ang)
+        e2 = _pad("E2.1", "NET_B", -dist_c * math.sin(rad), dist_c * math.cos(rad), shape="ellipse", width_mm=2.0, height_mm=1.0, rot_deg=ang)
+        r_ee = _check_dfm_05_cross_net_clearance([e1, e2], [], {}, [1, 2])
+        self.assertEqual(r_ee["status"], "FAIL")
+        self.assertEqual(r_ee["short_count"], 1)
+        self.assertEqual(r_ee["clearance_fail_count"], 0)
+
+    def test_i02_warn_aggregation_by_layer_net_pair_and_severity(self):
+        # 10 segmented tracks of NET_A running closely alongside NET_B on L2 -> 1 grouped WARN finding.
+        segs_a = [{**_track(f"arcA#{k}", 2, float(k), 5.0, float(k) + 1.0, 5.0, 0.2), "parent_id": "arcA"} for k in range(10)]
+        segs_b = [{**_track(f"arcB#{k}", 2, float(k), 5.30, float(k) + 1.0, 5.30, 0.2), "parent_id": "arcB"} for k in range(10)]
+        # Make segment 5 slightly tighter (0.095 mm vs 0.100 mm).
+        segs_b[5]["y1_mm"] = 5.295
+        segs_b[5]["y2_mm"] = 5.295
+        dfm = check_pcb_dfm(_base_inspection(tracks_by_net={"NET_A": segs_a, "NET_B": segs_b}))
+        dfm05 = next(c for c in dfm["checks"] if c["rule_id"] == "DFM-05")
+        self.assertEqual(dfm05["status"], "WARN")
+        self.assertEqual(dfm05["grouped_warn_count"], 1)
+        self.assertEqual(dfm05["clearance_warn_count"], 1)
+        self.assertGreater(dfm05["raw_warn_pair_count"], 10)
+        self.assertEqual(dfm["summary"]["grouped_warn_count"], 1)
+        self.assertEqual(dfm["summary"]["raw_warn_pair_count"], dfm05["raw_warn_pair_count"])
+        f = dfm05["findings"][0]
+        self.assertEqual(f["code"], "CROSS_NET_CLEARANCE_WARN")
+        self.assertAlmostEqual(f["clearance_mm"], 0.095, delta=1e-4)
+        self.assertEqual(f["evidence"]["violation_pair_count"], dfm05["raw_warn_pair_count"])
+        self.assertEqual(f["evidence"]["unique_primitive_pair_count"], 1)
+        self.assertIn("worst_location_mm", f["evidence"])
+        self.assertEqual(f["evidence"]["base_primitive_ids"], ["arcA", "arcB"])
 
 
 if __name__ == "__main__":

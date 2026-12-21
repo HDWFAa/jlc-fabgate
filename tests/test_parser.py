@@ -535,8 +535,8 @@ class ParserTest(unittest.TestCase):
         self.assertEqual(r_st["geometry_status"], "unknown")
         self.assertEqual(r_st["reason"], "empty_or_stroke_only_pour_fill")
 
-        # 4) Multi-subpath (outer + anti-pad hole) POURED -> even-odd region with hole_count=1; legacy polygons_mm stays empty.
-        poured_multi = {"pourFill": [{"fill": True, "path": [[0, 0, 100, 0, 100, 100, 0, 100, 0, 0], [20, 20, 40, 20, 40, 40, 20, 40, 20, 20]]}]}
+        # 4) Multi-subpath (outer CCW + opposite-winding CW anti-pad hole) POURED -> even-odd region with hole_count=1; legacy polygons_mm stays empty.
+        poured_multi = {"pourFill": [{"fill": True, "path": [[0, 0, 100, 0, 100, 100, 0, 100, 0, 0], [20, 20, 20, 40, 40, 40, 40, 20, 20, 20]]}]}
         r_mu = _extract_poured_fill_geometry_mm(1, "p1", pour_data, poured_multi)
         self.assertEqual(r_mu["geometry_status"], "polygon")
         self.assertEqual(r_mu["fill_rule"], "even_odd")

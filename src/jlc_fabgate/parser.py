@@ -34,6 +34,7 @@ LAYER_PHYS_UNIT_TO_MM = {"mm": 1.0, "mil": MIL_TO_MM, "0.1mm": 0.1, "inch": 25.4
 THROUGH_VIA_TYPES = {"", "NORMAL", "THROUGH", "SUTURE"}
 POUR_ARC_MAX_SAG_MM = 0.005
 POUR_ARC_MAX_SEGMENTS = 128
+TRACK_ARC_MAX_SEGMENTS = 256
 POUR_CLOSURE_TOL_MIL = 1e-3
 NON_BOM_KEYWORDS = ("QRCODE", "QR_CODE", "二维码", "LOGO", "FIDUCIAL", "MARK", "FRAME", "TITLEBLOCK", "图框")
 THT_PACKAGE_HINTS = ("插件", "直插", "HDR", "PZ2.54", "PH2.0", "XH2.54", "DIP", "THT", "THROUGH", "AXIAL", "RADIAL", "TO-220", "TO-92")
@@ -524,7 +525,7 @@ def _scale_path_item(item: list[Any], scale: float) -> list[Any] | None:
 
 
 def _sample_arc_points(
-    sx: float, sy: float, ex: float, ey: float, angle_deg: float, steps: int = 16
+    sx: float, sy: float, ex: float, ey: float, angle_deg: float, steps: int | None = None
 ) -> list[tuple[float, float]]:
     """Sample points along a circular arc defined by start, end, and sweep angle (degrees)."""
     dx, dy = ex - sx, ey - sy
@@ -537,6 +538,9 @@ def _sample_arc_points(
     if abs(sin_half) < 1e-9:
         return [(sx, sy), (ex, ey)]
     radius = abs(chord / (2.0 * sin_half))
+    if steps is None:
+        steps, _, _ = _compute_arc_segs_and_sag_mm(radius, rad, max_segs=TRACK_ARC_MAX_SEGMENTS)
+    steps = max(1, int(steps))
     midx, midy = (sx + ex) / 2.0, (sy + ey) / 2.0
     d_center = chord / (2.0 * math.tan(half))
     # Perpendicular to chord
@@ -708,37 +712,50 @@ def _extract_outline_segments_mm(active_recs: list[dict[str, Any]]) -> list[dict
     return out
 
 
-def _polygon_from_single_path_mil(path: list[Any]) -> list[tuple[float, float]] | None:
-    """Parse a simple solid closed boundary polygon in mil, or return None if ambiguous/unsupported."""
+def _polygon_from_single_path_mil_ex(path: list[Any]) -> tuple[list[tuple[float, float]] | None, str | None]:
+    """Parse a simple solid closed boundary polygon in mil, returning `(pts, error_reason)`."""
     if not path or not isinstance(path, list):
-        return None
+        return None, "unsupported_pour_path"
     head = path[0]
     if head == "R":
         if len(path) not in (5, 6, 7) or not all(_is_finite_num(v) for v in path[1:]):
-            return None
+            return None, "unsupported_pour_path"
         x, y, w, h = float(path[1]), float(path[2]), float(path[3]), float(path[4])
         if w <= 0.0 or h <= 0.0:
-            return None
+            return None, "unsupported_pour_path"
         rot = float(path[5]) if len(path) >= 6 else 0.0
         radius = float(path[6]) if len(path) >= 7 else 0.0
         if radius < 0.0:
-            return None
-        pts = _sample_rounded_rect_points(x, y, w, h, rot, radius)
+            return None, "unsupported_pour_path"
+        # Reference renderer `geom.ts:81-86` ignores R rotation; fail closed on rotated POUR rects.
+        if abs(rot) > 1e-6:
+            return None, "ambiguous_pour_rect_rotation"
+        eff_r = min(abs(radius), abs(w) / 2.0, abs(h) / 2.0)
+        if eff_r > 1e-6:
+            corner_steps, _, exceeds = _compute_arc_segs_and_sag_mm(eff_r, math.pi / 2.0)
+            if exceeds:
+                return None, "arc_chord_error_exceeds_limit"
+        else:
+            corner_steps = 1
+        pts = _sample_rounded_rect_points(x, y, w, h, rot, radius, corner_steps=corner_steps)
         if len(pts) >= 2 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) <= 1e-6:
             pts.pop()
-        return pts if _is_simple_closed_polygon(pts) else None
+        return (pts, None) if _is_simple_closed_polygon(pts) else (None, "self_intersecting_or_degenerate_pour_ring")
     if head == "CIRCLE":
         if len(path) != 4 or not all(_is_finite_num(v) for v in path[1:4]):
-            return None
+            return None, "unsupported_pour_path"
         cx, cy, r = float(path[1]), float(path[2]), float(path[3])
         if r <= 1e-6:
-            return None
-        steps = 36
+            return None, "unsupported_pour_path"
+        raw_steps, _, exceeds = _compute_arc_segs_and_sag_mm(r, 2.0 * math.pi, max_segs=POUR_ARC_MAX_SEGMENTS * 2)
+        if exceeds:
+            return None, "arc_chord_error_exceeds_limit"
+        steps = max(12, raw_steps)
         pts = [
             (cx + r * math.cos(2.0 * math.pi * k / steps), cy + r * math.sin(2.0 * math.pi * k / steps))
             for k in range(steps)
         ]
-        return pts if _is_simple_closed_polygon(pts) else None
+        return (pts, None) if _is_simple_closed_polygon(pts) else (None, "self_intersecting_or_degenerate_pour_ring")
 
     # Reject vertex streams containing curves/holes/unknown opcodes, trailing garbage, unclosed
     # rings, self-intersections, or multiple flat subpaths (e.g. M...Z M...Z).
@@ -756,26 +773,26 @@ def _polygon_from_single_path_mil(path: list[Any]) -> list[tuple[float, float]] 
             up = tok.upper()
             if up == "M":
                 if saw_move or pts or saw_close:
-                    return None
+                    return None, "unsupported_pour_path"
                 saw_move = True
                 expect_coord_after_op = True
                 i += 1
                 continue
             if up in ("Z", "CLOSE"):
                 if saw_close or not pts or expect_coord_after_op:
-                    return None
+                    return None, "unsupported_pour_path"
                 saw_close = True
                 i += 1
                 continue
             if up == "L":
                 if saw_close or not pts or expect_coord_after_op:
-                    return None
+                    return None, "unsupported_pour_path"
                 expect_coord_after_op = True
                 i += 1
                 continue
-            return None
+            return None, "unsupported_pour_path"
         if saw_close:
-            return None
+            return None, "unsupported_pour_path"
         if i + 1 < n and _is_finite_num(path[i]) and _is_finite_num(path[i + 1]):
             pt = (float(path[i]), float(path[i + 1]))
             if first_pt is None:
@@ -786,16 +803,22 @@ def _polygon_from_single_path_mil(path: list[Any]) -> list[tuple[float, float]] 
                 pts.append(pt)
             i += 2
         else:
-            return None
+            return None, "unsupported_pour_path"
     if expect_coord_after_op or first_pt is None or last_pt is None:
-        return None
+        return None, "unsupported_pour_path"
     is_closed = saw_close or (math.hypot(first_pt[0] - last_pt[0], first_pt[1] - last_pt[1]) <= 1e-6)
     if not is_closed:
-        return None
+        return None, "unclosed_pour_ring"
     if len(pts) >= 2 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) <= 1e-6:
         pts.pop()
     if not _is_simple_closed_polygon(pts):
-        return None
+        return None, "self_intersecting_or_degenerate_pour_ring"
+    return pts, None
+
+
+def _polygon_from_single_path_mil(path: list[Any]) -> list[tuple[float, float]] | None:
+    """Parse a simple solid closed boundary polygon in mil, or return None if ambiguous/unsupported."""
+    pts, _ = _polygon_from_single_path_mil_ex(path)
     return pts
 
 
@@ -823,7 +846,32 @@ def _bbox_from_points_mm(pts_mil: list[tuple[float, float]]) -> dict[str, float 
     }
 
 
-def _sample_arc_adaptive_mil(
+def _compute_arc_segs_and_sag_mm(
+    radius_mil: float,
+    sweep_rad: float,
+    max_sag_mm: float = POUR_ARC_MAX_SAG_MM,
+    max_segs: int = POUR_ARC_MAX_SEGMENTS,
+) -> tuple[int, float, bool]:
+    """Return `(actual_segs, actual_sag_mm, exceeds_sag_limit)` for a circular arc under a DoS cap."""
+    abs_sweep = abs(sweep_rad)
+    if radius_mil <= 1e-9 or abs_sweep <= 1e-9:
+        return 1, 0.0, False
+    cap = max(1, int(max_segs))
+    max_sag_mil = max_sag_mm / MIL_TO_MM
+    if radius_mil <= max_sag_mil:
+        needed = max(2, math.ceil(abs_sweep / (math.pi / 4.0)))
+    else:
+        sin_q = math.sqrt(min(1.0, max_sag_mil / (2.0 * radius_mil)))
+        dtheta = 4.0 * math.asin(sin_q)
+        needed = max(1, math.ceil(abs_sweep / max(dtheta, 1e-12)))
+    actual_segs = min(needed, cap)
+    step = abs_sweep / actual_segs
+    actual_sag_mm = 2.0 * radius_mil * (math.sin(step * 0.25) ** 2) * MIL_TO_MM
+    exceeds = needed > cap and actual_sag_mm > max_sag_mm + 1e-9
+    return actual_segs, actual_sag_mm, exceeds
+
+
+def _sample_arc_adaptive_mil_info(
     sx: float,
     sy: float,
     ex: float,
@@ -831,35 +879,39 @@ def _sample_arc_adaptive_mil(
     angle_deg: float,
     max_sag_mm: float = POUR_ARC_MAX_SAG_MM,
     max_segs: int = POUR_ARC_MAX_SEGMENTS,
-) -> list[tuple[float, float]] | None:
-    """Discretize an EasyEDA Y-up circular arc (`angle_deg > 0` CCW) with bounded chord-height error.
+    *,
+    allow_over_sag: bool = False,
+) -> tuple[list[tuple[float, float]] | None, float, str | None, tuple[float, float, float, float, float] | None]:
+    """Discretize an EasyEDA Y-up circular arc (`angle_deg > 0` CCW) with exact sagitta tracking.
 
-    Returns interior sampled vertices plus exact `(ex, ey)`, or `None` for invalid/ambiguous arcs.
+    Returns `(pts_without_start | None, chord_error_mm, error_reason | None, arc_geom | None)`
+    where `arc_geom = (cx_mil, cy_mil, radius_mil, start_ang_rad, sweep_rad)`.
+    When required segment count exceeds `max_segs` and actual theoretical chord height exceeds
+    `max_sag_mm`, returns `pts=None` with `error_reason="arc_chord_error_exceeds_limit"` unless
+    `allow_over_sag=True` (in which case it returns the capped points AND still reports both the
+    true `chord_error_mm` upper bound and `error_reason="arc_chord_error_exceeds_limit"`).
     """
     if not all(math.isfinite(v) for v in (sx, sy, ex, ey, angle_deg)):
-        return None
+        return None, 0.0, "invalid_pour_arc", None
     if abs(angle_deg) >= 359.999:
-        return None
+        return None, 0.0, "invalid_pour_arc", None
     dx, dy = ex - sx, ey - sy
     chord = math.hypot(dx, dy)
     if chord < 1e-9:
-        return None if abs(angle_deg) > 1e-3 else [(ex, ey)]
+        if abs(angle_deg) > 1e-3:
+            return None, 0.0, "invalid_pour_arc", None
+        return [(ex, ey)], 0.0, None, None
     if abs(angle_deg) < 1e-6:
-        return [(ex, ey)]
+        return [(ex, ey)], 0.0, None, None
     rad = math.radians(angle_deg)
     half = rad / 2.0
     sin_half = math.sin(half)
     if abs(sin_half) < 1e-9:
-        return [(ex, ey)]
+        return [(ex, ey)], 0.0, None, None
     radius = abs(chord / (2.0 * sin_half))
-    max_sag_mil = max_sag_mm / MIL_TO_MM
-    if radius <= max_sag_mil:
-        segs = max(2, math.ceil(abs(rad) / (math.pi / 4.0)))
-    else:
-        cos_val = max(-1.0, min(1.0, 1.0 - max_sag_mil / radius))
-        dtheta = 2.0 * math.acos(cos_val)
-        segs = max(1, math.ceil(abs(rad) / max(dtheta, 1e-6)))
-    segs = min(segs, max_segs)
+    segs, actual_sag_mm, exceeds = _compute_arc_segs_and_sag_mm(radius, rad, max_sag_mm=max_sag_mm, max_segs=max_segs)
+    if exceeds and not allow_over_sag:
+        return None, actual_sag_mm, "arc_chord_error_exceeds_limit", None
     midx, midy = (sx + ex) / 2.0, (sy + ey) / 2.0
     d_center = chord / (2.0 * math.tan(half))
     nx, ny = -dy / chord, dx / chord
@@ -871,20 +923,33 @@ def _sample_arc_adaptive_mil(
         a = start_ang + rad * (k / segs)
         out.append((cx + radius * math.cos(a), cy + radius * math.sin(a)))
     out.append((ex, ey))
-    return out
+    err = "arc_chord_error_exceeds_limit" if exceeds else None
+    return out, actual_sag_mm, err, (cx, cy, radius, start_ang, rad)
+
+
+def _sample_arc_adaptive_mil(
+    sx: float,
+    sy: float,
+    ex: float,
+    ey: float,
+    angle_deg: float,
+    max_sag_mm: float = POUR_ARC_MAX_SAG_MM,
+    max_segs: int = POUR_ARC_MAX_SEGMENTS,
+) -> list[tuple[float, float]] | None:
+    """Discretize an EasyEDA Y-up circular arc (`angle_deg > 0` CCW) with bounded chord-height error.
+
+    Returns interior sampled vertices plus exact `(ex, ey)`, or `None` for invalid/ambiguous arcs
+    or arcs whose chord-height error exceeds `max_sag_mm` under the `max_segs` DoS budget.
+    """
+    pts, _, _, _ = _sample_arc_adaptive_mil_info(
+        sx, sy, ex, ey, angle_deg, max_sag_mm=max_sag_mm, max_segs=max_segs, allow_over_sag=False
+    )
+    return pts
 
 
 def _arc_step_count(radius_mil: float, sweep_rad: float, max_sag_mm: float = POUR_ARC_MAX_SAG_MM, max_segs: int = POUR_ARC_MAX_SEGMENTS) -> int:
-    if radius_mil <= 1e-9 or abs(sweep_rad) <= 1e-9:
-        return 1
-    max_sag_mil = max_sag_mm / MIL_TO_MM
-    if radius_mil <= max_sag_mil:
-        segs = max(2, math.ceil(abs(sweep_rad) / (math.pi / 4.0)))
-    else:
-        cos_val = max(-1.0, min(1.0, 1.0 - max_sag_mil / radius_mil))
-        dtheta = 2.0 * math.acos(cos_val)
-        segs = max(1, math.ceil(abs(sweep_rad) / max(dtheta, 1e-6)))
-    return min(segs, max_segs)
+    segs, _, _ = _compute_arc_segs_and_sag_mm(radius_mil, sweep_rad, max_sag_mm=max_sag_mm, max_segs=max_segs)
+    return segs
 
 
 def _split_flat_subpaths(sub: list[Any]) -> list[list[Any]] | None:
@@ -931,82 +996,209 @@ def _point_in_ring_even_odd_mil(px: float, py: float, pts: list[tuple[float, flo
     return inside
 
 
-def _classify_region_ring_roles(rings_mil: list[list[tuple[float, float]]]) -> tuple[list[str], int, int]:
-    """Classify each ring in a fill region as `'outer'` (even depth) or `'hole'` (odd depth)."""
-    k = len(rings_mil)
+def _point_near_ring_edge(px: float, py: float, pts: list[tuple[float, float]], tol: float = 1e-7) -> bool:
+    n = len(pts)
+    for i in range(n):
+        x1, y1 = pts[i]
+        x2, y2 = pts[(i + 1) % n]
+        dx, dy = x2 - x1, y2 - y1
+        denom = dx * dx + dy * dy
+        if denom <= 1e-18:
+            if math.hypot(px - x1, py - y1) <= tol:
+                return True
+            continue
+        t = ((px - x1) * dx + (py - y1) * dy) / denom
+        if t < 0.0:
+            t = 0.0
+        elif t > 1.0:
+            t = 1.0
+        if math.hypot(px - (x1 + t * dx), py - (y1 + t * dy)) <= tol:
+            return True
+    return False
+
+
+def _ring_contains_ring(
+    outer_pts: list[tuple[float, float]],
+    outer_bb: tuple[float, float, float, float],
+    inner_pts: list[tuple[float, float]],
+) -> bool:
+    """Return True if `inner_pts` lies inside `outer_pts` (skipping boundary-touching sample points)."""
+    for sx, sy in inner_pts:
+        if not (outer_bb[0] <= sx <= outer_bb[2] and outer_bb[1] <= sy <= outer_bb[3]):
+            return False
+        if _point_near_ring_edge(sx, sy, outer_pts):
+            continue
+        return _point_in_ring_even_odd_mil(sx, sy, outer_pts)
+    n = len(inner_pts)
+    for i in range(n):
+        mx = (inner_pts[i][0] + inner_pts[(i + 1) % n][0]) * 0.5
+        my = (inner_pts[i][1] + inner_pts[(i + 1) % n][1]) * 0.5
+        if not (outer_bb[0] <= mx <= outer_bb[2] and outer_bb[1] <= my <= outer_bb[3]):
+            return False
+        if _point_near_ring_edge(mx, my, outer_pts):
+            continue
+        return _point_in_ring_even_odd_mil(mx, my, outer_pts)
+    return False
+
+
+def _analyze_region_topology(rings: list[list[tuple[float, float]]]) -> dict[str, Any]:
+    """Analyze nesting topology of rings in one fill item and split solid connected components.
+
+    Each even-depth ring (0, 2, 4...) forms one independent solid copper component together with
+    its direct depth-(d+1) hole children only; nested solid islands inside holes become separate
+    components so DFM-04 never falsely bridges disconnected islands without physical copper.
+    Also detects same-winding nested parent/child pairs where `even_odd` and `nonzero` disagree.
+    """
+    k = len(rings)
+    if k == 0:
+        return {
+            "roles": [],
+            "depths": [],
+            "parents": [],
+            "components": [],
+            "island_count": 0,
+            "hole_count": 0,
+            "has_same_winding": False,
+        }
     if k == 1:
-        return ["outer"], 1, 0
+        return {
+            "roles": ["outer"],
+            "depths": [0],
+            "parents": [None],
+            "components": [{"outer_ring_index": 0, "hole_ring_indices": [], "depth": 0}],
+            "island_count": 1,
+            "hole_count": 0,
+            "has_same_winding": False,
+        }
+
     meta = []
-    for idx, pts in enumerate(rings_mil):
+    areas_signed: dict[int, float] = {}
+    for idx, pts in enumerate(rings):
         xs = [p[0] for p in pts]
         ys = [p[1] for p in pts]
-        area_abs = abs(_signed_area_2x(pts))
-        meta.append((area_abs, idx, (min(xs), min(ys), max(xs), max(ys)), pts))
+        s_area = _signed_area_2x(pts)
+        areas_signed[idx] = s_area
+        meta.append((abs(s_area), idx, (min(xs), min(ys), max(xs), max(ys)), pts))
     meta.sort(key=lambda item: item[0], reverse=True)
+
     roles = ["outer"] * k
+    depths = [0] * k
+    parents: list[int | None] = [None] * k
     islands = 0
     holes = 0
-    for pos, (area_abs, idx, bb, pts) in enumerate(meta):
-        sx, sy = pts[0]
-        depth = 0
+    has_same_winding = False
+
+    for pos, (area_abs, idx, _bb, pts) in enumerate(meta):
+        enclosing: list[int] = []
         for p_pos in range(pos):
-            p_area, _, p_bb, p_pts = meta[p_pos]
+            p_area, p_idx, p_bb, p_pts = meta[p_pos]
             if p_area <= area_abs:
                 continue
-            if not (p_bb[0] <= sx <= p_bb[2] and p_bb[1] <= sy <= p_bb[3]):
-                continue
-            if _point_in_ring_even_odd_mil(sx, sy, p_pts):
-                depth += 1
+            if _ring_contains_ring(p_pts, p_bb, pts):
+                enclosing.append(p_idx)
+        depth = len(enclosing)
+        depths[idx] = depth
+        if enclosing:
+            # `meta` is sorted descending by area, so the last enclosing ring is the immediate parent.
+            parent_idx = enclosing[-1]
+            parents[idx] = parent_idx
+            sa_child = areas_signed[idx]
+            sa_parent = areas_signed[parent_idx]
+            if abs(sa_child) > 1e-6 and abs(sa_parent) > 1e-6 and (sa_child * sa_parent) > 0.0:
+                has_same_winding = True
         if depth % 2 == 0:
             roles[idx] = "outer"
             islands += 1
         else:
             roles[idx] = "hole"
             holes += 1
-    return roles, islands, holes
+
+    hole_children: dict[int, list[int]] = {}
+    for idx in range(k):
+        p = parents[idx]
+        if roles[idx] == "hole" and p is not None:
+            hole_children.setdefault(p, []).append(idx)
+
+    components: list[dict[str, Any]] = []
+    for idx in range(k):
+        if roles[idx] == "outer":
+            components.append(
+                {
+                    "outer_ring_index": idx,
+                    "hole_ring_indices": sorted(hole_children.get(idx, [])),
+                    "depth": depths[idx],
+                }
+            )
+
+    return {
+        "roles": roles,
+        "depths": depths,
+        "parents": parents,
+        "components": components,
+        "island_count": islands,
+        "hole_count": holes,
+        "has_same_winding": has_same_winding,
+    }
 
 
-def _parse_pour_fill_ring_mil(path: list[Any]) -> tuple[list[tuple[float, float]] | None, str | None]:
-    """Parse one `POURED.pourFill` ring (already scaled 10x to mil) with adaptive arc discretization."""
+def _classify_region_ring_roles(rings_mil: list[list[tuple[float, float]]]) -> tuple[list[str], int, int]:
+    """Classify each ring in a fill region as `'outer'` (even depth) or `'hole'` (odd depth)."""
+    topo = _analyze_region_topology(rings_mil)
+    return topo["roles"], topo["island_count"], topo["hole_count"]
+
+
+def _parse_pour_fill_ring_mil(path: list[Any]) -> tuple[list[tuple[float, float]] | None, str | None, float]:
+    """Parse one `POURED.pourFill` ring (already scaled 10x to mil) with bounded chord error.
+
+    Returns `(pts_mil | None, error_reason | None, max_chord_error_mm)`.
+    """
     if not path or not isinstance(path, list):
-        return None, "malformed_pour_subpath"
+        return None, "malformed_pour_subpath", 0.0
     head = path[0]
     if head == "R":
         if len(path) not in (5, 6, 7) or not all(_is_finite_num(v) for v in path[1:]):
-            return None, "unsupported_poured_fill_path"
+            return None, "unsupported_poured_fill_path", 0.0
         x, y, w, h = float(path[1]), float(path[2]), float(path[3]), float(path[4])
         if w <= 0.0 or h <= 0.0:
-            return None, "unsupported_poured_fill_path"
+            return None, "unsupported_poured_fill_path", 0.0
         rot = float(path[5]) if len(path) >= 6 else 0.0
         radius = float(path[6]) if len(path) >= 7 else 0.0
         if radius < 0.0:
-            return None, "unsupported_poured_fill_path"
-        eff_r = min(abs(radius), abs(w) / 2.0, abs(h) / 2.0)
-        corner_steps = _arc_step_count(eff_r, math.pi / 2.0) if eff_r > 1e-6 else 1
-        pts = _sample_rounded_rect_points(x, y, w, h, rot, radius, corner_steps=corner_steps)
+            return None, "unsupported_poured_fill_path", 0.0
+        # Reference renderer `geom.ts:30,81-86` does not scale item[6] and ignores rot/radius on R.
+        if abs(rot) > 1e-6 or abs(radius) > 1e-6:
+            return None, "ambiguous_pour_rect_params", 0.0
+        pts = _sample_rounded_rect_points(x, y, w, h, 0.0, 0.0, corner_steps=1)
         if len(pts) >= 2 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) <= 1e-6:
             pts.pop()
         if not _is_simple_closed_polygon(pts):
-            return None, "self_intersecting_or_degenerate_pour_ring"
-        return pts, None
+            return None, "self_intersecting_or_degenerate_pour_ring", 0.0
+        return pts, None, 0.0
     if head == "CIRCLE":
         if len(path) != 4 or not all(_is_finite_num(v) for v in path[1:4]):
-            return None, "unsupported_poured_fill_path"
+            return None, "unsupported_poured_fill_path", 0.0
         cx, cy, r = float(path[1]), float(path[2]), float(path[3])
         if r <= 1e-6:
-            return None, "unsupported_poured_fill_path"
-        steps = max(12, _arc_step_count(r, 2.0 * math.pi, max_segs=POUR_ARC_MAX_SEGMENTS * 2))
+            return None, "unsupported_poured_fill_path", 0.0
+        raw_steps, sag_mm, exceeds = _compute_arc_segs_and_sag_mm(
+            r, 2.0 * math.pi, max_segs=POUR_ARC_MAX_SEGMENTS * 2
+        )
+        if exceeds:
+            return None, "arc_chord_error_exceeds_limit", sag_mm
+        steps = max(12, raw_steps)
+        actual_sag_mm = 2.0 * r * (math.sin((2.0 * math.pi / steps) * 0.25) ** 2) * MIL_TO_MM
         pts = [
             (cx + r * math.cos(2.0 * math.pi * k / steps), cy + r * math.sin(2.0 * math.pi * k / steps))
             for k in range(steps)
         ]
         if not _is_simple_closed_polygon(pts):
-            return None, "self_intersecting_or_degenerate_pour_ring"
-        return pts, None
+            return None, "self_intersecting_or_degenerate_pour_ring", actual_sag_mm
+        return pts, None, actual_sag_mm
 
     raw_pts: list[tuple[float, float]] = []
     first_pt: tuple[float, float] | None = None
     last_pt: tuple[float, float] | None = None
+    max_sag_mm = 0.0
     i = 0
     n = len(path)
     mode = "L"
@@ -1019,7 +1211,7 @@ def _parse_pour_fill_ring_mil(path: list[Any]) -> tuple[list[tuple[float, float]
             up = tok.upper()
             if up == "M":
                 if saw_move or raw_pts or saw_close:
-                    return None, "unsupported_poured_fill_path"
+                    return None, "unsupported_poured_fill_path", max_sag_mm
                 saw_move = True
                 expect_coord = True
                 mode = "L"
@@ -1027,34 +1219,38 @@ def _parse_pour_fill_ring_mil(path: list[Any]) -> tuple[list[tuple[float, float]
                 continue
             if up in ("Z", "CLOSE"):
                 if saw_close or not raw_pts or expect_coord:
-                    return None, "unsupported_poured_fill_path"
+                    return None, "unsupported_poured_fill_path", max_sag_mm
                 saw_close = True
                 i += 1
                 continue
             if up == "L":
                 if saw_close or not raw_pts or expect_coord:
-                    return None, "unsupported_poured_fill_path"
+                    return None, "unsupported_poured_fill_path", max_sag_mm
                 mode = "L"
                 expect_coord = True
                 i += 1
                 continue
             if up in ("ARC", "CARC"):
                 if saw_close or not raw_pts or expect_coord:
-                    return None, "invalid_pour_arc"
+                    return None, "invalid_pour_arc", max_sag_mm
                 mode = up
                 expect_coord = True
                 i += 1
                 continue
-            return None, "unsupported_pour_opcode"
+            return None, "unsupported_pour_opcode", max_sag_mm
         if saw_close:
-            return None, "unsupported_poured_fill_path"
+            return None, "unsupported_poured_fill_path", max_sag_mm
         if mode in ("ARC", "CARC"):
             if i + 2 >= n or not all(_is_finite_num(path[j]) for j in (i, i + 1, i + 2)) or last_pt is None:
-                return None, "invalid_pour_arc"
+                return None, "invalid_pour_arc", max_sag_mm
             angle_deg, ex, ey = float(path[i]), float(path[i + 1]), float(path[i + 2])
-            arc_pts = _sample_arc_adaptive_mil(last_pt[0], last_pt[1], ex, ey, angle_deg)
+            arc_pts, arc_sag_mm, arc_err, _ = _sample_arc_adaptive_mil_info(
+                last_pt[0], last_pt[1], ex, ey, angle_deg
+            )
+            if arc_sag_mm > max_sag_mm:
+                max_sag_mm = arc_sag_mm
             if arc_pts is None:
-                return None, "invalid_pour_arc"
+                return None, arc_err or "invalid_pour_arc", max_sag_mm
             raw_pts.extend(arc_pts)
             last_pt = (ex, ey)
             expect_coord = False
@@ -1062,7 +1258,7 @@ def _parse_pour_fill_ring_mil(path: list[Any]) -> tuple[list[tuple[float, float]
             i += 3
             continue
         if i + 1 >= n or not _is_finite_num(path[i]) or not _is_finite_num(path[i + 1]):
-            return None, "unsupported_poured_fill_path"
+            return None, "unsupported_poured_fill_path", max_sag_mm
         pt = (float(path[i]), float(path[i + 1]))
         if first_pt is None:
             first_pt = pt
@@ -1072,10 +1268,10 @@ def _parse_pour_fill_ring_mil(path: list[Any]) -> tuple[list[tuple[float, float]
         i += 2
 
     if expect_coord or first_pt is None or last_pt is None:
-        return None, "unsupported_poured_fill_path"
+        return None, "unsupported_poured_fill_path", max_sag_mm
     is_closed = saw_close or (math.hypot(first_pt[0] - last_pt[0], first_pt[1] - last_pt[1]) <= POUR_CLOSURE_TOL_MIL)
     if not is_closed:
-        return None, "unclosed_pour_ring"
+        return None, "unclosed_pour_ring", max_sag_mm
 
     pts: list[tuple[float, float]] = []
     for pt in raw_pts:
@@ -1084,21 +1280,24 @@ def _parse_pour_fill_ring_mil(path: list[Any]) -> tuple[list[tuple[float, float]
     if len(pts) >= 2 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) <= 1e-6:
         pts.pop()
     if not _is_simple_closed_polygon(pts):
-        return None, "self_intersecting_or_degenerate_pour_ring"
-    return pts, None
+        return None, "self_intersecting_or_degenerate_pour_ring", max_sag_mm
+    return pts, None, max_sag_mm
 
 
-def _parse_pour_stroke_segments_mil(path: list[Any]) -> tuple[list[tuple[float, float, float, float]] | None, bool]:
+def _parse_pour_stroke_segments_mil(
+    path: list[Any],
+) -> tuple[list[tuple[float, float, float, float]] | None, bool, str | None, float]:
     """Parse one `POURED.pourFill` stroke-only (`fill: false`) path already scaled 10x to mil.
 
     Supports open/closed `M`/`L`/`ARC`/`CARC`/`Z` strokes (e.g. thermal relief spokes and border wrap).
-    Returns `(segments_mil, has_arc)`, or `(None, has_arc)` on malformed/unsupported tokens.
+    Returns `(segments_mil, has_arc, error_reason | None, max_chord_error_mm)`.
     """
     if not path or not isinstance(path, list):
-        return None, False
+        return None, False, "unsupported_pour_stroke_path", 0.0
     segs: list[tuple[float, float, float, float]] = []
     first_pt: tuple[float, float] | None = None
     last_pt: tuple[float, float] | None = None
+    max_sag_mm = 0.0
     i = 0
     n = len(path)
     mode = "L"
@@ -1112,7 +1311,7 @@ def _parse_pour_stroke_segments_mil(path: list[Any]) -> tuple[list[tuple[float, 
             up = tok.upper()
             if up == "M":
                 if saw_move or last_pt is not None or saw_close:
-                    return None, has_arc
+                    return None, has_arc, "unsupported_pour_stroke_path", max_sag_mm
                 saw_move = True
                 expect_coord = True
                 mode = "L"
@@ -1120,14 +1319,14 @@ def _parse_pour_stroke_segments_mil(path: list[Any]) -> tuple[list[tuple[float, 
                 continue
             if up == "L":
                 if saw_close or last_pt is None or expect_coord:
-                    return None, has_arc
+                    return None, has_arc, "unsupported_pour_stroke_path", max_sag_mm
                 mode = "L"
                 expect_coord = True
                 i += 1
                 continue
             if up in ("ARC", "CARC"):
                 if saw_close or last_pt is None or expect_coord:
-                    return None, has_arc
+                    return None, has_arc, "invalid_pour_arc", max_sag_mm
                 has_arc = True
                 mode = up
                 expect_coord = True
@@ -1135,23 +1334,27 @@ def _parse_pour_stroke_segments_mil(path: list[Any]) -> tuple[list[tuple[float, 
                 continue
             if up in ("Z", "CLOSE"):
                 if saw_close or first_pt is None or last_pt is None or expect_coord:
-                    return None, has_arc
+                    return None, has_arc, "unsupported_pour_stroke_path", max_sag_mm
                 if math.hypot(first_pt[0] - last_pt[0], first_pt[1] - last_pt[1]) > 1e-6:
                     segs.append((last_pt[0], last_pt[1], first_pt[0], first_pt[1]))
                 last_pt = first_pt
                 saw_close = True
                 i += 1
                 continue
-            return None, has_arc
+            return None, has_arc, "unsupported_pour_opcode", max_sag_mm
         if saw_close:
-            return None, has_arc
+            return None, has_arc, "unsupported_pour_stroke_path", max_sag_mm
         if mode in ("ARC", "CARC"):
             if i + 2 >= n or not all(_is_finite_num(path[j]) for j in (i, i + 1, i + 2)) or last_pt is None:
-                return None, has_arc
+                return None, has_arc, "invalid_pour_arc", max_sag_mm
             angle_deg, ex, ey = float(path[i]), float(path[i + 1]), float(path[i + 2])
-            arc_pts = _sample_arc_adaptive_mil(last_pt[0], last_pt[1], ex, ey, angle_deg)
+            arc_pts, arc_sag_mm, arc_err, _ = _sample_arc_adaptive_mil_info(
+                last_pt[0], last_pt[1], ex, ey, angle_deg
+            )
+            if arc_sag_mm > max_sag_mm:
+                max_sag_mm = arc_sag_mm
             if arc_pts is None:
-                return None, has_arc
+                return None, has_arc, arc_err or "invalid_pour_arc", max_sag_mm
             prev = last_pt
             for nxt in arc_pts:
                 if math.hypot(nxt[0] - prev[0], nxt[1] - prev[1]) > 1e-6:
@@ -1163,7 +1366,7 @@ def _parse_pour_stroke_segments_mil(path: list[Any]) -> tuple[list[tuple[float, 
             i += 3
             continue
         if i + 1 >= n or not _is_finite_num(path[i]) or not _is_finite_num(path[i + 1]):
-            return None, has_arc
+            return None, has_arc, "unsupported_pour_stroke_path", max_sag_mm
         pt = (float(path[i]), float(path[i + 1]))
         if first_pt is None:
             first_pt = pt
@@ -1173,8 +1376,8 @@ def _parse_pour_stroke_segments_mil(path: list[Any]) -> tuple[list[tuple[float, 
         expect_coord = False
         i += 2
     if expect_coord or first_pt is None:
-        return None, has_arc
-    return segs, has_arc
+        return None, has_arc, "unsupported_pour_stroke_path", max_sag_mm
+    return segs, has_arc, None, max_sag_mm
 
 
 def _extract_poured_fill_geometry_mm(
@@ -1192,9 +1395,15 @@ def _extract_poured_fill_geometry_mm(
     - Stroke-only entries (`fill: false`) are border-wrap strokes (包边), not solid filled polygons.
     - `ARC` / `CARC` (`angleDeg, endX, endY`, CCW positive in Y-up doc coords) are discretized with
       bounded chord-height error (`<= 0.005 mm`, capped per arc to prevent pathological DoS).
-    - Multiple `fill != false` items become independent regions; nested subpaths (`outer` + anti-pad
-      `holes` + islands-in-holes) are preserved under the even-odd fill rule without falling back
-      to `POUR.path`. Unclosed, self-intersecting, empty, or unknown-opcode fills fail closed with
+    - Multiple `fill != false` items become independent regions; within each region, nesting
+      topology decomposes every even-depth outer ring + its direct depth-(d+1) holes into a
+      separate solid copper component so disconnected islands (or nested islands inside holes)
+      never share a single Union-Find node. Opposite winding agrees between `even_odd` and
+      `easyeda-viewer`'s `nonzero` (`pcb.ts:1620`); same-winding nested rings, `R` items with
+      nonzero rotation/corner radius (`geom.ts:30,81-86`), explicit `strokeWidth > 0` on filled
+      entries (`pcb.ts:1613-1622`; note `fill` entries with `strokeWidth=0` keep polygon status
+      even when the parent pour defines border-wrap `fineness`), and arcs exceeding the
+      `POUR_ARC_MAX_SAG_MM` budget under the DoS segment cap all fail closed with
       `geometry_status="unknown"`.
     """
     pour_fill = poured_data.get("pourFill")
@@ -1212,6 +1421,7 @@ def _extract_poured_fill_geometry_mm(
             "hole_count": 0,
             "subpath_count": 0,
             "has_arc": False,
+            "chord_error_mm": 0.0,
             **_bbox_from_points_mm([]),
         }
 
@@ -1219,6 +1429,7 @@ def _extract_poured_fill_geometry_mm(
     has_bad_subpath = False
     bad_reason: str | None = None
     has_arc = False
+    max_chord_error_mm = 0.0
     all_pts_mil: list[tuple[float, float]] = []
     regions_mm: list[dict[str, Any]] = []
     stroke_segments_mm: list[dict[str, Any]] = []
@@ -1251,12 +1462,14 @@ def _extract_poured_fill_geometry_mm(
                         has_bad_subpath = True
                         bad_reason = bad_reason or "malformed_pour_subpath"
                         continue
-                    s_segs, s_arc = _parse_pour_stroke_segments_mil(s_scaled)
+                    s_segs, s_arc, s_err, s_sag_mm = _parse_pour_stroke_segments_mil(s_scaled)
                     if s_arc:
                         has_arc = True
+                    if s_sag_mm > max_chord_error_mm:
+                        max_chord_error_mm = s_sag_mm
                     if s_segs is None:
                         has_bad_subpath = True
-                        bad_reason = bad_reason or "unsupported_pour_stroke_path"
+                        bad_reason = bad_reason or s_err or "unsupported_pour_stroke_path"
                         continue
                     for sx1, sy1, sx2, sy2 in s_segs:
                         stroke_segments_mm.append(
@@ -1271,6 +1484,11 @@ def _extract_poured_fill_geometry_mm(
                             }
                         )
             continue
+        raw_fill_sw = pf.get("strokeWidth")
+        if _is_finite_num(raw_fill_sw) and float(raw_fill_sw) > 0.0 and not non_solid:
+            # Explicit strokeWidth > 0 on a filled region widens copper in `pcb.ts:1613-1622`.
+            has_bad_subpath = True
+            bad_reason = bad_reason or "ambiguous_pour_fill_stroke_width"
         raw_path = pf.get("path")
         if not isinstance(raw_path, list) or not raw_path:
             has_bad_subpath = True
@@ -1301,7 +1519,9 @@ def _extract_poured_fill_geometry_mm(
                 all_pts_mil.extend(_points_from_single_path(piece))
                 if non_solid:
                     continue
-                ring_mil, err = _parse_pour_fill_ring_mil(piece)
+                ring_mil, err, ring_sag_mm = _parse_pour_fill_ring_mil(piece)
+                if ring_sag_mm > max_chord_error_mm:
+                    max_chord_error_mm = ring_sag_mm
                 if ring_mil is None:
                     has_bad_subpath = True
                     bad_reason = bad_reason or err or "unsupported_poured_fill_path"
@@ -1309,7 +1529,14 @@ def _extract_poured_fill_geometry_mm(
                 region_rings_mil.append(ring_mil)
 
         if not non_solid and region_rings_mil:
-            roles, r_islands, r_holes = _classify_region_ring_roles(region_rings_mil)
+            topo = _analyze_region_topology(region_rings_mil)
+            if topo["has_same_winding"]:
+                has_bad_subpath = True
+                bad_reason = bad_reason or "ambiguous_fill_rule_same_winding"
+                continue
+            roles = topo["roles"]
+            r_islands = topo["island_count"]
+            r_holes = topo["hole_count"]
             total_islands += r_islands
             total_holes += r_holes
             rings_mm: list[list[list[float]]] = []
@@ -1334,6 +1561,9 @@ def _extract_poured_fill_geometry_mm(
                     "fill_rule": "even_odd",
                     "rings_mm": rings_mm,
                     "ring_roles": roles,
+                    "ring_depths": topo["depths"],
+                    "ring_parents": topo["parents"],
+                    "components": topo["components"],
                     "island_count": r_islands,
                     "hole_count": r_holes,
                     "min_x_mm": r_minx,
@@ -1353,6 +1583,7 @@ def _extract_poured_fill_geometry_mm(
         "fill_rule": "even_odd",
         "subpath_count": fill_subpaths_total,
         "has_arc": has_arc,
+        "chord_error_mm": round(max_chord_error_mm, 6),
     }
 
     if non_solid:
@@ -1485,12 +1716,12 @@ def _extract_pour_geometry_mm(layer_id: int, d: dict[str, Any], pour_id: str = "
             **bbox,
         }
 
-    poly_mil = _polygon_from_single_path_mil(sub_paths[0])
+    poly_mil, poly_err = _polygon_from_single_path_mil_ex(sub_paths[0])
     if poly_mil is None:
         return {
             **meta,
             "geometry_status": "unknown",
-            "reason": "unsupported_pour_path",
+            "reason": poly_err or "unsupported_pour_path",
             "polygons_mm": [],
             **bbox,
         }
@@ -2412,6 +2643,7 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
     via_geometries: list[dict[str, Any]] = []
     tracks_by_net: dict[str, list[dict[str, Any]]] = {}
     pours_by_net: dict[str, list[dict[str, Any]]] = {}
+    unverified_arcs: list[dict[str, Any]] = []
 
     for rec in active_recs:
         tp = rec["type"]
@@ -2457,23 +2689,81 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
             if all(_is_finite_num(d.get(k)) for k in ("startX", "startY", "endX", "endY")):
                 net_name = str(d.get("netName") or "").strip()
                 ltype = declared_copper[lid]["layer_type"]
-                if tp == "LINE":
-                    raw_t = [(float(d["startX"]), float(d["startY"]), float(d["endX"]), float(d["endY"]), "line")]
-                else:
-                    ang = float(d.get("angle", 0.0) or 0.0) if _is_finite_num(d.get("angle")) else 0.0
-                    arc_pts = _sample_arc_points(
-                        float(d["startX"]), float(d["startY"]), float(d["endX"]), float(d["endY"]), ang
-                    )
-                    raw_t = [
-                        (arc_pts[k][0], arc_pts[k][1], arc_pts[k + 1][0], arc_pts[k + 1][1], "arc")
-                        for k in range(len(arc_pts) - 1)
-                    ]
-                bucket = tracks_by_net.setdefault(net_name, [])
                 track_id = str(rec["id"])
-                for seg_idx, (x1, y1, x2, y2, kind) in enumerate(raw_t):
+                if tp == "LINE":
+                    bucket = tracks_by_net.setdefault(net_name, [])
                     bucket.append(
                         {
-                            "id": track_id if len(raw_t) == 1 else f"{track_id}#{seg_idx}",
+                            "id": track_id,
+                            "parent_id": track_id,
+                            "layer_id": lid,
+                            "layer_type": ltype,
+                            "x1_mm": round(float(d["startX"]) * MIL_TO_MM, 5),
+                            "y1_mm": round(float(d["startY"]) * MIL_TO_MM, 5),
+                            "x2_mm": round(float(d["endX"]) * MIL_TO_MM, 5),
+                            "y2_mm": round(float(d["endY"]) * MIL_TO_MM, 5),
+                            "width_mil": round(w_mil, 4),
+                            "width_mm": round(w_mil * MIL_TO_MM, 5),
+                            "kind": "line",
+                        }
+                    )
+                else:
+                    sx_mil = float(d["startX"])
+                    sy_mil = float(d["startY"])
+                    ex_mil = float(d["endX"])
+                    ey_mil = float(d["endY"])
+                    ang = float(d.get("angle", 0.0) or 0.0) if _is_finite_num(d.get("angle")) else 0.0
+                    arc_tail, chord_err_mm, arc_err_reason, arc_geom = _sample_arc_adaptive_mil_info(
+                        sx_mil,
+                        sy_mil,
+                        ex_mil,
+                        ey_mil,
+                        ang,
+                        max_sag_mm=POUR_ARC_MAX_SAG_MM,
+                        max_segs=TRACK_ARC_MAX_SEGMENTS,
+                        allow_over_sag=True,
+                    )
+                    if arc_tail is None:
+                        unverified_arcs.append(
+                            {
+                                "id": track_id,
+                                "parent_id": track_id,
+                                "layer_id": lid,
+                                "net": net_name,
+                                "reason": arc_err_reason or "invalid_arc_track",
+                                "angle_deg": ang,
+                                "chord_error_mm": None,
+                            }
+                        )
+                        continue
+                    arc_pts = [(sx_mil, sy_mil), *arc_tail]
+                    n_segs = len(arc_pts) - 1
+                    is_over_sag = arc_err_reason == "arc_chord_error_exceeds_limit"
+                    if is_over_sag:
+                        unverified_arcs.append(
+                            {
+                                "id": track_id,
+                                "parent_id": track_id,
+                                "layer_id": lid,
+                                "net": net_name,
+                                "reason": "arc_chord_error_exceeds_limit",
+                                "angle_deg": ang,
+                                "chord_error_mm": round(math.ceil(chord_err_mm * 1e6) / 1e6, 6),
+                            }
+                        )
+                    # Upper-bound rounding guard when coordinates are rounded to 5 decimals (0.00001 mm).
+                    eff_chord_err_mm = (
+                        round(math.ceil((chord_err_mm + 1.5e-5) * 1e6) / 1e6, 6)
+                        if chord_err_mm > 0.0
+                        else 0.0
+                    )
+                    bucket = tracks_by_net.setdefault(net_name, [])
+                    for seg_idx in range(n_segs):
+                        x1, y1 = arc_pts[seg_idx]
+                        x2, y2 = arc_pts[seg_idx + 1]
+                        seg_rec: dict[str, Any] = {
+                            "id": track_id if n_segs == 1 else f"{track_id}#{seg_idx}",
+                            "parent_id": track_id,
                             "layer_id": lid,
                             "layer_type": ltype,
                             "x1_mm": round(x1 * MIL_TO_MM, 5),
@@ -2482,9 +2772,22 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
                             "y2_mm": round(y2 * MIL_TO_MM, 5),
                             "width_mil": round(w_mil, 4),
                             "width_mm": round(w_mil * MIL_TO_MM, 5),
-                            "kind": kind,
+                            "kind": "arc",
+                            "chord_error_mm": eff_chord_err_mm,
+                            "arc_unverified": is_over_sag,
                         }
-                    )
+                        if arc_geom is not None and chord_err_mm > 0.0:
+                            cx_m, cy_m, r_m, a0_r, sw_r = arc_geom
+                            seg_sw = sw_r / n_segs
+                            seg_a0 = a0_r + seg_sw * seg_idx
+                            seg_rec["arc_spec"] = [
+                                round(cx_m * MIL_TO_MM, 6),
+                                round(cy_m * MIL_TO_MM, 6),
+                                round(r_m * MIL_TO_MM, 6),
+                                round(seg_a0, 9),
+                                round(seg_sw, 9),
+                            ]
+                        bucket.append(seg_rec)
         elif lid in declared_copper and tp == "POUR":
             net_name = str(d.get("netName") or "").strip()
             if not net_name:
@@ -2839,6 +3142,7 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
             "via_geometries": via_geometries,
             "tracks_by_net": tracks_by_net,
             "pours_by_net": pours_by_net,
+            "unverified_arcs": unverified_arcs,
             "copper_stack_order": copper_stack,
         },
         "untrusted_comments": untrusted_comments[:50],

@@ -19,7 +19,14 @@ import math
 import re
 from typing import Any
 
-from .parser import THROUGH_VIA_TYPES, _is_finite_num, _parse_optional_layer_id, _segments_intersect_2d
+from .parser import (
+    POUR_ARC_MAX_SAG_MM,
+    THROUGH_VIA_TYPES,
+    _analyze_region_topology,
+    _is_finite_num,
+    _parse_optional_layer_id,
+    _segments_intersect_2d,
+)
 from .validation import NATIVE_DRC_REQUIRED_NOTICE, UNCOVERED_CHECKS, validate_order_config
 
 OUTLINE_SNAP_TOL_MM = 0.05
@@ -399,8 +406,8 @@ def _gjk_min_dist_pads(pad_a: dict[str, Any], pad_b: dict[str, Any]) -> float:
         o1 = _orient(a[0], a[1], b[0], b[1], 0.0, 0.0)
         o2 = _orient(b[0], b[1], c[0], c[1], 0.0, 0.0)
         o3 = _orient(c[0], c[1], a[0], a[1], 0.0, 0.0)
-        has_neg = (o1 < -1e-12) or (o2 < -1e-12) or (o3 < -1e-12)
-        has_pos = (o1 > 1e-12) or (o2 > 1e-12) or (o3 > 1e-12)
+        has_neg = (o1 < -1e-14) or (o2 < -1e-14) or (o3 < -1e-14)
+        has_pos = (o1 > 1e-14) or (o2 > 1e-14) or (o3 > 1e-14)
         return not (has_neg and has_pos)
 
     d = (float(pad_b["cx_mm"]) - float(pad_a["cx_mm"]), float(pad_b["cy_mm"]) - float(pad_a["cy_mm"]))
@@ -409,22 +416,22 @@ def _gjk_min_dist_pads(pad_a: dict[str, Any], pad_b: dict[str, Any]) -> float:
     simplex: list[tuple[float, float]] = [support(d[0], d[1])]
     d = (-simplex[0][0], -simplex[0][1])
 
-    for _ in range(48):
+    for _ in range(128):
         dlen = math.hypot(d[0], d[1])
-        if dlen <= 1e-12:
+        if dlen <= 1e-13:
             return 0.0
-        p = support(d[0], d[1])
-        if p[0] * d[0] + p[1] * d[1] <= simplex[0][0] * d[0] + simplex[0][1] * d[1] + 1e-10:
-            # Converged: closest point to origin lies on current simplex.
-            if len(simplex) == 1:
-                return math.hypot(simplex[0][0], simplex[0][1])
-            cx, cy, _ = closest_to_origin_on_seg(simplex[0], simplex[1])
-            return math.hypot(cx, cy)
+        dn = (d[0] / dlen, d[1] / dlen)
+        p = support(dn[0], dn[1])
+        # Current closest point on simplex is c = -d (so c·dn = -dlen).
+        # Support point p gives certified duality gap (p - c)·dn = p·dn + dlen >= 0.
+        p_dot = p[0] * dn[0] + p[1] * dn[1]
+        if p_dot + dlen <= 1e-13 * (1.0 + dlen):
+            return max(0.0, dlen)
         simplex.append(p)
         if len(simplex) == 2:
             a, b = simplex[0], simplex[1]
             cx, cy, t = closest_to_origin_on_seg(a, b)
-            if math.hypot(cx, cy) <= 1e-12:
+            if math.hypot(cx, cy) <= 1e-13:
                 return 0.0
             if t <= 0.0:
                 simplex = [a]
@@ -1467,6 +1474,59 @@ def _compile_pour_region(layer_id: int, raw_rings: list[list[tuple[float, float]
     return {"layer_id": layer_id, "bbox": (min_x, min_y, max_x, max_y), "rings": rings}
 
 
+def _compile_pour_components(
+    layer_id: int,
+    raw_rings: list[list[tuple[float, float]]],
+    precomputed_components: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Split a multi-ring pour region into independent solid copper component regions.
+
+    Every even-depth outer ring (0, 2, 4...) together with only its direct depth-(d+1) hole rings
+    becomes its own compiled region and Union-Find node (prevents falsely merging disjoint islands
+    or unbridged islands-in-holes).
+    """
+    valid_rings = [r for r in raw_rings if len(r) >= 3]
+    if not valid_rings:
+        return []
+    if len(valid_rings) == 1:
+        comp = _compile_pour_region(layer_id, valid_rings)
+        return [comp] if comp is not None else []
+
+    comps_spec: list[dict[str, Any]] = []
+    if isinstance(precomputed_components, list) and precomputed_components and len(valid_rings) == len(raw_rings):
+        ok = True
+        for entry in precomputed_components:
+            if not isinstance(entry, dict) or not isinstance(entry.get("outer_ring_index"), int):
+                ok = False
+                break
+            oi = entry["outer_ring_index"]
+            his = entry.get("hole_ring_indices")
+            if not (0 <= oi < len(valid_rings)) or not isinstance(his, list) or not all(
+                isinstance(h, int) and 0 <= h < len(valid_rings) for h in his
+            ):
+                ok = False
+                break
+            comps_spec.append({"outer_ring_index": oi, "hole_ring_indices": his})
+        if not ok:
+            comps_spec = []
+
+    if not comps_spec:
+        topo = _analyze_region_topology(valid_rings)
+        comps_spec = topo["components"]
+
+    compiled_all = [_compile_ring(r) for r in valid_rings]
+    out: list[dict[str, Any]] = []
+    for entry in comps_spec:
+        indices = [entry["outer_ring_index"], *entry["hole_ring_indices"]]
+        sub_rings = [compiled_all[idx] for idx in indices]
+        min_x = min(r["bbox"][0] for r in sub_rings)
+        min_y = min(r["bbox"][1] for r in sub_rings)
+        max_x = max(r["bbox"][2] for r in sub_rings)
+        max_y = max(r["bbox"][3] for r in sub_rings)
+        out.append({"layer_id": layer_id, "bbox": (min_x, min_y, max_x, max_y), "rings": sub_rings})
+    return out
+
+
 def _point_in_region_even_odd(px: float, py: float, region: dict[str, Any]) -> bool:
     """Return True iff `(px, py)` lies strictly inside solid copper under the even-odd fill rule."""
     bb = region["bbox"]
@@ -1675,6 +1735,7 @@ def _check_dfm_04_connectivity(
     pours_by_net: dict[str, list[dict[str, Any]]],
     pad_net_pins: list[dict[str, Any]] | None = None,
     copper_stack_order: list[int] | None = None,
+    unverified_arcs: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     pads_by_net: dict[str, list[dict[str, Any]]] = {}
     for pad in pads:
@@ -1714,6 +1775,73 @@ def _check_dfm_04_connectivity(
     warn_count = 0
     routed_count = 0
 
+    # Board-wide unverified geometry ledger (G07): separates "connected via known copper"
+    # from "geometry coverage complete".
+    unverified_pour_items: list[dict[str, Any]] = []
+    unverified_via_items: list[dict[str, Any]] = []
+    unverified_arc_items: list[dict[str, Any]] = []
+    seen_unv_pours: set[tuple[str, str, int, str]] = set()
+    seen_unv_vias: set[tuple[str, str]] = set()
+    seen_unv_arcs: set[tuple[str, str]] = set()
+
+    def _record_unv_pour(net_name: str, pour: dict[str, Any]) -> None:
+        pid = str(pour.get("pour_id") or pour.get("id") or "?")
+        lid = int(pour.get("layer_id") or 0)
+        reason = str(pour.get("reason") or "unspecified_pour_geometry")
+        key = (net_name, pid, lid, reason)
+        if key in seen_unv_pours:
+            return
+        seen_unv_pours.add(key)
+        entry: dict[str, Any] = {"kind": "pour", "net": net_name, "id": pid, "layer_id": lid, "reason": reason}
+        if pour.get("chord_error_mm"):
+            entry["chord_error_mm"] = float(pour["chord_error_mm"])
+        unverified_pour_items.append(entry)
+
+    def _record_unv_via(net_name: str, via: dict[str, Any]) -> None:
+        vid = str(via.get("id") or "?")
+        key = (net_name, vid)
+        if key in seen_unv_vias:
+            return
+        seen_unv_vias.add(key)
+        unverified_via_items.append(
+            {"kind": "via", "net": net_name, "id": vid, "reason": "unknown_layer_span_or_plating"}
+        )
+
+    for arc in unverified_arcs or []:
+        if not isinstance(arc, dict):
+            continue
+        aid = str(arc.get("parent_id") or arc.get("id") or "?")
+        anet = str(arc.get("net") or "").strip()
+        key = (anet, aid)
+        if key in seen_unv_arcs:
+            continue
+        seen_unv_arcs.add(key)
+        entry = {
+            "kind": "arc",
+            "net": anet,
+            "id": aid,
+            "layer_id": int(arc.get("layer_id") or 0),
+            "reason": str(arc.get("reason") or "unverified_arc"),
+        }
+        if arc.get("chord_error_mm") is not None:
+            entry["chord_error_mm"] = float(arc["chord_error_mm"])
+        unverified_arc_items.append(entry)
+
+    # Scan orphan/non-multi-pad nets too so board-wide geometry gaps are never hidden.
+    for p_net, net_pours in pours_by_net.items():
+        if p_net in all_nets:
+            continue
+        for pour in net_pours:
+            if int(pour.get("layer_id") or 0) <= 0 or pour.get("geometry_status") != "polygon":
+                _record_unv_pour(str(p_net or ""), pour)
+    for v_net, net_vs in vias_by_net.items():
+        if v_net in all_nets:
+            continue
+        for v in net_vs:
+            ok, _ = _resolve_via_layers(v, copper_stack)
+            if not ok:
+                _record_unv_via(str(v_net or ""), v)
+
     for net in all_nets:
         geom_pads = pads_by_net.get(net, [])
         geom_pin_ids = {p["pin_id"] for p in geom_pads}
@@ -1723,6 +1851,71 @@ def _check_dfm_04_connectivity(
         tracks = tracks_by_net.get(net, [])
         net_vias = vias_by_net.get(net, [])
         pours = pours_by_net.get(net, [])
+
+        # Always partition pours & resolve via spans so board-wide unverified geometry is captured
+        # even for single-pad nets or nets with missing pad geometry.
+        known_pours: list[dict[str, Any]] = []
+        unknown_pours: list[dict[str, Any]] = []
+        pour_spoke_tracks: list[dict[str, Any]] = []
+        for pour in pours:
+            layer_id = int(pour.get("layer_id") or 0)
+            if layer_id <= 0 or pour.get("geometry_status") != "polygon":
+                unknown_pours.append(pour)
+                _record_unv_pour(net, pour)
+                continue
+            raw_regions = pour.get("regions_mm")
+            added = False
+            if isinstance(raw_regions, list) and raw_regions:
+                for raw_reg in raw_regions:
+                    if not isinstance(raw_reg, dict):
+                        continue
+                    raw_rings = raw_reg.get("rings_mm")
+                    if not isinstance(raw_rings, list) or not raw_rings:
+                        continue
+                    parsed_rings = [
+                        [(float(pt[0]), float(pt[1])) for pt in rr]
+                        for rr in raw_rings
+                        if isinstance(rr, list) and len(rr) >= 3
+                    ]
+                    pre_comps = raw_reg.get("components") if len(parsed_rings) == len(raw_rings) else None
+                    compiled_list = _compile_pour_components(layer_id, parsed_rings, precomputed_components=pre_comps)
+                    if compiled_list:
+                        known_pours.extend(compiled_list)
+                        added = True
+            else:
+                polys = pour.get("polygons_mm")
+                if isinstance(polys, list) and polys:
+                    for raw_poly in polys:
+                        if isinstance(raw_poly, list) and len(raw_poly) >= 3:
+                            poly = [(float(pt[0]), float(pt[1])) for pt in raw_poly]
+                            compiled = _compile_pour_region(layer_id, [poly])
+                            if compiled is not None:
+                                known_pours.append(compiled)
+                                added = True
+            if added:
+                raw_spokes = pour.get("stroke_segments_mm")
+                if isinstance(raw_spokes, list):
+                    for sp in raw_spokes:
+                        if isinstance(sp, dict) and all(k in sp for k in ("x1_mm", "y1_mm", "x2_mm", "y2_mm")):
+                            pour_spoke_tracks.append(
+                                {
+                                    "layer_id": int(sp.get("layer_id") or layer_id),
+                                    "x1_mm": float(sp["x1_mm"]),
+                                    "y1_mm": float(sp["y1_mm"]),
+                                    "x2_mm": float(sp["x2_mm"]),
+                                    "y2_mm": float(sp["y2_mm"]),
+                                    "width_mm": float(sp.get("width_mm") or 0.0),
+                                    "kind": "pour_spoke",
+                                }
+                            )
+            else:
+                unknown_pours.append(pour)
+                _record_unv_pour(net, pour)
+
+        via_spans: list[tuple[bool, set[int]]] = [_resolve_via_layers(v, copper_stack) for v in net_vias]
+        unknown_span_vias = [net_vias[i] for i, (ok, _) in enumerate(via_spans) if not ok]
+        for uv in unknown_span_vias:
+            _record_unv_via(net, uv)
 
         # Check physical pad geometry coverage BEFORE single-pad downgrade or routed check.
         if missing_pin_ids:
@@ -1763,67 +1956,7 @@ def _check_dfm_04_connectivity(
         if len(unique_pin_ids) < 2:
             continue
 
-        # Partition copper pours into geometrically verifiable solid regions (even-odd multi-ring)
-        # vs unknown/ambiguous pours; include thermal-relief / border-wrap stroke spokes belonging
-        # to valid live `POURED` records as copper segments on that layer.
-        known_pours: list[dict[str, Any]] = []
-        unknown_pours: list[dict[str, Any]] = []
-        pour_spoke_tracks: list[dict[str, Any]] = []
-        for pour in pours:
-            layer_id = int(pour.get("layer_id") or 0)
-            if layer_id <= 0 or pour.get("geometry_status") != "polygon":
-                unknown_pours.append(pour)
-                continue
-            raw_regions = pour.get("regions_mm")
-            added = False
-            if isinstance(raw_regions, list) and raw_regions:
-                for raw_reg in raw_regions:
-                    if not isinstance(raw_reg, dict):
-                        continue
-                    raw_rings = raw_reg.get("rings_mm")
-                    if not isinstance(raw_rings, list) or not raw_rings:
-                        continue
-                    parsed_rings = [
-                        [(float(pt[0]), float(pt[1])) for pt in rr]
-                        for rr in raw_rings
-                        if isinstance(rr, list) and len(rr) >= 3
-                    ]
-                    compiled = _compile_pour_region(layer_id, parsed_rings)
-                    if compiled is not None:
-                        known_pours.append(compiled)
-                        added = True
-            else:
-                polys = pour.get("polygons_mm")
-                if isinstance(polys, list) and polys:
-                    for raw_poly in polys:
-                        if isinstance(raw_poly, list) and len(raw_poly) >= 3:
-                            poly = [(float(pt[0]), float(pt[1])) for pt in raw_poly]
-                            compiled = _compile_pour_region(layer_id, [poly])
-                            if compiled is not None:
-                                known_pours.append(compiled)
-                                added = True
-            if added:
-                raw_spokes = pour.get("stroke_segments_mm")
-                if isinstance(raw_spokes, list):
-                    for sp in raw_spokes:
-                        if isinstance(sp, dict) and all(k in sp for k in ("x1_mm", "y1_mm", "x2_mm", "y2_mm")):
-                            pour_spoke_tracks.append(
-                                {
-                                    "layer_id": int(sp.get("layer_id") or layer_id),
-                                    "x1_mm": float(sp["x1_mm"]),
-                                    "y1_mm": float(sp["y1_mm"]),
-                                    "x2_mm": float(sp["x2_mm"]),
-                                    "y2_mm": float(sp["y2_mm"]),
-                                    "width_mm": float(sp.get("width_mm") or 0.0),
-                                    "kind": "pour_spoke",
-                                }
-                            )
-            else:
-                unknown_pours.append(pour)
-
         effective_tracks = [*tracks, *pour_spoke_tracks] if pour_spoke_tracks else tracks
-        via_spans: list[tuple[bool, set[int]]] = [_resolve_via_layers(v, copper_stack) for v in net_vias]
-        unknown_span_vias = [net_vias[i] for i, (ok, _) in enumerate(via_spans) if not ok]
         pad_layers: list[set[int]] = [_pad_copper_layers(p, copper_stack) for p in geom_pads]
 
         # Always run physical copper Union-Find BEFORE declaring UNROUTED_NET so directly
@@ -2029,14 +2162,56 @@ def _check_dfm_04_connectivity(
                 }
             )
 
+    dynamic_uncovered: list[str] = []
+    if unverified_pour_items:
+        dynamic_uncovered.append("unknown_pour_geometry_connectivity")
+    if unverified_via_items:
+        dynamic_uncovered.append("unknown_span_via_connectivity")
+    if unverified_arc_items:
+        dynamic_uncovered.append("unverified_arc_track_connectivity")
+    geometry_coverage_complete = not (unverified_pour_items or unverified_via_items or unverified_arc_items)
+    unverified_geometry = {
+        "geometry_coverage_complete": geometry_coverage_complete,
+        "unknown_pour_count": len(unverified_pour_items),
+        "unknown_via_count": len(unverified_via_items),
+        "unknown_arc_count": len(unverified_arc_items),
+        "items": [*unverified_pour_items, *unverified_via_items, *unverified_arc_items],
+    }
+
     status = "FAIL" if fail_count > 0 else "WARN" if warn_count > 0 else "PASS"
     if status == "PASS":
+        msg = (
+            f"全部 {routed_count} 条多焊盘网络已连通，无未布线或单端悬空网络"
+            if geometry_coverage_complete
+            else (
+                f"全部 {routed_count} 条多焊盘网络已通过已知铜图元连通，"
+                f"但板内仍存在未验证几何（铺铜 {len(unverified_pour_items)} / 未知跨度过孔 {len(unverified_via_items)} / "
+                f"未验证圆弧 {len(unverified_arc_items)}），几何覆盖不完整，请复核原生 DRC"
+            )
+        )
         findings.append(
             {
                 "code": "ROUTING_CONNECTIVITY_OK",
                 "severity": "info",
-                "message": f"全部 {routed_count} 条多焊盘网络已连通，无未布线或单端悬空网络",
-                "evidence": {"routed_nets": routed_count, "total_nets": len(all_nets)},
+                "message": msg,
+                "evidence": {
+                    "routed_nets": routed_count,
+                    "total_nets": len(all_nets),
+                    "geometry_coverage_complete": geometry_coverage_complete,
+                },
+            }
+        )
+    if not geometry_coverage_complete and status != "FAIL":
+        findings.append(
+            {
+                "code": "DFM04_UNVERIFIED_GEOMETRY_NOTE",
+                "severity": "info",
+                "message": (
+                    f"存在未验证几何对象（铺铜 {len(unverified_pour_items)} 处、未知跨度过孔 {len(unverified_via_items)} 个、"
+                    f"未验证圆弧 {len(unverified_arc_items)} 条），已写入 uncovered_checks；"
+                    "当前网络连通结论仅基于已验证铜图元，不代表几何覆盖完整。"
+                ),
+                "evidence": unverified_geometry,
             }
         )
 
@@ -2047,7 +2222,247 @@ def _check_dfm_04_connectivity(
         "status": status,
         "routed_net_count": routed_count,
         "total_net_count": len(all_nets),
+        "geometry_coverage_complete": geometry_coverage_complete,
+        "unverified_geometry": unverified_geometry,
+        "dynamic_uncovered_checks": dynamic_uncovered,
         "findings": findings,
+    }
+
+
+_SEG_SUFFIX_RE = re.compile(r"#\d+$")
+
+
+def _base_primitive_id(prim: dict[str, Any]) -> str:
+    pid = prim.get("parent_id")
+    if isinstance(pid, str) and pid.strip():
+        return pid.strip()
+    raw_id = str(prim.get("id") or "?")
+    if prim.get("kind") == "track":
+        return _SEG_SUFFIX_RE.sub("", raw_id)
+    return raw_id
+
+
+def _angle_in_arc(theta: float, a0: float, sweep: float) -> bool:
+    two_pi = 2.0 * math.pi
+    if sweep >= 0.0:
+        delta = (theta - a0) % two_pi
+        return delta <= sweep + 1e-11 or (two_pi - delta) <= 1e-11
+    delta = (a0 - theta) % two_pi
+    return delta <= (-sweep) + 1e-11 or (two_pi - delta) <= 1e-11
+
+
+def _point_to_arc_dist(px: float, py: float, spec: tuple[float, float, float, float, float]) -> float:
+    cx, cy, r, a0, sw = spec
+    sx, sy = cx + r * math.cos(a0), cy + r * math.sin(a0)
+    ex, ey = cx + r * math.cos(a0 + sw), cy + r * math.sin(a0 + sw)
+    best = min(math.hypot(px - sx, py - sy), math.hypot(px - ex, py - ey))
+    dx, dy = px - cx, py - cy
+    dc = math.hypot(dx, dy)
+    if dc <= 1e-15:
+        return min(best, r)
+    if _angle_in_arc(math.atan2(dy, dx), a0, sw):
+        best = min(best, abs(dc - r))
+    return best
+
+
+def _segment_to_arc_dist(
+    x1: float, y1: float, x2: float, y2: float, spec: tuple[float, float, float, float, float]
+) -> float:
+    cx, cy, r, a0, sw = spec
+    sx, sy = cx + r * math.cos(a0), cy + r * math.sin(a0)
+    ex, ey = cx + r * math.cos(a0 + sw), cy + r * math.sin(a0 + sw)
+    best = min(
+        _point_to_arc_dist(x1, y1, spec),
+        _point_to_arc_dist(x2, y2, spec),
+        _point_to_segment_dist(sx, sy, x1, y1, x2, y2),
+        _point_to_segment_dist(ex, ey, x1, y1, x2, y2),
+    )
+    dx, dy = x2 - x1, y2 - y1
+    fx, fy = x1 - cx, y1 - cy
+    aa = dx * dx + dy * dy
+    if aa > 1e-18:
+        t_c = -(fx * dx + fy * dy) / aa
+        if t_c < 0.0:
+            t_c = 0.0
+        elif t_c > 1.0:
+            t_c = 1.0
+        px, py = x1 + t_c * dx, y1 + t_c * dy
+        pdx, pdy = px - cx, py - cy
+        dc = math.hypot(pdx, pdy)
+        if dc <= 1e-15:
+            best = min(best, r)
+        elif _angle_in_arc(math.atan2(pdy, pdx), a0, sw):
+            best = min(best, abs(dc - r))
+        # Exact circle-segment intersections.
+        bb = 2.0 * (fx * dx + fy * dy)
+        cc = fx * fx + fy * fy - r * r
+        disc = bb * bb - 4.0 * aa * cc
+        if disc >= -1e-14:
+            sd = math.sqrt(max(0.0, disc))
+            for root_t in ((-bb - sd) / (2.0 * aa), (-bb + sd) / (2.0 * aa)):
+                if -1e-12 <= root_t <= 1.0 + 1e-12:
+                    tc = max(0.0, min(1.0, root_t))
+                    ix, iy = x1 + tc * dx, y1 + tc * dy
+                    if _angle_in_arc(math.atan2(iy - cy, ix - cx), a0, sw):
+                        return 0.0
+    return best
+
+
+def _arc_to_arc_dist(
+    spec_a: tuple[float, float, float, float, float],
+    spec_b: tuple[float, float, float, float, float],
+) -> float:
+    cx1, cy1, r1, a1, sw1 = spec_a
+    cx2, cy2, r2, a2, sw2 = spec_b
+    s1x, s1y = cx1 + r1 * math.cos(a1), cy1 + r1 * math.sin(a1)
+    e1x, e1y = cx1 + r1 * math.cos(a1 + sw1), cy1 + r1 * math.sin(a1 + sw1)
+    s2x, s2y = cx2 + r2 * math.cos(a2), cy2 + r2 * math.sin(a2)
+    e2x, e2y = cx2 + r2 * math.cos(a2 + sw2), cy2 + r2 * math.sin(a2 + sw2)
+    best = min(
+        _point_to_arc_dist(s1x, s1y, spec_b),
+        _point_to_arc_dist(e1x, e1y, spec_b),
+        _point_to_arc_dist(s2x, s2y, spec_a),
+        _point_to_arc_dist(e2x, e2y, spec_a),
+    )
+    dc = math.hypot(cx2 - cx1, cy2 - cy1)
+    if dc <= 1e-12:
+        # Concentric arcs: check whether any radial overlaps both angular intervals.
+        if (
+            _angle_in_arc(a1, a2, sw2)
+            or _angle_in_arc(a1 + sw1, a2, sw2)
+            or _angle_in_arc(a2, a1, sw1)
+            or _angle_in_arc(a2 + sw2, a1, sw1)
+        ):
+            best = min(best, abs(r1 - r2))
+        return best
+    ux, uy = (cx2 - cx1) / dc, (cy2 - cy1) / dc
+    ang_pos = math.atan2(uy, ux)
+    ang_neg = math.atan2(-uy, -ux)
+    for ang1 in (ang_pos, ang_neg):
+        if not _angle_in_arc(ang1, a1, sw1):
+            continue
+        p1x, p1y = cx1 + r1 * math.cos(ang1), cy1 + r1 * math.sin(ang1)
+        for ang2 in (ang_pos, ang_neg):
+            if _angle_in_arc(ang2, a2, sw2):
+                p2x, p2y = cx2 + r2 * math.cos(ang2), cy2 + r2 * math.sin(ang2)
+                best = min(best, math.hypot(p1x - p2x, p1y - p2y))
+    if abs(r1 - r2) - 1e-12 <= dc <= r1 + r2 + 1e-12:
+        a = (r1 * r1 - r2 * r2 + dc * dc) / (2.0 * dc)
+        h2 = max(0.0, r1 * r1 - a * a)
+        h = math.sqrt(h2)
+        mx, my = cx1 + a * ux, cy1 + a * uy
+        for sign in (1.0, -1.0):
+            ix, iy = mx - sign * h * uy, my + sign * h * ux
+            if _angle_in_arc(math.atan2(iy - cy1, ix - cx1), a1, sw1) and _angle_in_arc(
+                math.atan2(iy - cy2, ix - cx2), a2, sw2
+            ):
+                return 0.0
+    return best
+
+
+def _arc_to_ellipse_dist_refined(spec: tuple[float, float, float, float, float], pad: dict[str, Any]) -> float:
+    """Refine sub-arc to mathematical ellipse distance down to < 1e-6 mm chord error."""
+    cx, cy, r, a0, sw = spec
+    sx, sy = cx + r * math.cos(a0), cy + r * math.sin(a0)
+    if _point_in_pad(sx, sy, pad, tol=0.0):
+        return 0.0
+    # Compute required uniform subdivision for 1e-6 mm sagitta (bounded to 128).
+    max_sag = 1e-6
+    if r <= max_sag:
+        n = 4
+    else:
+        sin_q = math.sqrt(min(1.0, max_sag / (2.0 * r)))
+        n = max(4, min(128, math.ceil(abs(sw) / max(4.0 * math.asin(sin_q), 1e-12))))
+    best = float("inf")
+    prev_x, prev_y = sx, sy
+    for k in range(1, n + 1):
+        ang = a0 + sw * (k / n)
+        nx, ny = cx + r * math.cos(ang), cy + r * math.sin(ang)
+        d = _segment_to_ellipse_dist(prev_x, prev_y, nx, ny, pad)
+        if d < best:
+            best = d
+            if best <= 1e-12:
+                return 0.0
+        prev_x, prev_y = nx, ny
+    return best
+
+
+def _exact_subarc_clearance_mm(a: dict[str, Any], b: dict[str, Any]) -> float:
+    """Exact copper clearance (mm) when at least one primitive carries a circular `arc_spec`."""
+    spec_a = a.get("arc_spec")
+    spec_b = b.get("arc_spec")
+    if spec_a is not None and spec_b is not None:
+        return max(0.0, _arc_to_arc_dist(spec_a, spec_b) - a["r"] - b["r"])
+    arc_p, other_p, spec = (a, b, spec_a) if spec_a is not None else (b, a, spec_b)
+    os = other_p["shape"]
+    if os == "circle":
+        return max(0.0, _point_to_arc_dist(other_p["cx"], other_p["cy"], spec) - other_p["r"] - arc_p["r"])
+    if os == "capsule":
+        return max(
+            0.0,
+            _segment_to_arc_dist(other_p["x1"], other_p["y1"], other_p["x2"], other_p["y2"], spec)
+            - other_p["r"]
+            - arc_p["r"],
+        )
+    if os == "obb":
+        pad = other_p["pad"]
+        cx, cy, r, a0, _sw = spec
+        if _point_in_pad(cx + r * math.cos(a0), cy + r * math.sin(a0), pad, tol=0.0):
+            return 0.0
+        corners = _pad_corners_mm(pad)
+        best = float("inf")
+        for i in range(4):
+            p1, p2 = corners[i], corners[(i + 1) % 4]
+            d = _segment_to_arc_dist(p1[0], p1[1], p2[0], p2[1], spec)
+            if d < best:
+                best = d
+                if best <= 1e-12:
+                    return 0.0
+        return max(0.0, best - arc_p["r"])
+    return max(0.0, _arc_to_ellipse_dist_refined(spec, other_p["pad"]) - arc_p["r"])
+
+
+def _closest_point_on_seg(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> tuple[float, float, float]:
+    dx, dy = x2 - x1, y2 - y1
+    denom = dx * dx + dy * dy
+    if denom <= 1e-18:
+        return x1, y1, math.hypot(px - x1, py - y1)
+    t = ((px - x1) * dx + (py - y1) * dy) / denom
+    if t < 0.0:
+        t = 0.0
+    elif t > 1.0:
+        t = 1.0
+    qx, qy = x1 + t * dx, y1 + t * dy
+    return qx, qy, math.hypot(px - qx, py - qy)
+
+
+def _closest_points_between_prims(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
+    """Compute representative exact pinch coordinates for DFM-05 WARN/FAIL findings."""
+    sa, sb = a["shape"], b["shape"]
+    pa = (a["cx_mm"], a["cy_mm"])
+    pb = (b["cx_mm"], b["cy_mm"])
+    if sa == "circle" and sb == "circle":
+        pa, pb = (a["cx"], a["cy"]), (b["cx"], b["cy"])
+    elif sa == "circle" and sb == "capsule":
+        qx, qy, _ = _closest_point_on_seg(a["cx"], a["cy"], b["x1"], b["y1"], b["x2"], b["y2"])
+        pa, pb = (a["cx"], a["cy"]), (qx, qy)
+    elif sa == "capsule" and sb == "circle":
+        qx, qy, _ = _closest_point_on_seg(b["cx"], b["cy"], a["x1"], a["y1"], a["x2"], a["y2"])
+        pa, pb = (qx, qy), (b["cx"], b["cy"])
+    elif sa == "capsule" and sb == "capsule":
+        cands = []
+        for ex, ey in ((a["x1"], a["y1"]), (a["x2"], a["y2"])):
+            qx, qy, d = _closest_point_on_seg(ex, ey, b["x1"], b["y1"], b["x2"], b["y2"])
+            cands.append((d, (ex, ey), (qx, qy)))
+        for ex, ey in ((b["x1"], b["y1"]), (b["x2"], b["y2"])):
+            qx, qy, d = _closest_point_on_seg(ex, ey, a["x1"], a["y1"], a["x2"], a["y2"])
+            cands.append((d, (qx, qy), (ex, ey)))
+        _, pa, pb = min(cands, key=lambda item: item[0])
+    return {
+        "x_mm": round((pa[0] + pb[0]) * 0.5, 5),
+        "y_mm": round((pa[1] + pb[1]) * 0.5, 5),
+        "point_a_mm": [round(pa[0], 5), round(pa[1], 5)],
+        "point_b_mm": [round(pb[0], 5), round(pb[1], 5)],
     }
 
 
@@ -2137,10 +2552,30 @@ def _check_dfm_05_cross_net_clearance(
     copper_stack: list[int],
     *,
     cell_size_mm: float = SPATIAL_CELL_SIZE_MM,
+    unverified_arcs: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Check same-layer different-net copper shorts and minimum clearances (DFM-05)."""
     primitives: list[dict[str, Any]] = []
-    skipped_approx_pads = 0
+    approx_pads: list[dict[str, Any]] = []
+    unknown_span_vias: list[dict[str, Any]] = []
+    unverified_arc_map: dict[tuple[str, str], dict[str, Any]] = {}
+
+    for ua in unverified_arcs or []:
+        if not isinstance(ua, dict):
+            continue
+        aid = str(ua.get("parent_id") or ua.get("id") or "?")
+        anet = str(ua.get("net") or "").strip()
+        key = (anet, aid)
+        if key not in unverified_arc_map:
+            entry = {
+                "id": aid,
+                "net": anet,
+                "layer_id": int(ua.get("layer_id") or 0),
+                "reason": str(ua.get("reason") or "unverified_arc"),
+            }
+            if ua.get("chord_error_mm") is not None:
+                entry["chord_error_mm"] = float(ua["chord_error_mm"])
+            unverified_arc_map[key] = entry
 
     for pad in pads:
         net = str(pad.get("net") or "").strip()
@@ -2150,7 +2585,17 @@ def _check_dfm_05_cross_net_clearance(
         if not p_layers:
             continue
         if pad.get("geometry_approx") == "rotated_rect_bbox_conservative":
-            skipped_approx_pads += 1
+            approx_pads.append(
+                {
+                    "id": str(pad.get("pin_id") or pad.get("designator") or "?"),
+                    "net": net,
+                    "layers": frozenset(p_layers),
+                    "cx_mm": float(pad["cx_mm"]),
+                    "cy_mm": float(pad["cy_mm"]),
+                    "bbox": _pad_aabb_mm(pad),
+                    "raw_pad_type": str(pad.get("raw_pad_type") or pad.get("shape") or "UNKNOWN"),
+                }
+            )
             continue
         kind = _pad_shape_kind(pad)
         cx, cy = float(pad["cx_mm"]), float(pad["cy_mm"])
@@ -2158,11 +2603,14 @@ def _check_dfm_05_cross_net_clearance(
         base = {
             "kind": "pad",
             "id": str(pad.get("pin_id") or pad.get("designator") or "?"),
+            "parent_id": str(pad.get("pin_id") or pad.get("designator") or "?"),
             "net": net,
             "layers": frozenset(p_layers),
             "cx_mm": cx,
             "cy_mm": cy,
             "bbox": bbox,
+            "sag": 0.0,
+            "arc_spec": None,
         }
         if kind == "circle":
             primitives.append({**base, "shape": "circle", "cx": cx, "cy": cy, "r": float(pad["radius_mm"])})
@@ -2179,14 +2627,21 @@ def _check_dfm_05_cross_net_clearance(
         if not net:
             continue
         span_ok, v_layers = _resolve_via_layers(via, copper_stack)
-        if not span_ok or not v_layers:
+        if not span_ok:
+            unknown_span_vias.append(
+                {"id": str(via.get("id") or "?"), "net": net, "reason": "unknown_layer_span_or_plating"}
+            )
+            continue
+        if not v_layers:
             continue
         cx, cy = float(via["cx_mm"]), float(via["cy_mm"])
         r = max(0.0, float(via.get("outer_diameter_mm") or 0.0) / 2.0)
+        vid = f"VIA:{via.get('id', '?')}"
         primitives.append(
             {
                 "kind": "via",
-                "id": f"VIA:{via.get('id', '?')}",
+                "id": vid,
+                "parent_id": vid,
                 "net": net,
                 "layers": frozenset(v_layers),
                 "cx_mm": cx,
@@ -2196,6 +2651,8 @@ def _check_dfm_05_cross_net_clearance(
                 "cx": cx,
                 "cy": cy,
                 "r": r,
+                "sag": 0.0,
+                "arc_spec": None,
             }
         )
 
@@ -2211,10 +2668,33 @@ def _check_dfm_05_cross_net_clearance(
             x2, y2 = float(t["x2_mm"]), float(t["y2_mm"])
             hw = max(0.0, float(t.get("width_mm") or 0.0) / 2.0)
             tid = str(t.get("id") or f"{net_s}:L{lid}:T{idx}")
+            parent_id = str(t.get("parent_id") or _SEG_SUFFIX_RE.sub("", tid))
+            sag = max(0.0, float(t.get("chord_error_mm") or 0.0)) if _is_finite_num(t.get("chord_error_mm")) else 0.0
+            raw_spec = t.get("arc_spec")
+            arc_spec: tuple[float, float, float, float, float] | None = None
+            if isinstance(raw_spec, (list, tuple)) and len(raw_spec) == 5 and all(_is_finite_num(v) for v in raw_spec):
+                arc_spec = (float(raw_spec[0]), float(raw_spec[1]), float(raw_spec[2]), float(raw_spec[3]), float(raw_spec[4]))
+            arc_unv_flag = t.get("arc_unverified")
+            is_arc_unverified = (
+                arc_unv_flag is True
+                or (arc_unv_flag is False and sag > POUR_ARC_MAX_SAG_MM + 2e-5)
+                or (arc_unv_flag is None and sag > POUR_ARC_MAX_SAG_MM + 1e-6)
+            )
+            if is_arc_unverified:
+                ukey = (net_s, parent_id)
+                if ukey not in unverified_arc_map:
+                    unverified_arc_map[ukey] = {
+                        "id": parent_id,
+                        "net": net_s,
+                        "layer_id": lid,
+                        "reason": "arc_chord_error_exceeds_limit",
+                        "chord_error_mm": round(sag, 6),
+                    }
             primitives.append(
                 {
                     "kind": "track",
                     "id": tid,
+                    "parent_id": parent_id,
                     "net": net_s,
                     "layers": frozenset({lid}),
                     "cx_mm": (x1 + x2) * 0.5,
@@ -2226,22 +2706,24 @@ def _check_dfm_05_cross_net_clearance(
                     "x2": x2,
                     "y2": y2,
                     "r": hw,
+                    "sag": sag,
+                    "arc_spec": arc_spec,
                 }
             )
 
-    # Expand both primitives by half the warn threshold (+ tiny rounding guard) so any pair
-    # within `CROSS_NET_CLEARANCE_WARN_MM` is guaranteed to share at least one spatial hash cell.
-    cell_margin = CROSS_NET_CLEARANCE_WARN_MM * 0.5 + 1e-4
+    # Expand each primitive by half the warn threshold + its chord-height upper bound (+ tiny guard)
+    # so any pair whose TRUE copper distance is within `CROSS_NET_CLEARANCE_WARN_MM` shares >= 1 cell.
+    base_margin = CROSS_NET_CLEARANCE_WARN_MM * 0.5 + 1e-4
     grids_by_layer: dict[int, dict[tuple[int, int], list[int]]] = {}
     checked_pairs: set[tuple[int, int]] = set()
-    findings: list[dict[str, Any]] = []
-    short_count = 0
-    clearance_fail_count = 0
-    clearance_warn_count = 0
+    fail_by_pair: dict[tuple[Any, ...], dict[str, Any]] = {}
+    raw_warn_hits: list[dict[str, Any]] = []
+    raw_fail_pair_count = 0
     min_clearance_mm: float | None = None
 
     for i, prim_i in enumerate(primitives):
-        cells = _cells_for_primitive(prim_i, cell_margin, cell_size_mm)
+        sag_i = prim_i["sag"]
+        cells = _cells_for_primitive(prim_i, base_margin + sag_i, cell_size_mm)
         net_i = prim_i["net"]
         bb_i = prim_i["bbox"]
         for lid in prim_i["layers"]:
@@ -2257,18 +2739,31 @@ def _check_dfm_05_cross_net_clearance(
                         if prim_j["net"] == net_i:
                             continue
                         checked_pairs.add(pair)
-                        if not _aabb_overlaps(prim_j["bbox"], bb_i, tol=CROSS_NET_CLEARANCE_WARN_MM):
+                        sag_sum = prim_j["sag"] + sag_i
+                        if not _aabb_overlaps(prim_j["bbox"], bb_i, tol=CROSS_NET_CLEARANCE_WARN_MM + sag_sum):
                             continue
                         dist = _prim_copper_clearance_mm(prim_j, prim_i)
+                        # Exact circular sub-arc verification whenever chord sagitta could cross warn threshold.
+                        if (prim_j["arc_spec"] is not None or prim_i["arc_spec"] is not None) and (
+                            dist - sag_sum < CROSS_NET_CLEARANCE_WARN_MM - EPS
+                        ):
+                            dist = _exact_subarc_clearance_mm(prim_j, prim_i)
                         if min_clearance_mm is None or dist < min_clearance_mm:
                             min_clearance_mm = dist
                         if dist >= CROSS_NET_CLEARANCE_WARN_MM - EPS:
                             continue
                         shared = sorted(prim_j["layers"] & prim_i["layers"])
                         layer_rep = shared[0] if shared else lid
+                        base_a = _base_primitive_id(prim_j)
+                        base_b = _base_primitive_id(prim_i)
+                        ep_a = (prim_j["net"], base_a)
+                        ep_b = (prim_i["net"], base_b)
+                        pair_key = (layer_rep, ep_a, ep_b) if ep_a <= ep_b else (layer_rep, ep_b, ep_a)
+                        loc = _closest_points_between_prims(prim_j, prim_i)
                         item_a = {
                             "kind": prim_j["kind"],
                             "id": prim_j["id"],
+                            "parent_id": base_a,
                             "net": prim_j["net"],
                             "cx_mm": round(prim_j["cx_mm"], 5),
                             "cy_mm": round(prim_j["cy_mm"], 5),
@@ -2276,85 +2771,331 @@ def _check_dfm_05_cross_net_clearance(
                         item_b = {
                             "kind": prim_i["kind"],
                             "id": prim_i["id"],
+                            "parent_id": base_b,
                             "net": prim_i["net"],
                             "cx_mm": round(prim_i["cx_mm"], 5),
                             "cy_mm": round(prim_i["cy_mm"], 5),
                         }
                         if dist <= CROSS_NET_SHORT_TOL_MM + 1e-9:
-                            short_count += 1
+                            raw_fail_pair_count += 1
                             code = "CROSS_NET_SHORT"
-                            severity = "fail"
                             threshold = CROSS_NET_SHORT_TOL_MM
-                            msg = (
-                                f"层 L{layer_rep} 跨网短路：{item_a['kind']} {item_a['id']}（网络 {item_a['net']}）"
-                                f"与 {item_b['kind']} {item_b['id']}（网络 {item_b['net']}）"
-                                f"净铜距仅 {dist:.4f} mm（≤ {CROSS_NET_SHORT_TOL_MM:.3f} mm）"
-                            )
-                        elif dist < CROSS_NET_CLEARANCE_FAIL_MM - EPS:
-                            clearance_fail_count += 1
-                            code = "CROSS_NET_CLEARANCE_FAIL"
-                            severity = "fail"
-                            threshold = CROSS_NET_CLEARANCE_FAIL_MM
-                            msg = (
-                                f"层 L{layer_rep} 异网铜距不足：{item_a['kind']} {item_a['id']}（网络 {item_a['net']}）"
-                                f"与 {item_b['kind']} {item_b['id']}（网络 {item_b['net']}）"
-                                f"净铜距 {dist:.4f} mm（低于 {CROSS_NET_CLEARANCE_FAIL_MM:.4f} mm / 3.5 mil 红线）"
-                            )
-                        else:
-                            clearance_warn_count += 1
-                            code = "CROSS_NET_CLEARANCE_WARN"
-                            severity = "warn"
-                            threshold = CROSS_NET_CLEARANCE_WARN_MM
-                            msg = (
-                                f"层 L{layer_rep} 异网铜距偏紧：{item_a['kind']} {item_a['id']}（网络 {item_a['net']}）"
-                                f"与 {item_b['kind']} {item_b['id']}（网络 {item_b['net']}）"
-                                f"净铜距 {dist:.4f} mm（处于 3.5–5.0 mil 警戒区，建议核对制程能力与加价）"
-                            )
-                        findings.append(
-                            {
+                            rec = {
+                                "raw_dist": dist,
                                 "code": code,
-                                "severity": severity,
-                                "target": f"{item_a['net']}<->{item_b['net']}",
-                                "layer_id": layer_rep,
-                                "clearance_mm": round(dist, 5),
-                                "message": msg,
-                                "evidence": {
-                                    "layer_id": layer_rep,
-                                    "shared_layers": shared,
-                                    "clearance_mm": round(dist, 5),
-                                    "threshold_mm": threshold,
+                                "severity": "fail",
+                                "layer_rep": layer_rep,
+                                "shared": shared,
+                                "threshold": threshold,
+                                "item_a": item_a,
+                                "item_b": item_b,
+                                "location": loc,
+                                "segment_hit_count": 1,
+                            }
+                            prev = fail_by_pair.get(pair_key)
+                            if prev is None:
+                                fail_by_pair[pair_key] = rec
+                            else:
+                                hits = prev["segment_hit_count"] + 1
+                                if (dist, item_a["id"], item_b["id"]) < (
+                                    prev["raw_dist"], prev["item_a"]["id"], prev["item_b"]["id"]
+                                ):
+                                    rec["segment_hit_count"] = hits
+                                    fail_by_pair[pair_key] = rec
+                                else:
+                                    prev["segment_hit_count"] = hits
+                        elif dist < CROSS_NET_CLEARANCE_FAIL_MM - EPS:
+                            raw_fail_pair_count += 1
+                            code = "CROSS_NET_CLEARANCE_FAIL"
+                            threshold = CROSS_NET_CLEARANCE_FAIL_MM
+                            rec = {
+                                "raw_dist": dist,
+                                "code": code,
+                                "severity": "fail",
+                                "layer_rep": layer_rep,
+                                "shared": shared,
+                                "threshold": threshold,
+                                "item_a": item_a,
+                                "item_b": item_b,
+                                "location": loc,
+                                "segment_hit_count": 1,
+                            }
+                            prev = fail_by_pair.get(pair_key)
+                            if prev is None:
+                                fail_by_pair[pair_key] = rec
+                            else:
+                                hits = prev["segment_hit_count"] + 1
+                                if (dist, item_a["id"], item_b["id"]) < (
+                                    prev["raw_dist"], prev["item_a"]["id"], prev["item_b"]["id"]
+                                ):
+                                    rec["segment_hit_count"] = hits
+                                    fail_by_pair[pair_key] = rec
+                                else:
+                                    prev["segment_hit_count"] = hits
+                        else:
+                            raw_warn_hits.append(
+                                {
+                                    "pair_key": pair_key,
+                                    "raw_dist": dist,
+                                    "layer_rep": layer_rep,
+                                    "shared": shared,
                                     "item_a": item_a,
                                     "item_b": item_b,
-                                },
-                            }
-                        )
+                                    "location": loc,
+                                }
+                            )
                     bucket.append(i)
                 else:
                     grid[cell] = [i]
+
+    findings: list[dict[str, Any]] = []
+    short_count = 0
+    clearance_fail_count = 0
+    for rec in fail_by_pair.values():
+        dist = rec["raw_dist"]
+        layer_rep = rec["layer_rep"]
+        item_a = rec["item_a"]
+        item_b = rec["item_b"]
+        code = rec["code"]
+        hits = rec["segment_hit_count"]
+        hit_note = f"（已按原始图元对归并 {hits} 处分段命中）" if hits > 1 else ""
+        if code == "CROSS_NET_SHORT":
+            short_count += 1
+            msg = (
+                f"层 L{layer_rep} 跨网短路：{item_a['kind']} {item_a['parent_id']}（网络 {item_a['net']}）"
+                f"与 {item_b['kind']} {item_b['parent_id']}（网络 {item_b['net']}）"
+                f"净铜距仅 {dist:.4f} mm（≤ {CROSS_NET_SHORT_TOL_MM:.3f} mm）{hit_note}"
+            )
+        else:
+            clearance_fail_count += 1
+            msg = (
+                f"层 L{layer_rep} 异网铜距不足：{item_a['kind']} {item_a['parent_id']}（网络 {item_a['net']}）"
+                f"与 {item_b['kind']} {item_b['parent_id']}（网络 {item_b['net']}）"
+                f"净铜距 {dist:.4f} mm（低于 {CROSS_NET_CLEARANCE_FAIL_MM:.4f} mm / 3.5 mil 红线）{hit_note}"
+            )
+        findings.append(
+            {
+                "code": code,
+                "severity": "fail",
+                "target": f"{item_a['net']}<->{item_b['net']}",
+                "layer_id": layer_rep,
+                "clearance_mm": round(dist, 5),
+                "message": msg,
+                "evidence": {
+                    "layer_id": layer_rep,
+                    "shared_layers": rec["shared"],
+                    "clearance_mm": round(dist, 5),
+                    "threshold_mm": rec["threshold"],
+                    "segment_hit_count": hits,
+                    "worst_location_mm": rec["location"],
+                    "item_a": item_a,
+                    "item_b": item_b,
+                },
+            }
+        )
+
+    # Aggregate CROSS_NET_CLEARANCE_WARN by (layer_id, min(net_a, net_b), max(net_a, net_b), severity) (I02).
+    warn_groups: dict[tuple[int, str, str, str], dict[str, Any]] = {}
+    raw_warn_pair_count = 0
+    for hit in raw_warn_hits:
+        if hit["pair_key"] in fail_by_pair:
+            continue
+        raw_warn_pair_count += 1
+        na = hit["item_a"]["net"]
+        nb = hit["item_b"]["net"]
+        net_lo, net_hi = (na, nb) if na <= nb else (nb, na)
+        gkey = (hit["layer_rep"], net_lo, net_hi, "warn")
+        grp = warn_groups.get(gkey)
+        base_pair = (hit["item_a"]["parent_id"], hit["item_b"]["parent_id"])
+        if grp is None:
+            warn_groups[gkey] = {
+                "worst": hit,
+                "violation_pair_count": 1,
+                "unique_base_pairs": {base_pair},
+                "base_ids": {hit["item_a"]["parent_id"], hit["item_b"]["parent_id"]},
+            }
+        else:
+            grp["violation_pair_count"] += 1
+            grp["unique_base_pairs"].add(base_pair)
+            grp["base_ids"].add(hit["item_a"]["parent_id"])
+            grp["base_ids"].add(hit["item_b"]["parent_id"])
+            prev = grp["worst"]
+            cur_sort = (hit["raw_dist"], hit["item_a"]["parent_id"], hit["item_b"]["parent_id"], hit["item_a"]["id"], hit["item_b"]["id"])
+            prev_sort = (prev["raw_dist"], prev["item_a"]["parent_id"], prev["item_b"]["parent_id"], prev["item_a"]["id"], prev["item_b"]["id"])
+            if cur_sort < prev_sort:
+                grp["worst"] = hit
+
+    grouped_warn_count = len(warn_groups)
+    for (layer_rep, net_lo, net_hi, _sev), grp in warn_groups.items():
+        w = grp["worst"]
+        dist = w["raw_dist"]
+        item_a = w["item_a"]
+        item_b = w["item_b"]
+        v_count = grp["violation_pair_count"]
+        u_pair_count = len(grp["unique_base_pairs"])
+        sorted_ids = sorted(grp["base_ids"])
+        loc = w["location"]
+        msg = (
+            f"层 L{layer_rep} 异网铜距偏紧：{net_lo} <-> {net_hi} "
+            f"最差净铜距 {dist:.4f} mm（坐标 {loc['x_mm']:.3f},{loc['y_mm']:.3f} mm；"
+            f"原始命中 {v_count} 对，去分段后 {u_pair_count} 对图元；"
+            f"最差图元 {item_a['parent_id']} vs {item_b['parent_id']}；处于 3.5–5.0 mil 警戒区）"
+        )
+        findings.append(
+            {
+                "code": "CROSS_NET_CLEARANCE_WARN",
+                "severity": "warn",
+                "target": f"{net_lo}<->{net_hi}",
+                "layer_id": layer_rep,
+                "clearance_mm": round(dist, 5),
+                "message": msg,
+                "evidence": {
+                    "layer_id": layer_rep,
+                    "shared_layers": w["shared"],
+                    "clearance_mm": round(dist, 5),
+                    "threshold_mm": CROSS_NET_CLEARANCE_WARN_MM,
+                    "violation_pair_count": v_count,
+                    "unique_primitive_pair_count": u_pair_count,
+                    "worst_location_mm": loc,
+                    "base_primitive_ids": sorted_ids[:50],
+                    "base_primitive_id_total": len(sorted_ids),
+                    "item_a": item_a,
+                    "item_b": item_b,
+                },
+            }
+        )
+
+    # Check unverified geometry (G03): skipped approximate pads, unknown-span vias, unverified arcs.
+    dynamic_uncovered: list[str] = []
+    if approx_pads:
+        nearby_pairs: list[dict[str, Any]] = []
+        nearby_pair_count = 0
+        for idx_ap, ap in enumerate(approx_pads):
+            ap_bb = ap["bbox"]
+            for prim in primitives:
+                if prim["net"] == ap["net"] or not (prim["layers"] & ap["layers"]):
+                    continue
+                if _aabb_overlaps(ap_bb, prim["bbox"], tol=CROSS_NET_CLEARANCE_WARN_MM + prim["sag"]):
+                    nearby_pair_count += 1
+                    if len(nearby_pairs) < 20:
+                        nearby_pairs.append(
+                            {
+                                "approx_pad_id": ap["id"],
+                                "approx_net": ap["net"],
+                                "other_id": _base_primitive_id(prim),
+                                "other_net": prim["net"],
+                                "layers": sorted(ap["layers"] & prim["layers"]),
+                            }
+                        )
+            for jdx in range(idx_ap + 1, len(approx_pads)):
+                ap2 = approx_pads[jdx]
+                if ap2["net"] == ap["net"] or not (ap2["layers"] & ap["layers"]):
+                    continue
+                if _aabb_overlaps(ap_bb, ap2["bbox"], tol=CROSS_NET_CLEARANCE_WARN_MM):
+                    nearby_pair_count += 1
+                    if len(nearby_pairs) < 20:
+                        nearby_pairs.append(
+                            {
+                                "approx_pad_id": ap["id"],
+                                "approx_net": ap["net"],
+                                "other_id": ap2["id"],
+                                "other_net": ap2["net"],
+                                "layers": sorted(ap["layers"] & ap2["layers"]),
+                            }
+                        )
+        pad_ids = [ap["id"] for ap in approx_pads]
+        dynamic_uncovered.append("approx_pad_cross_net_clearance")
+        findings.append(
+            {
+                "code": "DFM05_APPROX_PADS_UNVERIFIED",
+                "severity": "warn",
+                "target": "approx_pads",
+                "layer_id": 0,
+                "clearance_mm": None,
+                "message": (
+                    f"已跳过 {len(approx_pads)} 个近似异形焊盘（rotated_rect_bbox_conservative："
+                    f"{', '.join(pad_ids[:8])}），发现 {nearby_pair_count} 对近邻/重叠异网包围盒候选；"
+                    "未做精确铜距核查，禁止静默 PASS，必须执行嘉立创 EDA 原生 DRC 复核"
+                ),
+                "evidence": {
+                    "skipped_approx_pads": len(approx_pads),
+                    "pad_ids": pad_ids[:20],
+                    "nearby_cross_net_pair_count": nearby_pair_count,
+                    "nearby_cross_net_pairs": nearby_pairs,
+                    "requires_native_drc": True,
+                },
+            }
+        )
+
+    if unknown_span_vias:
+        via_ids = [v["id"] for v in unknown_span_vias]
+        dynamic_uncovered.append("unknown_span_via_cross_net_clearance")
+        findings.append(
+            {
+                "code": "DFM05_UNKNOWN_SPAN_VIAS_UNVERIFIED",
+                "severity": "warn",
+                "target": "unknown_span_vias",
+                "layer_id": 0,
+                "clearance_mm": None,
+                "message": (
+                    f"已跳过 {len(unknown_span_vias)} 个层跨度或镀铜属性未知的过孔（{', '.join(via_ids[:8])}），"
+                    "未做精确跨层铜距核查，必须执行嘉立创 EDA 原生 DRC 复核"
+                ),
+                "evidence": {
+                    "unknown_span_via_count": len(unknown_span_vias),
+                    "via_ids": via_ids[:20],
+                    "requires_native_drc": True,
+                },
+            }
+        )
+
+    unverified_arc_entries = sorted(unverified_arc_map.values(), key=lambda x: (x["layer_id"], x["net"], x["id"]))
+    if unverified_arc_entries:
+        arc_ids = [a["id"] for a in unverified_arc_entries]
+        dynamic_uncovered.append("unverified_arc_track_cross_net_clearance")
+        findings.append(
+            {
+                "code": "DFM05_UNVERIFIED_ARCS",
+                "severity": "warn",
+                "target": "unverified_arcs",
+                "layer_id": 0,
+                "clearance_mm": None,
+                "message": (
+                    f"存在 {len(unverified_arc_entries)} 条无法满足弦高误差上限或参数非法的圆弧走线"
+                    f"（{', '.join(arc_ids[:8])}），禁止静默 PASS，必须执行嘉立创 EDA 原生 DRC 复核"
+                ),
+                "evidence": {
+                    "unverified_arc_count": len(unverified_arc_entries),
+                    "arcs": unverified_arc_entries[:20],
+                    "requires_native_drc": True,
+                },
+            }
+        )
 
     # Deterministic ordering: worst severity & smallest clearance first, then layer & ids.
     sev_order = {"fail": 0, "warn": 1, "info": 2}
     findings.sort(
         key=lambda f: (
             sev_order.get(f["severity"], 9),
-            f["clearance_mm"],
-            f["layer_id"],
-            f["evidence"]["item_a"]["net"],
-            f["evidence"]["item_b"]["net"],
-            f["evidence"]["item_a"]["id"],
-            f["evidence"]["item_b"]["id"],
+            f["clearance_mm"] if f.get("clearance_mm") is not None else float("inf"),
+            f.get("layer_id", 0),
+            f["code"],
+            f.get("target", ""),
         )
     )
 
     fail_total = short_count + clearance_fail_count
-    status = "FAIL" if fail_total > 0 else "WARN" if clearance_warn_count > 0 else "PASS"
+    has_unverified = bool(approx_pads or unknown_span_vias or unverified_arc_entries)
+    status = "FAIL" if fail_total > 0 else "WARN" if (grouped_warn_count > 0 or has_unverified) else "PASS"
+    min_clr_out = round(min_clearance_mm, 5) if min_clearance_mm is not None else None
+    min_scope = "within_candidate_search_radius"
     if status == "PASS":
         msg = (
             f"已核查 {len(primitives)} 个有效网络铜图元（{len(checked_pairs)} 对近邻异网候选），"
             + (
-                f"无跨网短路，最小异网净铜距 {min_clearance_mm:.4f} mm（≥ {CROSS_NET_CLEARANCE_WARN_MM:.3f} mm / 5 mil）"
+                f"无跨网短路，候选搜索半径 {CROSS_NET_CLEARANCE_WARN_MM:.3f} mm 内最小异网净铜距 {min_clearance_mm:.4f} mm（≥ 5 mil）"
                 if min_clearance_mm is not None
-                else "无近邻异网铜图元冲突"
+                else f"候选搜索半径 {CROSS_NET_CLEARANCE_WARN_MM:.3f} mm 内无近邻异网铜图元冲突"
             )
         )
         findings.append(
@@ -2365,8 +3106,13 @@ def _check_dfm_05_cross_net_clearance(
                 "evidence": {
                     "checked_primitives": len(primitives),
                     "checked_pairs": len(checked_pairs),
-                    "min_clearance_mm": round(min_clearance_mm, 5) if min_clearance_mm is not None else None,
-                    "skipped_approx_pads": skipped_approx_pads,
+                    "min_clearance_mm": min_clr_out,
+                    "min_checked_clearance_mm": min_clr_out,
+                    "min_clearance_scope": min_scope,
+                    "candidate_search_radius_mm": CROSS_NET_CLEARANCE_WARN_MM,
+                    "skipped_approx_pads": len(approx_pads),
+                    "unknown_span_via_count": len(unknown_span_vias),
+                    "unverified_arc_count": len(unverified_arc_entries),
                 },
             }
         )
@@ -2378,11 +3124,20 @@ def _check_dfm_05_cross_net_clearance(
         "status": status,
         "short_count": short_count,
         "clearance_fail_count": clearance_fail_count,
-        "clearance_warn_count": clearance_warn_count,
+        "clearance_warn_count": grouped_warn_count,
+        "raw_fail_pair_count": raw_fail_pair_count,
+        "raw_warn_pair_count": raw_warn_pair_count,
+        "grouped_warn_count": grouped_warn_count,
         "checked_primitives": len(primitives),
         "checked_pairs": len(checked_pairs),
-        "skipped_approx_pads": skipped_approx_pads,
-        "min_clearance_mm": round(min_clearance_mm, 5) if min_clearance_mm is not None else None,
+        "skipped_approx_pads": len(approx_pads),
+        "unknown_span_via_count": len(unknown_span_vias),
+        "unverified_arc_count": len(unverified_arc_entries),
+        "dynamic_uncovered_checks": dynamic_uncovered,
+        "min_clearance_mm": min_clr_out,
+        "min_checked_clearance_mm": min_clr_out,
+        "min_clearance_scope": min_scope,
+        "candidate_search_radius_mm": CROSS_NET_CLEARANCE_WARN_MM,
         "findings": findings,
     }
 
@@ -2400,6 +3155,7 @@ def check_pcb_dfm(
     vias = pgeom.get("via_geometries") or []
     tracks_by_net = pgeom.get("tracks_by_net") or {}
     pours_by_net = pgeom.get("pours_by_net") or {}
+    unverified_arcs = pgeom.get("unverified_arcs") or []
     copper_stack_order = pgeom.get("copper_stack_order") or None
     netlist = board_inspection.get("netlist") or {}
 
@@ -2416,8 +3172,11 @@ def check_pcb_dfm(
         pours_by_net,
         pad_net_pins=pad_net_pins,
         copper_stack_order=copper_stack,
+        unverified_arcs=unverified_arcs,
     )
-    dfm05 = _check_dfm_05_cross_net_clearance(pads, vias, tracks_by_net, copper_stack)
+    dfm05 = _check_dfm_05_cross_net_clearance(
+        pads, vias, tracks_by_net, copper_stack, unverified_arcs=unverified_arcs
+    )
 
     checks = [dfm01, dfm02, dfm03, dfm04, dfm05]
     pass_count = sum(1 for c in checks if c["status"] == "PASS")
@@ -2426,11 +3185,33 @@ def check_pcb_dfm(
 
     overall_status = "FAIL" if fail_count > 0 else "WARN" if warn_count > 0 else "PASS"
 
+    uncovered_merged: list[str] = list(UNCOVERED_CHECKS)
+    for tok in [*dfm04.get("dynamic_uncovered_checks", []), *dfm05.get("dynamic_uncovered_checks", [])]:
+        if tok not in uncovered_merged:
+            uncovered_merged.append(tok)
+
+    dfm04_ug = dfm04.get("unverified_geometry") or {}
+    geometry_coverage_complete = bool(
+        dfm04_ug.get("geometry_coverage_complete", True)
+        and dfm05["skipped_approx_pads"] == 0
+        and dfm05["unknown_span_via_count"] == 0
+        and dfm05["unverified_arc_count"] == 0
+    )
+
     return {
         "status": overall_status,
-        "uncovered_checks": list(UNCOVERED_CHECKS),
+        "uncovered_checks": uncovered_merged,
         "requires_native_drc": True,
         "coverage_notice": NATIVE_DRC_REQUIRED_NOTICE,
+        "geometry_coverage_complete": geometry_coverage_complete,
+        "unverified_geometry": {
+            "geometry_coverage_complete": geometry_coverage_complete,
+            "unknown_pour_count": dfm04_ug.get("unknown_pour_count", 0),
+            "unknown_via_count": max(dfm04_ug.get("unknown_via_count", 0), dfm05["unknown_span_via_count"]),
+            "unverified_arc_count": max(dfm04_ug.get("unknown_arc_count", 0), dfm05["unverified_arc_count"]),
+            "skipped_approx_pads": dfm05["skipped_approx_pads"],
+            "items": dfm04_ug.get("items", []),
+        },
         "summary": {
             "pass_count": pass_count,
             "warn_count": warn_count,
@@ -2445,8 +3226,16 @@ def check_pcb_dfm(
             "cross_net_short_count": dfm05["short_count"],
             "cross_net_clearance_fail_count": dfm05["clearance_fail_count"],
             "cross_net_clearance_warn_count": dfm05["clearance_warn_count"],
+            "raw_warn_pair_count": dfm05["raw_warn_pair_count"],
+            "grouped_warn_count": dfm05["grouped_warn_count"],
+            "raw_fail_pair_count": dfm05["raw_fail_pair_count"],
             "checked_cross_net_pairs": dfm05["checked_pairs"],
             "min_cross_net_clearance_mm": dfm05.get("min_clearance_mm"),
+            "min_cross_net_clearance_scope": dfm05.get("min_clearance_scope"),
+            "skipped_approx_pads": dfm05["skipped_approx_pads"],
+            "unknown_span_via_count": dfm05["unknown_span_via_count"],
+            "unverified_arc_count": dfm05["unverified_arc_count"],
+            "geometry_coverage_complete": geometry_coverage_complete,
         },
         "checks": checks,
     }
