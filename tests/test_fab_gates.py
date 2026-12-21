@@ -75,7 +75,7 @@ class FabGatesBoundaryTest(unittest.TestCase):
         self.assertEqual(r_10001["free_pcb_coupon_2026"]["status"], "ineligible")
         # Manufacturable & economic SMT still eligible!
         self.assertEqual(r_10001["economic_smt_2026"]["status"], "eligible")
-        self.assertTrue(r_10001["fab_manufacturability"]["manufacturable"])
+        self.assertEqual(r_10001["fab_manufacturability"]["manufacturable"], "eligible")
 
     def test_69_99_vs_70_small_board_coupling(self):
         # 69.99 x 70 with double-sided SMT triggers small-board panelization coupling trap
@@ -148,11 +148,11 @@ class FabGatesBoundaryTest(unittest.TestCase):
         r_1l_ok = check_fab_gates(_board(layers=1, thickness=1.6), {"soldermask_color": "green", "surface_finish": "OSP"})
         self.assertEqual(r_1l_ok["free_pcb_coupon_2026"]["status"], "eligible")
 
-        # 1L ENIG -> blocked (ENIG_NOT_FREE_1L), manufacturable still True
+        # 1L ENIG -> blocked (ENIG_NOT_FREE_1L), manufacturable still eligible
         r_1l_enig = check_fab_gates(_board(layers=1, thickness=1.6), {"surface_finish": "ENIG", "enig_area_pct": 10.0})
         self.assertEqual(r_1l_enig["free_pcb_coupon_2026"]["status"], "ineligible")
         self.assertIn("ENIG_NOT_FREE_1L", {f["code"] for f in r_1l_enig["free_pcb_coupon_2026"]["findings"]})
-        self.assertTrue(r_1l_enig["fab_manufacturability"]["manufacturable"])
+        self.assertEqual(r_1l_enig["fab_manufacturability"]["manufacturable"], "eligible")
 
         # 2L mixed color purple + OSP -> eligible; 2L ENIG -> eligible with no-exam info
         r_2l_purple = check_fab_gates(_board(layers=2, thickness=1.0), {"soldermask_color": "purple", "surface_finish": "OSP"})
@@ -167,7 +167,7 @@ class FabGatesBoundaryTest(unittest.TestCase):
             r = check_fab_gates(_board(layers=2), {"surface_finish": finish})
             self.assertEqual(r["free_pcb_coupon_2026"]["status"], "ineligible")
             self.assertIn("HASL_FREE_COUPON_CANCELLED", {f["code"] for f in r["free_pcb_coupon_2026"]["findings"]})
-            self.assertTrue(r["fab_manufacturability"]["manufacturable"])
+            self.assertEqual(r["fab_manufacturability"]["manufacturable"], "eligible")
             self.assertEqual(r["economic_smt_2026"]["status"], "eligible")
 
         r_osp = check_fab_gates(_board(layers=2), {"surface_finish": "OSP"})
@@ -314,6 +314,107 @@ class CatalogSnapshotTest(unittest.TestCase):
                 self.assertEqual(res["exit_code"], exp_exit, f"{finish}: {res['exit_code']}")
                 if exp_code:
                     self.assertIn(exp_code, {f["code"] for f in gate["findings"]}, finish)
+
+    def test_p1_01_surface_finish_null_empty_whitespace_and_bga_forced_enig(self):
+        from jlc_fabgate.audit import audit_board
+
+        proj = ROOT / "fixtures" / "fixture1_small_2layer"
+        # Explicit null, "", whitespace must all yield SURFACE_FINISH_UNKNOWN -> needs_review & exit 2 (never default OSP!).
+        for bad_finish in (None, "", "   "):
+            with self.subTest(surface_finish=bad_finish):
+                res = audit_board(proj, order_config={"surface_finish": bad_finish, "full_reel_coupon_k": 0})
+                gate = res["fab_gates"]["free_pcb_coupon_2026"]
+                self.assertEqual(gate["status"], "needs_review")
+                self.assertIn("SURFACE_FINISH_UNKNOWN", {f["code"] for f in gate["findings"]})
+                self.assertEqual(res["exit_code"], 2)
+                self.assertEqual(res["fab_gates"]["fab_manufacturability"]["manufacturable"], "needs_review")
+                self.assertIsNone(res["bom_cost"]["summary"]["eco_eligible"])
+
+        # Omitting surface_finish still defaults to OSP -> eligible & exit 0.
+        r_omit = audit_board(proj, order_config={"full_reel_coupon_k": 0})
+        self.assertEqual(r_omit["fab_gates"]["evaluated_params"]["surface_finish_source"], "default_omitted_OSP")
+        self.assertEqual(r_omit["fab_gates"]["free_pcb_coupon_2026"]["status"], "eligible")
+        self.assertEqual(r_omit["exit_code"], 0)
+
+        # OSPP + BGA forced ENIG + enig_area_pct=10 MUST NOT become eligible/0!
+        r_ospp_bga = audit_board(
+            proj,
+            order_config={"surface_finish": "OSPP", "min_bga_pad_mm": 0.25, "enig_area_pct": 10.0, "full_reel_coupon_k": 0},
+        )
+        codes = {f["code"] for f in r_ospp_bga["fab_gates"]["free_pcb_coupon_2026"]["findings"]}
+        self.assertIn("SURFACE_FINISH_UNKNOWN", codes)
+        self.assertIn("BGA_FORCED_ENIG_REQUIRES_CONFIRMATION", codes)
+        self.assertEqual(r_ospp_bga["fab_gates"]["free_pcb_coupon_2026"]["status"], "needs_review")
+        self.assertEqual(r_ospp_bga["exit_code"], 2)
+
+        # IMMERSION_SILVER + BGA forced ENIG MUST preserve unsupported finish error (never become eligible/0!).
+        r_ag_bga = audit_board(
+            proj,
+            order_config={
+                "surface_finish": "IMMERSION_SILVER",
+                "min_bga_pad_mm": 0.25,
+                "enig_area_pct": 10.0,
+                "full_reel_coupon_k": 0,
+            },
+        )
+        ag_codes = {f["code"] for f in r_ag_bga["fab_gates"]["free_pcb_coupon_2026"]["findings"]}
+        self.assertIn("SURFACE_FINISH_NOT_FREE_COUPON", ag_codes)
+        self.assertIn("BGA_FORCED_ENIG_CONFLICT", ag_codes)
+        self.assertEqual(r_ag_bga["fab_gates"]["free_pcb_coupon_2026"]["status"], "ineligible")
+
+        # OSPP + pcb_quantity=6 MUST NOT swallow SURFACE_FINISH_UNKNOWN into exit 0!
+        r_ospp_q6 = audit_board(proj, order_config={"surface_finish": "OSPP", "pcb_quantity": 6, "full_reel_coupon_k": 0})
+        q6_gate = r_ospp_q6["fab_gates"]["free_pcb_coupon_2026"]
+        q6_codes = {f["code"] for f in q6_gate["findings"]}
+        self.assertIn("QUANTITY_NOT_5", q6_codes)
+        self.assertIn("SURFACE_FINISH_UNKNOWN", q6_codes)
+        self.assertEqual(q6_gate["status"], "ineligible")
+        self.assertGreater(q6_gate["review_count"], 0)
+        self.assertEqual(r_ospp_q6["exit_code"], 2)
+
+    def test_p1_02_three_state_manufacturable_and_70mm_conflict_notice(self):
+        from jlc_fabgate.audit import audit_board, render_audit_markdown
+
+        # thickness_mm=None -> manufacturable="needs_review", recommended_smt_tier="needs_review", eco_eligible=None
+        proj = ROOT / "fixtures" / "fixture1_small_2layer"
+        res_t_null = audit_board(proj, order_config={"thickness_mm": None, "full_reel_coupon_k": 0})
+        self.assertEqual(res_t_null["fab_gates"]["fab_manufacturability"]["manufacturable"], "needs_review")
+        self.assertEqual(res_t_null["fab_gates"]["fab_manufacturability"]["recommended_smt_tier"], "needs_review")
+        self.assertIsNone(res_t_null["bom_cost"]["summary"]["eco_eligible"])
+        self.assertEqual(res_t_null["bom_cost"]["summary"]["cross_tier_recommendation"], "unknown")
+        self.assertIsNone(res_t_null["bom_cost"]["summary"]["total_safe_saving_fen"])
+        self.assertEqual(res_t_null["exit_code"], 2)
+        self.assertIn("待人工确认", render_audit_markdown(res_t_null))
+
+        # side < 10 mm -> manufacturable="ineligible"
+        r_small = check_fab_gates(_board(w=9.5, h=50.0))
+        self.assertEqual(r_small["fab_manufacturability"]["manufacturable"], "ineligible")
+        self.assertEqual(r_small["fab_manufacturability"]["recommended_smt_tier"], "needs_panelization")
+
+        # 70 mm operator conflict explicitly surfaced (warning when forced to standard SMT)
+        r_70_std = check_fab_gates(_board(w=70.0, h=70.0, sides="both"))
+        notice = r_70_std["standard_smt_70mm_boundary_notice"]
+        self.assertIsNotNone(notice)
+        self.assertTrue(notice["hit_exact_boundary"])
+        self.assertEqual(notice["operator_conflict"], [">", "≥"])
+        f70 = next(f for f in r_70_std["economic_smt_2026"]["findings"] if f["code"] == "STANDARD_SMT_70MM_BOUNDARY_CONFLICT")
+        self.assertEqual(f70["severity"], "warning")
+
+    def test_p1_09_snapshot_preserves_evidence_columns(self):
+        with OfflineCatalog() as cat:
+            meta = cat.metadata()
+            self.assertEqual(int(meta["verified_count"]), 149)
+            self.assertEqual(int(meta["pending_login_count"]), 9)
+            self.assertEqual(int(meta["pending_source_count"]), 2)
+            p_login = cat.get_part("C106258")
+            self.assertEqual(p_login["cn_verified_status"], "pending_login")
+            self.assertTrue(p_login["verified_date"])
+            p_src = cat.get_part("C82868")
+            self.assertEqual(p_src["cn_verified_status"], "pending_source")
+            self.assertIsNone(p_src["source_url"])
+            p_ver = cat.get_part("C60490")
+            self.assertEqual(p_ver["cn_verified_status"], "verified")
+            self.assertTrue(str(p_ver["source_url"]).startswith("https://"))
 
 
 if __name__ == "__main__":

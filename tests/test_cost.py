@@ -253,6 +253,165 @@ class BomLedgerBehaviorTest(unittest.TestCase):
         self.assertLess(r_nonzero["summary"]["cross_tier_net_fen"], 0)
         self.assertEqual(r_nonzero["summary"]["cross_tier_recommendation"], "eco_cheaper_with_verified_quote")
 
+    def test_p1_04_strict_int_fen_decimal_coupon_clamping_and_mutual_exclusion(self):
+        from decimal import Decimal
+
+        comps = [
+            {"designator": "R1", "lcsc": "C60490", "assembly_role": "SMD", "fitted": True, "library": "extended"},
+            {"designator": "R2", "lcsc": "C60491", "assembly_role": "SMD", "fitted": True, "library": "extended"},
+        ]
+        # Float/bool fen MUST be rejected (never silently truncated to 1).
+        for bad_cfg in (
+            {"std_diff_fee_fen": 1.99},
+            {"std_diff_fee_fen": True},
+            {"std_minus_eco_other_fen": 2.5},
+            {"std_minus_eco_other_fen": False},
+            {"full_reel_coupon_k": 1.5},
+            {"full_reel_coupon_k": True},
+            # K=3 > extended_count=2 MUST raise ValueError (never silently clamped to 2).
+            {"full_reel_coupon_k": 3},
+            # Mutual exclusion: fen vs yuan, and total other diff vs diff fee (no double counting).
+            {"std_diff_fee_fen": 100, "std_diff_fee_yuan": "1.00"},
+            {"std_minus_eco_other_fen": 100, "std_minus_eco_other_yuan": "1.00"},
+            {"std_minus_eco_other_fen": 100, "std_diff_fee_fen": 50},
+            {"std_minus_eco_other_yuan": "1.00", "std_diff_fee_yuan": "0.50"},
+        ):
+            with self.subTest(bad_cfg=bad_cfg), self.assertRaises(ValueError):
+                analyze_bom_cost(comps, catalog=None, order_config=bad_cfg)
+
+        # Decimal yuan accepted precisely; float/bool/int rejected by parse_yuan.
+        self.assertEqual(parse_yuan(Decimal("12.34")), 1234)
+        self.assertEqual(parse_yuan(Decimal("-0.05")), -5)
+        for bad_y in (1.23, True, 100, Decimal("1.234"), Decimal("NaN"), Decimal("Infinity")):
+            with self.subTest(bad_y=bad_y), self.assertRaises(ValueError):
+                parse_yuan(bad_y)  # type: ignore[arg-type]
+
+        # Documented coupon K source: omitted -> default_omitted_0, explicit null -> explicit_unknown.
+        r_omit = analyze_bom_cost(comps, catalog=None)
+        self.assertEqual(r_omit["summary"]["full_reel_coupon_k"], 0)
+        self.assertEqual(r_omit["summary"]["full_reel_coupon_k_source"], "default_omitted_0")
+
+        r_null = analyze_bom_cost(comps, catalog=None, order_config={"full_reel_coupon_k": None})
+        self.assertIsNone(r_null["summary"]["full_reel_coupon_k"])
+        self.assertEqual(r_null["summary"]["full_reel_coupon_k_source"], "explicit_unknown")
+        self.assertIsNone(r_null["summary"]["eco_subtotal_fen"])
+        self.assertEqual(r_null["status"], "unknown")
+
+        # Double-sided with std_diff_fee_fen=123 MUST keep all cross-tier fields (incl. verified_x_fen) None!
+        r_both_fee = analyze_bom_cost(
+            comps, catalog=None, order_config={"mounting_sides": "both", "std_diff_fee_fen": 123, "full_reel_coupon_k": 0}
+        )
+        self.assertEqual(r_both_fee["summary"]["std_subtotal_fen"], 41600)
+        self.assertIsNone(r_both_fee["summary"]["verified_x_fen"])
+        self.assertIsNone(r_both_fee["summary"]["cross_tier_net_fen"])
+        self.assertIsNone(r_both_fee["summary"]["eco_subtotal_fen"])
+        self.assertIsNone(r_both_fee["summary"]["total_safe_saving_fen"])
+        self.assertEqual(r_both_fee["summary"]["eliminable_extended_parts"], 0)
+
+    def test_p1_new_01_std_diff_fee_rejects_negative_in_validation_and_cost_engine(self):
+        from decimal import Decimal
+        from unittest.mock import patch
+
+        comps = [
+            {"designator": "R1", "lcsc": "C60490", "assembly_role": "SMD", "fitted": True, "library": "extended"},
+        ]
+        bad_neg_cfgs = (
+            {"std_diff_fee_fen": -100},
+            {"std_diff_fee_fen": -1},
+            {"std_diff_fee_yuan": "-1.00"},
+            {"std_diff_fee_yuan": "-0.00"},
+            {"std_diff_fee_yuan": Decimal("-1.00")},
+            {"std_diff_fee_yuan": Decimal("-0.00")},
+            {"actual_quote": {"std_diff_fee_fen": -1}},
+        )
+        for bad_cfg in bad_neg_cfgs:
+            with self.subTest(bad_cfg=bad_cfg), self.assertRaises(ValueError):
+                analyze_bom_cost(comps, catalog=None, order_config=bad_cfg)
+
+        # Defense-in-depth inside cost.py even if validation were bypassed.
+        for bad_cfg in (
+            {"std_diff_fee_fen": -100},
+            {"std_diff_fee_yuan": "-1.00"},
+            {"actual_quote": {"std_diff_fee_fen": -5}},
+        ):
+            with self.subTest(bypass_cfg=bad_cfg), patch("jlc_fabgate.cost.validate_order_config", side_effect=lambda x: dict(x or {})):
+                with self.assertRaises(ValueError):
+                    analyze_bom_cost(comps, catalog=None, order_config=bad_cfg)
+
+        # std_minus_eco_other_* MUST still accept negative values.
+        r_neg_other = analyze_bom_cost(comps, catalog=None, order_config={"std_minus_eco_other_fen": -500, "full_reel_coupon_k": 0})
+        self.assertEqual(r_neg_other["summary"]["verified_x_fen"], -500)
+        r_neg_yuan = analyze_bom_cost(comps, catalog=None, order_config={"std_minus_eco_other_yuan": "-0.50", "full_reel_coupon_k": 0})
+        self.assertEqual(r_neg_yuan["summary"]["verified_x_fen"], -50)
+
+    def test_p2_new_03_non_eligible_and_unknown_line_clear_misleading_summary_fields(self):
+        comps = [
+            {"designator": "R1", "lcsc": "C60490", "assembly_role": "SMD", "fitted": True, "library": "extended"},
+            {"designator": "R2", "lcsc": "C25744", "assembly_role": "SMD", "fitted": True, "library": "basic"},
+        ]
+        guardrails_with_swap = {
+            "items": [],
+            "part_eliminations": [
+                {
+                    "lcsc": "C60490",
+                    "status": "full_elimination_safe",
+                    "replacement": {"lcsc": "C25744", "mpn": "0402WGF1002TCE"},
+                    "reason": "synthetic swap",
+                }
+            ],
+        }
+        fake_overrides = {"C60490": "extended", "C25744": "basic"}
+
+        # 1) eco_eligible is False (ineligible single-sided standard): eliminable_extended_parts=0, eco=None, std computed.
+        r_inelig = analyze_bom_cost(
+            comps,
+            catalog=None,
+            fab_gates={"economic_smt_2026": {"status": "ineligible", "findings": [{"severity": "error", "message": "tiny package"}]}},
+            guardrails=guardrails_with_swap,
+            order_config={"full_reel_coupon_k": 0},
+            overrides=fake_overrides,
+        )
+        bs_in = r_inelig["summary"]
+        self.assertIs(bs_in["eco_eligible"], False)
+        self.assertEqual(bs_in["eliminable_extended_parts"], 0)
+        self.assertIsNone(bs_in["eco_subtotal_fen"])
+        self.assertIsNone(bs_in["total_safe_saving_fen"])
+        self.assertEqual(bs_in["std_subtotal_fen"], 21600)
+
+        # 2) eco_eligible is None (needs_review, e.g. missing thickness): eliminable=0, BOTH subtotals None.
+        for label, part_list in (("with_parts", comps), ("empty_smd", [])):
+            with self.subTest(label=label):
+                r_rev = analyze_bom_cost(
+                    part_list,
+                    catalog=None,
+                    fab_gates={"economic_smt_2026": {"status": "needs_review", "findings": [{"severity": "warning", "message": "thickness missing"}]}},
+                    guardrails=guardrails_with_swap,
+                    order_config={"full_reel_coupon_k": 0},
+                    overrides=fake_overrides,
+                )
+                bs_rev = r_rev["summary"]
+                self.assertIsNone(bs_rev["eco_eligible"])
+                self.assertEqual(bs_rev["eliminable_extended_parts"], 0)
+                self.assertIsNone(bs_rev["eco_subtotal_fen"])
+                self.assertIsNone(bs_rev["std_subtotal_fen"])
+                self.assertIsNone(bs_rev["eco_after_safe_swap_fen"])
+                self.assertIsNone(bs_rev["theoretical_threshold_fen"])
+                self.assertIsNone(bs_rev["total_safe_saving_fen"])
+
+        # 3) Control: eco_eligible is True -> eliminable_extended_parts == 1 and saving computed.
+        r_ok = analyze_bom_cost(
+            comps,
+            catalog=None,
+            fab_gates={"economic_smt_2026": {"status": "eligible", "findings": []}},
+            guardrails=guardrails_with_swap,
+            order_config={"full_reel_coupon_k": 0},
+            overrides=fake_overrides,
+        )
+        self.assertEqual(r_ok["summary"]["eliminable_extended_parts"], 1)
+        self.assertEqual(r_ok["summary"]["eco_subtotal_fen"], 7000)
+        self.assertEqual(r_ok["summary"]["eco_after_safe_swap_fen"], 5000)
+        self.assertEqual(r_ok["summary"]["total_safe_saving_fen"], 2000)
+
 
 if __name__ == "__main__":
     unittest.main()

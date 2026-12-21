@@ -79,10 +79,11 @@ class GuardrailsTest(unittest.TestCase):
         self.assertEqual(by_ref["R1"]["state"], "BLOCKED")
         self.assertEqual(by_ref["R2"]["whole_part_override"], "ZERO_SAVING_PARTIAL_ELIMINATION")
         self.assertIsNone(by_ref["R2"]["recommended_replacement"])
-        # R3 (C60491) has no blocked sibling -> safe full elimination saving 2000 fen!
+        # R3 (C60491) has no blocked sibling -> safe candidate (standalone guardrails does NOT price savings: None)
         self.assertEqual(by_ref["R3"]["state"], "CANDIDATE")
         self.assertEqual(by_ref["R3"]["recommended_replacement"]["lcsc"], "C11702")
-        self.assertEqual(res["summary"]["total_verified_saving_fen"], 2000)
+        self.assertIsNone(res["summary"]["total_verified_saving_fen"])
+        self.assertFalse(res["summary"]["savings_reconciled_by_cost_engine"])
 
     def test_ams1117_output_cap_low_esr_blocked(self):
         board = {
@@ -234,7 +235,132 @@ class GuardrailsTest(unittest.TestCase):
         res = check_safety_guardrails(board, self.cat)
         self.assertFalse(res["netlist_available"])
         self.assertEqual(res["items"][0]["state"], "NEEDS_REVIEW")
-        self.assertEqual(res["summary"]["total_verified_saving_fen"], 0)
+        self.assertIsNone(res["summary"]["total_verified_saving_fen"])
+
+    def test_p0_07_unknown_rail_missing_pins_and_signal_not_applicable(self):
+        board = {
+            "components": [
+                {
+                    # Counterexample 1: C14445 on undeclared VIN_RAW + GND MUST be NEEDS_REVIEW (not CANDIDATE/C52923).
+                    "designator": "C_RAW",
+                    "lcsc": "C14445",
+                    "package": "0402",
+                    "assembly_role": "SMD",
+                    "fitted": True,
+                    "pins": [
+                        {"pin_number": "1", "pin_name": "1", "net": "VIN_RAW"},
+                        {"pin_number": "2", "pin_name": "2", "net": "GND"},
+                    ],
+                },
+                {
+                    # Counterexample 2: empty pins while board netlist exists -> NEEDS_REVIEW (MISSING_COMPONENT_PINS).
+                    "designator": "C_NOPIN",
+                    "lcsc": "C14445",
+                    "package": "0402",
+                    "assembly_role": "SMD",
+                    "fitted": True,
+                    "pins": [],
+                },
+                {
+                    # Ordinary non-power signal nets on resistor -> rail_voltage_status="not_applicable", CANDIDATE!
+                    "designator": "R_SIG",
+                    "lcsc": "C60490",
+                    "package": "0402",
+                    "assembly_role": "SMD",
+                    "fitted": True,
+                    "pins": [
+                        {"pin_number": "1", "pin_name": "1", "net": "GPIO_A"},
+                        {"pin_number": "2", "pin_name": "2", "net": "GPIO_B"},
+                    ],
+                },
+            ],
+            "netlist": {
+                "VIN_RAW": [{"designator": "C_RAW", "device_name": "CL05A105KP5NNNC", "pin_number": "1", "pin_name": "1"}],
+                "GPIO_A": [{"designator": "R_SIG", "device_name": "RC0402FR-0710KL", "pin_number": "1", "pin_name": "1"}],
+                "GPIO_B": [{"designator": "R_SIG", "device_name": "RC0402FR-0710KL", "pin_number": "2", "pin_name": "2"}],
+            },
+        }
+        res = check_safety_guardrails(board, self.cat)
+        by_ref = {i["designator"]: i for i in res["items"]}
+
+        self.assertEqual(by_ref["C_RAW"]["state"], "NEEDS_REVIEW")
+        self.assertEqual(by_ref["C_RAW"]["rail_voltage_status"], "unknown")
+        self.assertIn("VIN_RAW", by_ref["C_RAW"]["unknown_rail_nets"])
+        self.assertIsNone(by_ref["C_RAW"]["recommended_replacement"])
+        self.assertIn("UNKNOWN_RAIL_VOLTAGE", {r["code"] for r in by_ref["C_RAW"]["reasons"]})
+
+        self.assertEqual(by_ref["C_NOPIN"]["state"], "NEEDS_REVIEW")
+        self.assertEqual(by_ref["C_NOPIN"]["pin_coverage_status"], "missing")
+        self.assertIsNone(by_ref["C_NOPIN"]["recommended_replacement"])
+        self.assertIn("MISSING_COMPONENT_PINS", {r["code"] for r in by_ref["C_NOPIN"]["reasons"]})
+
+        # Same LCSC C14445 group MUST NOT be full_elimination_safe.
+        pe_14445 = next(p for p in res["part_eliminations"] if p["lcsc"] == "C14445")
+        self.assertEqual(pe_14445["status"], "needs_review_pending")
+        self.assertIsNone(pe_14445["saving_fen"])
+        self.assertIsNone(pe_14445["replacement"])
+
+        # Resistor on ordinary signal nets is explicitly not_applicable (not forced unknown).
+        self.assertEqual(by_ref["R_SIG"]["rail_voltage_status"], "not_applicable")
+        self.assertEqual(by_ref["R_SIG"]["unknown_rail_nets"], [])
+        self.assertEqual(by_ref["R_SIG"]["signal_nets"], ["GPIO_A", "GPIO_B"])
+        self.assertEqual(by_ref["R_SIG"]["state"], "CANDIDATE")
+        self.assertEqual(by_ref["R_SIG"]["recommended_replacement"]["lcsc"], "C25744")
+
+    def test_p1_09_pending_login_and_pending_source_excluded_from_autoswap(self):
+        board = {
+            "components": [
+                {
+                    # C106258 is pending_login; parameter-matched C16772 is untagged (None).
+                    "designator": "C16",
+                    "lcsc": "C106258",
+                    "package": "0402",
+                    "assembly_role": "SMD",
+                    "fitted": True,
+                    "pins": [
+                        {"pin_number": "1", "pin_name": "1", "net": "3V3"},
+                        {"pin_number": "2", "pin_name": "2", "net": "GND"},
+                    ],
+                },
+                {
+                    # C82868 is pending_source; parameter-matched C25768 is untagged (None).
+                    "designator": "R_SRC",
+                    "lcsc": "C82868",
+                    "package": "0402",
+                    "assembly_role": "SMD",
+                    "fitted": True,
+                    "pins": [
+                        {"pin_number": "1", "pin_name": "1", "net": "3V3"},
+                        {"pin_number": "2", "pin_name": "2", "net": "GND"},
+                    ],
+                },
+            ],
+            "netlist": {
+                "3V3": [
+                    {"designator": "C16", "device_name": "C106258", "pin_number": "1", "pin_name": "1"},
+                    {"designator": "R_SRC", "device_name": "C82868", "pin_number": "1", "pin_name": "1"},
+                ]
+            },
+        }
+        res = check_safety_guardrails(board, self.cat)
+        by_ref = {i["designator"]: i for i in res["items"]}
+
+        self.assertEqual(by_ref["C16"]["state"], "NEEDS_REVIEW")
+        self.assertEqual(by_ref["C16"]["cn_verified_status"], "pending_login")
+        self.assertIsNone(by_ref["C16"]["recommended_replacement"])
+        self.assertEqual(by_ref["C16"]["parameter_matched_candidate"]["lcsc"], "C16772")
+        self.assertIn("UNVERIFIED_PART_EVIDENCE", {r["code"] for r in by_ref["C16"]["reasons"]})
+        self.assertIn("UNVERIFIED_CANDIDATE_EVIDENCE", {r["code"] for r in by_ref["C16"]["reasons"]})
+
+        self.assertEqual(by_ref["R_SRC"]["state"], "NEEDS_REVIEW")
+        self.assertEqual(by_ref["R_SRC"]["cn_verified_status"], "pending_source")
+        self.assertIsNone(by_ref["R_SRC"]["recommended_replacement"])
+        self.assertEqual(by_ref["R_SRC"]["parameter_matched_candidate"]["lcsc"], "C25768")
+
+        for pe in res["part_eliminations"]:
+            self.assertEqual(pe["status"], "needs_review_pending")
+            self.assertIsNone(pe["saving_fen"])
+            self.assertIsNone(pe["replacement"])
 
 
 if __name__ == "__main__":

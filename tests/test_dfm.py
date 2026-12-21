@@ -508,6 +508,279 @@ class DfmEngineTest(unittest.TestCase):
             self.assertEqual({x["designator"] for x in ins["netlist"]["P000"]}, {"R1"})
             self.assertTrue(all(not pg["fitted"] for pg in ins["pcb_geometry"]["pad_geometries"] if pg["designator"] == "H1"))
 
+    def test_p0_02_missing_pad_geometry_fails_instead_of_routed_or_single_pad_warn(self):
+        # 1) Two netlist pins, ZERO pad geometries, distant track -> MUST FAIL (PAD_GEOMETRY_MISSING), never routed.
+        netlist = {"SIG": [{"designator": "R1", "pin_number": "1"}, {"designator": "R2", "pin_number": "1"}]}
+        distant_track = {"SIG": [{"layer_id": 1, "x1_mm": 30.0, "y1_mm": 30.0, "x2_mm": 40.0, "y2_mm": 30.0, "width_mil": 10.0, "width_mm": 0.254}]}
+        r_empty = check_pcb_dfm(_insp(pads=[], tracks=distant_track, netlist=netlist))
+        c4_empty = r_empty["checks"][3]
+        self.assertEqual(c4_empty["status"], "FAIL")
+        self.assertIn("PAD_GEOMETRY_MISSING", {f["code"] for f in c4_empty["findings"]})
+        self.assertEqual(c4_empty["routed_net_count"], 0)
+
+        # 2) Two netlist pins, only ONE pad geometry -> MUST FAIL (PAD_GEOMETRY_MISSING), never SINGLE_PAD_FLOATING_NET warn.
+        p1 = _pad("R1.1", 10.0, 10.0, net="SIG", layer_id=1)
+        r_one = check_pcb_dfm(_insp(pads=[p1], netlist=netlist))
+        c4_one = r_one["checks"][3]
+        self.assertEqual(c4_one["status"], "FAIL")
+        codes_one = {f["code"] for f in c4_one["findings"]}
+        self.assertIn("PAD_GEOMETRY_MISSING", codes_one)
+        self.assertNotIn("SINGLE_PAD_FLOATING_NET", codes_one)
+
+        # 3) Missing DNP pin declared in pcb_geometry.pad_net_pins -> MUST also fail!
+        insp_dnp_miss = _insp(pads=[p1])
+        insp_dnp_miss["pcb_geometry"]["pad_net_pins"] = [
+            {"pin_id": "R1.1", "net": "SIG", "fitted": True},
+            {"pin_id": "H1.1", "net": "SIG", "fitted": False},
+        ]
+        r_dnp = check_pcb_dfm(insp_dnp_miss)
+        self.assertEqual(r_dnp["checks"][3]["status"], "FAIL")
+        self.assertIn("PAD_GEOMETRY_MISSING", {f["code"] for f in r_dnp["checks"][3]["findings"]})
+
+    def test_p0_03_independently_routed_net_not_blocked_by_unknown_pour(self):
+        p1 = _pad("R1.1", 10.0, 10.0, net="VCC", layer_id=1)
+        p2 = _pad("R2.1", 20.0, 10.0, net="VCC", layer_id=1)
+        unk_pour = {"layer_id": 1, "geometry_status": "unknown", "reason": "poured_fill_has_curves", "polygons_mm": []}
+        bridge = {"VCC": [{"layer_id": 1, "x1_mm": 10.0, "y1_mm": 10.0, "x2_mm": 20.0, "y2_mm": 10.0, "width_mil": 12.0, "width_mm": 0.3048}]}
+        r_ok = check_pcb_dfm(_insp(pads=[p1, p2], tracks=bridge, pours={"VCC": [unk_pour]}))
+        self.assertEqual(r_ok["checks"][3]["status"], "PASS")
+        self.assertEqual(r_ok["checks"][3]["routed_net_count"], 1)
+
+        r_fail = check_pcb_dfm(_insp(pads=[p1, p2], pours={"VCC": [unk_pour]}))
+        self.assertEqual(r_fail["checks"][3]["status"], "FAIL")
+        self.assertIn("POUR_GEOMETRY_UNKNOWN", {f["code"] for f in r_fail["checks"][3]["findings"]})
+
+    def test_p0_05_exact_copper_contact_gap_overlap_direct_pads_and_via_spans(self):
+        gap = 0.0254  # 1 mil
+        # 1) Track-to-pad 1 mil gap MUST FAIL (pad edge at x=10.5, track half-width=0.1 -> end at 10.6 + 0.0254)
+        p1 = _pad("R1.1", 10.0, 10.0, w=1.0, h=1.0, net="N1", layer_id=1)
+        p2 = _pad("R2.1", 20.0, 10.0, w=1.0, h=1.0, net="N1", layer_id=1)
+        tr_gap = {"N1": [{"layer_id": 1, "x1_mm": 10.5 + 0.1 + gap, "y1_mm": 10.0, "x2_mm": 20.0, "y2_mm": 10.0, "width_mil": 7.874, "width_mm": 0.2}]}
+        self.assertEqual(check_pcb_dfm(_insp(pads=[p1, p2], tracks=tr_gap))["checks"][3]["status"], "FAIL")
+
+        # 2) Track-to-via 1 mil gap MUST FAIL
+        v1 = {"id": "v1", "net": "N2", "cx_mm": 15.0, "cy_mm": 10.0, "hole_diameter_mm": 0.3, "outer_diameter_mm": 0.6}
+        p3 = _pad("R3.1", 10.0, 10.0, w=1.0, h=1.0, net="N2", layer_id=1)
+        p4 = _pad("R4.1", 20.0, 10.0, w=1.0, h=1.0, net="N2", layer_id=2)
+        tr_vgap = {
+            "N2": [
+                {"layer_id": 1, "x1_mm": 10.0, "y1_mm": 10.0, "x2_mm": 15.0 - 0.3 - 0.1 - gap, "y2_mm": 10.0, "width_mil": 7.874, "width_mm": 0.2},
+                {"layer_id": 2, "x1_mm": 15.0, "y1_mm": 10.0, "x2_mm": 20.0, "y2_mm": 10.0, "width_mil": 7.874, "width_mm": 0.2},
+            ]
+        }
+        self.assertEqual(check_pcb_dfm(_insp(pads=[p3, p4], vias=[v1], tracks=tr_vgap))["checks"][3]["status"], "FAIL")
+
+        # 3) Two same-layer 0.20 mm wide tracks [0,1] and [1.15,3] overlap 0.05 mm -> MUST PASS!
+        pa = _pad("A.1", 5.0, 10.0, w=1.0, h=1.0, net="OV", layer_id=1)
+        pb = _pad("B.1", 8.0, 10.0, w=1.0, h=1.0, net="OV", layer_id=1)
+        tr_ov = {
+            "OV": [
+                {"layer_id": 1, "x1_mm": 5.0, "y1_mm": 10.0, "x2_mm": 6.0, "y2_mm": 10.0, "width_mil": 7.874, "width_mm": 0.20},
+                {"layer_id": 1, "x1_mm": 6.15, "y1_mm": 10.0, "x2_mm": 8.0, "y2_mm": 10.0, "width_mil": 7.874, "width_mm": 0.20},
+            ]
+        }
+        self.assertEqual(check_pcb_dfm(_insp(pads=[pa, pb], tracks=tr_ov))["checks"][3]["status"], "PASS")
+
+        # 4) Two 1x1 same-net pads at center distance 0.8 mm (direct copper contact, no tracks/pours) -> MUST PASS!
+        pc1 = _pad("C1.1", 10.0, 10.0, w=1.0, h=1.0, net="DIR", layer_id=1)
+        pc2 = _pad("C2.1", 10.8, 10.0, w=1.0, h=1.0, net="DIR", layer_id=1)
+        self.assertEqual(check_pcb_dfm(_insp(pads=[pc1, pc2]))["checks"][3]["status"], "PASS")
+        # While 1.0 + 1 mil apart -> MUST FAIL!
+        pc3 = _pad("C3.1", 11.0 + gap, 10.0, w=1.0, h=1.0, net="DIR_GAP", layer_id=1)
+        pc4 = _pad("C4.1", 10.0, 10.0, w=1.0, h=1.0, net="DIR_GAP", layer_id=1)
+        self.assertEqual(check_pcb_dfm(_insp(pads=[pc3, pc4]))["checks"][3]["status"], "FAIL")
+
+        # 5) Via layer span: blind 1->15 must NOT bridge 1->2; unusedInnerLayers=[15] must NOT bridge L15; unknown blind -> VIA_LAYER_SPAN_UNKNOWN.
+        pt = _pad("T.1", 10.0, 10.0, net="SP", layer_id=1)
+        pb2 = _pad("B.1", 10.0, 10.0, net="SP", layer_id=2)
+        v_blind_ok = {"id": "vb", "net": "SP", "cx_mm": 10.0, "cy_mm": 10.0, "outer_diameter_mm": 0.6, "via_type": "BLIND", "from_layer": 1, "to_layer": 15}
+        self.assertEqual(check_pcb_dfm(_insp(pads=[pt, pb2], vias=[v_blind_ok]))["checks"][3]["status"], "FAIL")
+
+        v_unk = {"id": "vu", "net": "SP", "cx_mm": 10.0, "cy_mm": 10.0, "outer_diameter_mm": 0.6, "via_type": "BLIND"}
+        r_unk = check_pcb_dfm(_insp(pads=[pt, pb2], vias=[v_unk]))
+        self.assertEqual(r_unk["checks"][3]["status"], "FAIL")
+        self.assertIn("VIA_LAYER_SPAN_UNKNOWN", {f["code"] for f in r_unk["checks"][3]["findings"]})
+
+        v_unused = {"id": "vui", "net": "IN", "cx_mm": 10.0, "cy_mm": 10.0, "outer_diameter_mm": 0.6, "unused_inner_layers": [15]}
+        pi1 = _pad("I1.1", 10.0, 10.0, net="IN", layer_id=1)
+        pi15 = _pad("I2.1", 10.0, 10.0, net="IN", layer_id=15)
+        self.assertEqual(check_pcb_dfm(_insp(pads=[pi1, pi15], vias=[v_unused]))["checks"][3]["status"], "FAIL")
+
+        v_npth = {"id": "vn", "net": "NP", "cx_mm": 10.0, "cy_mm": 10.0, "outer_diameter_mm": 0.6, "plated": False}
+        self.assertEqual(check_pcb_dfm(_insp(pads=[_pad("N1.1", 10.0, 10.0, net="NP", layer_id=1), _pad("N2.1", 10.0, 10.0, net="NP", layer_id=2)], vias=[v_npth]))["checks"][3]["status"], "FAIL")
+
+    def test_p0_06_outline_backtrack_bowtie_and_slot_inside_pad(self):
+        # 1) Backtrack outline (0,0)->(10,0)->(0,0) -> DFM-02 FAIL (OUTLINE_DEGENERATE)
+        backtrack = [
+            {"x1_mm": 0.0, "y1_mm": 0.0, "x2_mm": 10.0, "y2_mm": 0.0, "kind": "line"},
+            {"x1_mm": 10.0, "y1_mm": 0.0, "x2_mm": 0.0, "y2_mm": 0.0, "kind": "line"},
+        ]
+        r_bt = check_pcb_dfm(_insp(outline=backtrack))
+        self.assertEqual(r_bt["checks"][1]["status"], "FAIL")
+        self.assertIn("OUTLINE_DEGENERATE", {f["code"] for f in r_bt["checks"][1]["findings"]})
+
+        # 2) Self-intersecting bowtie outline -> DFM-02 FAIL (OUTLINE_SELF_INTERSECTING)
+        bowtie = [
+            {"x1_mm": 0.0, "y1_mm": 0.0, "x2_mm": 10.0, "y2_mm": 10.0, "kind": "line"},
+            {"x1_mm": 10.0, "y1_mm": 10.0, "x2_mm": 10.0, "y2_mm": 0.0, "kind": "line"},
+            {"x1_mm": 10.0, "y1_mm": 0.0, "x2_mm": 0.0, "y2_mm": 10.0, "kind": "line"},
+            {"x1_mm": 0.0, "y1_mm": 10.0, "x2_mm": 0.0, "y2_mm": 0.0, "kind": "line"},
+        ]
+        r_bow = check_pcb_dfm(_insp(outline=bowtie))
+        self.assertEqual(r_bow["checks"][1]["status"], "FAIL")
+        self.assertIn("OUTLINE_SELF_INTERSECTING", {f["code"] for f in r_bow["checks"][1]["findings"]})
+
+        # 3) 20x20 outer frame with 0.4x0.4 internal cutout slot inside a 6x6 pad -> DFM-01 FAIL (OUTLINE_CUTS_COPPER)
+        slot = [
+            {"x1_mm": 9.8, "y1_mm": 9.8, "x2_mm": 10.2, "y2_mm": 9.8, "kind": "line"},
+            {"x1_mm": 10.2, "y1_mm": 9.8, "x2_mm": 10.2, "y2_mm": 10.2, "kind": "line"},
+            {"x1_mm": 10.2, "y1_mm": 10.2, "x2_mm": 9.8, "y2_mm": 10.2, "kind": "line"},
+            {"x1_mm": 9.8, "y1_mm": 10.2, "x2_mm": 9.8, "y2_mm": 9.8, "kind": "line"},
+        ]
+        big_pad = _pad("P1.1", cx=10.0, cy=10.0, w=6.0, h=6.0)
+        r_slot = check_pcb_dfm(_insp(outline=_rect_outline_mm(20.0, 20.0) + slot, pads=[big_pad]))
+        self.assertEqual(r_slot["checks"][0]["status"], "FAIL")
+        self.assertIn("OUTLINE_CUTS_COPPER", {f["code"] for f in r_slot["checks"][0]["findings"]})
+
+        big_via = {"id": "vb", "net": "GND", "cx_mm": 10.0, "cy_mm": 10.0, "hole_diameter_mm": 0.3, "outer_diameter_mm": 2.0}
+        r_vslot = check_pcb_dfm(_insp(outline=_rect_outline_mm(20.0, 20.0) + slot, vias=[big_via]))
+        self.assertEqual(r_vslot["checks"][0]["status"], "FAIL")
+        self.assertIn("OUTLINE_CUTS_COPPER", {f["code"] for f in r_vslot["checks"][0]["findings"]})
+
+    def test_p1_05_dfm03_separates_narrowest_from_lowest_ampacity_and_flags_unmatched_rails(self):
+        from jlc_fabgate.dfm import _check_dfm_03_power_ampacity
+
+        # Outer 7 mil + inner 12 mil on VCC -> MUST warn on outer 7 mil AND record both segments!
+        tracks = {
+            "VCC": [
+                {"layer_id": 1, "layer_type": "TOP", "x1_mm": 5.0, "y1_mm": 5.0, "x2_mm": 10.0, "y2_mm": 5.0, "width_mil": 7.0, "width_mm": 0.1778},
+                {"layer_id": 15, "layer_type": "SIGNAL", "x1_mm": 10.0, "y1_mm": 5.0, "x2_mm": 20.0, "y2_mm": 5.0, "width_mil": 12.0, "width_mm": 0.3048},
+            ],
+            "ZERO_W": [
+                {"layer_id": 1, "layer_type": "TOP", "x1_mm": 5.0, "y1_mm": 12.0, "x2_mm": 10.0, "y2_mm": 12.0, "width_mil": 0.0, "width_mm": 0.0},
+            ],
+        }
+        r = check_pcb_dfm(_insp(tracks=tracks, pours={"POUR_ONLY": [{"layer_id": 1, "geometry_status": "unknown"}]}), order_config={"rail_currents_a": {"VCC": 0.3, "BATT": 5.0, "POUR_ONLY": 1.0, "ZERO_W": 1.0}})
+        c3 = r["checks"][2]
+        self.assertEqual(c3["status"], "FAIL")
+        vcc = next(p for p in c3["power_nets"] if p["net"] == "VCC")
+        self.assertEqual(vcc["min_width_mil"], 7.0)
+        self.assertEqual(vcc["min_width_layer_zone"], "outer")
+        self.assertEqual(vcc["lowest_ampacity_width_mil"], 12.0)
+        self.assertEqual(vcc["layer_zone"], "inner")
+        self.assertIsNotNone(vcc["margin_dt10_a"])
+        self.assertIsNotNone(vcc["margin_dt20_a"])
+        codes = {(f["code"], f.get("target")) for f in c3["findings"]}
+        self.assertIn(("POWER_TRACE_NARROW_LT_10MIL", "VCC"), codes)
+        self.assertIn(("POWER_RAIL_NOT_FOUND", "BATT"), codes)
+        self.assertIn(("POWER_RAIL_POUR_ONLY_UNVERIFIED", "POUR_ONLY"), codes)
+        self.assertIn(("POWER_RAIL_NO_VALID_WIDTH", "ZERO_W"), codes)
+
+        # Direct call guards against non-positive copper thickness / rail current
+        c3_bad, _ = _check_dfm_03_power_ampacity(tracks, {"outer_copper_oz": 0, "rail_currents_a": {"VCC": 0}})
+        self.assertEqual(c3_bad["status"], "FAIL")
+        bad_codes = {f["code"] for f in c3_bad["findings"]}
+        self.assertIn("INVALID_COPPER_THICKNESS", bad_codes)
+        self.assertIn("INVALID_RAIL_CURRENT", bad_codes)
+
+    def test_p2_02_rotated_ellipse_and_oval_exact_edge_clearance_and_no_bbox_contact(self):
+        # 1) 2x1 ellipse rotated 45 deg, center 1.28 mm from straight edge y=0:
+        # exact = 1.28 - sqrt(0.625) = 0.48943 mm -> WARN (NOT rotated-rect bbox 0.219 mm FAIL!)
+        def make_rot_pad(pin_id: str, cx: float, cy: float, w: float, h: float, rot: float, shape: str, net: str = "", approx: str = "exact") -> dict:
+            rad = math.radians(rot)
+            hx = (w / 2.0) * abs(math.cos(rad)) + (h / 2.0) * abs(math.sin(rad))
+            hy = (w / 2.0) * abs(math.sin(rad)) + (h / 2.0) * abs(math.cos(rad))
+            return {
+                "designator": pin_id.split(".")[0],
+                "pad_num": "1",
+                "pin_id": pin_id,
+                "net": net,
+                "layer_id": 1,
+                "is_tht": False,
+                "shape": shape,
+                "geometry_approx": approx,
+                "cx_mm": cx,
+                "cy_mm": cy,
+                "width_mm": w,
+                "height_mm": h,
+                "rot_deg": rot,
+                "radius_mm": None,
+                "min_x_mm": cx - hx,
+                "min_y_mm": cy - hy,
+                "max_x_mm": cx + hx,
+                "max_y_mm": cy + hy,
+            }
+
+        ell = make_rot_pad("E1.1", cx=10.0, cy=1.28, w=2.0, h=1.0, rot=45.0, shape="ellipse")
+        r_ell = check_pcb_dfm(_insp(pads=[ell]))
+        self.assertEqual(r_ell["checks"][0]["status"], "WARN")
+        self.assertAlmostEqual(r_ell["checks"][0]["min_clearance_mm"], 0.489, delta=0.002)
+
+        # 2) 2x1 oval (stadium) rotated 45 deg, center 1.28 mm from y=0:
+        # exact = 1.28 - (0.5*sin(45) + 0.5) = 0.42645 mm -> WARN
+        ov = make_rot_pad("O1.1", cx=10.0, cy=1.28, w=2.0, h=1.0, rot=45.0, shape="oval")
+        r_ov = check_pcb_dfm(_insp(pads=[ov]))
+        self.assertEqual(r_ov["checks"][0]["status"], "WARN")
+        self.assertAlmostEqual(r_ov["checks"][0]["min_clearance_mm"], 0.426, delta=0.002)
+
+        # 3) Track touching ONLY the empty corner of the rotated ellipse's bbox MUST NOT connect in DFM-04!
+        # Bbox top-left corner is (10 - 1.0607, 10 + 1.0607); route strictly outside the ellipse body.
+        ell_a = make_rot_pad("EA.1", cx=10.0, cy=10.0, w=2.0, h=1.0, rot=45.0, shape="ellipse", net="ELL")
+        ell_b = make_rot_pad("EB.1", cx=20.0, cy=10.0, w=2.0, h=1.0, rot=0.0, shape="rect", net="ELL")
+        corner_x, corner_y = 10.0 - 0.90, 10.0 + 0.90  # inside bbox, well outside true ellipse!
+        tr_corner = {
+            "ELL": [
+                {"layer_id": 1, "x1_mm": corner_x, "y1_mm": corner_y, "x2_mm": corner_x, "y2_mm": 14.0, "width_mil": 4.0, "width_mm": 0.1},
+                {"layer_id": 1, "x1_mm": corner_x, "y1_mm": 14.0, "x2_mm": 20.0, "y2_mm": 14.0, "width_mil": 4.0, "width_mm": 0.1},
+                {"layer_id": 1, "x1_mm": 20.0, "y1_mm": 14.0, "x2_mm": 20.0, "y2_mm": 10.0, "width_mil": 4.0, "width_mm": 0.1},
+            ]
+        }
+        self.assertEqual(check_pcb_dfm(_insp(pads=[ell_a, ell_b], tracks=tr_corner))["checks"][3]["status"], "FAIL")
+
+        # 4) Unverified conservative bbox approximation turns clearance FAIL into WARN review, never fakes contact.
+        poly_approx = make_rot_pad("U1.1", cx=10.0, cy=1.28, w=2.0, h=1.0, rot=45.0, shape="rect", net="APX", approx="rotated_rect_bbox_conservative")
+        u2_near = make_rot_pad("U2.1", cx=10.0, cy=2.50, w=0.5, h=0.5, rot=0.0, shape="rect", net="APX")
+        r_apx = check_pcb_dfm(_insp(pads=[poly_approx, u2_near]))
+        self.assertEqual(r_apx["checks"][0]["status"], "WARN")
+        self.assertIn("EDGE_CLEARANCE_APPROX_REVIEW", {f["code"] for f in r_apx["checks"][0]["findings"]})
+        self.assertEqual(r_apx["checks"][3]["status"], "FAIL")
+
+    def test_p2_new_01_overcurrent_message_separates_ws_and_ns_coords(self):
+        # Outer 7 mil (narrowest width ns) vs inner 12 mil (lowest ampacity ws) at distinct coords.
+        tracks = {
+            "VCC": [
+                {"layer_id": 1, "layer_type": "TOP", "x1_mm": 1.0, "y1_mm": 2.0, "x2_mm": 6.0, "y2_mm": 2.0, "width_mil": 7.0, "width_mm": 0.1778},
+                {"layer_id": 15, "layer_type": "SIGNAL", "x1_mm": 10.0, "y1_mm": 5.0, "x2_mm": 20.0, "y2_mm": 5.0, "width_mil": 12.0, "width_mm": 0.3048},
+            ],
+        }
+        r = check_pcb_dfm(_insp(tracks=tracks), order_config={"rail_currents_a": {"VCC": 1.5}})
+        oc = next(f for f in r["checks"][2]["findings"] if f["code"] == "POWER_TRACE_OVERCURRENT")
+        msg = oc["message"]
+        self.assertIn("最低载流段坐标 (10.00, 5.00) → (20.00, 5.00) mm", msg)
+        self.assertIn("最窄线宽段 7.00 mil，坐标 (1.00, 2.00) → (6.00, 2.00) mm", msg)
+
+    def test_p2_new_02_parsed_ellipse_pad_45deg_uses_exact_stadium_clearance(self):
+        from jlc_fabgate.parser import MIL_TO_MM, _transform_pad_geometry
+
+        w_mil = 2.0 / MIL_TO_MM
+        h_mil = 1.0 / MIL_TO_MM
+        cx_mil = 1.28 / MIL_TO_MM
+        cy_mil = 10.0 / MIL_TO_MM
+        pg = _transform_pad_geometry(
+            "E1",
+            {"x": cx_mil, "y": cy_mil, "angle": 45.0},
+            1,
+            {"num": "1", "layerId": 1, "centerX": 0.0, "centerY": 0.0, "defaultPad": {"padType": "ELLIPSE", "width": w_mil, "height": h_mil}},
+            "SIG",
+        )
+        self.assertIsNotNone(pg)
+        self.assertEqual(pg["shape"], "oval")
+        self.assertEqual(pg["raw_pad_type"], "ELLIPSE")
+        self.assertEqual(pg["geometry_approx"], "exact")
+        res = check_pcb_dfm(_insp(pads=[pg]))
+        self.assertEqual(res["checks"][0]["status"], "WARN")
+        self.assertAlmostEqual(res["checks"][0]["min_clearance_mm"], 0.426, delta=0.002)
+
 
 class CatalogCsvImporterTest(unittest.TestCase):
     def test_import_cdfer_and_cn_csv_and_catalog_meta(self):

@@ -19,19 +19,32 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import io
 import json
+import math
+import os
 import re
 import sqlite3
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
-from build_catalog_snapshot import DEFAULT_OUT, DEFAULT_SEED, create_schema
+from build_catalog_snapshot import (
+    DEFAULT_OUT,
+    DEFAULT_SEED,
+    PART_COLUMNS,
+    _status_counts,
+    _verify_sqlite_integrity_and_count,
+    create_schema,
+    normalize_seed_part,
+)
 
 OHM_MULT = {
     "mΩ": 1e-3,
@@ -64,14 +77,43 @@ ESR_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*(mΩ|Ω|ohm)", re.IGNORECASE)
 DIELECTRIC_RE = re.compile(r"\b(C0G|NP0|X7R|X6S|X5R|Y5V|Z5U)\b", re.IGNORECASE)
 
 
+_LCSC_HEADERS = ("lcsc", "lcsc part", "supplier part", "商品编号", "立创商城编号")
+_ALLOWED_EVIDENCE_STATUSES = {"verified", "pending_login", "pending_source", "unverified"}
+
+
 def _norm_lcsc(raw: str | None) -> str | None:
-    if not raw:
+    if raw is None:
         return None
     s = raw.strip().upper()
-    if re.fullmatch(r"\d{3,}", s):
+    if not s:
+        return None
+    if re.fullmatch(r"\d+", s):
         return f"C{s}"
-    m = re.search(r"\b(C\d{3,})\b", s)
-    return m.group(1) if m else None
+    if re.fullmatch(r"C\d+", s):
+        return s
+    raise ValueError(f"非法立创编号格式：{raw!r}（须符合 ^C\\d+$ 或纯数字）")
+
+
+def _validate_http_url(raw: str, *, lcsc: str) -> str:
+    url = raw.strip()
+    if not url:
+        return ""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or any(ch.isspace() for ch in url):
+        raise ValueError(f"{lcsc} 存在非法 source_url：{raw!r}（仅允许 http(s):// URL）")
+    return url
+
+
+def _validate_parsed_number(val: float | None, field: str, lcsc: str, *, positive: bool) -> float | None:
+    if val is None:
+        return None
+    if not math.isfinite(val):
+        raise ValueError(f"{lcsc} 字段 {field} 非有限数值：{val!r}")
+    if positive and val <= 0.0:
+        raise ValueError(f"{lcsc} 字段 {field} 必须大于 0：{val!r}")
+    if not positive and val < 0.0:
+        raise ValueError(f"{lcsc} 字段 {field} 必须非负：{val!r}")
+    return val
 
 
 def _pick(row: dict[str, str], *names: str) -> str:
@@ -84,7 +126,10 @@ def _pick(row: dict[str, str], *names: str) -> str:
 
 
 def _parse_ohms(raw: str) -> float | None:
-    t = raw.strip().replace("ω", "Ω").replace("R", "Ω") if raw.strip().endswith("R") else raw.strip().replace("ω", "Ω")
+    raw_s = raw.strip()
+    if raw_s.startswith("-"):
+        raise ValueError(f"电阻阻值不可为负数：{raw!r}")
+    t = raw_s.replace("ω", "Ω").replace("R", "Ω") if raw_s.endswith("R") else raw_s.replace("ω", "Ω")
     m = RES_RE.match(t)
     if not m:
         return None
@@ -102,7 +147,10 @@ def _parse_ohms(raw: str) -> float | None:
 
 
 def _parse_farads(raw: str) -> float | None:
-    m = CAP_RE.search(raw.strip())
+    raw_s = raw.strip()
+    if re.search(r"(?:^|\s)-\s*\d", raw_s):
+        raise ValueError(f"电容容值不可为负数：{raw!r}")
+    m = CAP_RE.search(raw_s)
     if not m:
         return None
     val = float(m.group(1))
@@ -116,7 +164,10 @@ def _parse_farads(raw: str) -> float | None:
 
 
 def _parse_voltage(raw: str) -> float | None:
-    m = VOLT_RE.search(raw.strip())
+    raw_s = raw.strip()
+    if re.search(r"(?:^|\s)-\s*\d", raw_s):
+        raise ValueError(f"耐压不可为负数：{raw!r}")
+    m = VOLT_RE.search(raw_s)
     if not m:
         return None
     val = float(m.group(1))
@@ -124,12 +175,18 @@ def _parse_voltage(raw: str) -> float | None:
 
 
 def _parse_tolerance(raw: str) -> float | None:
-    m = TOL_RE.search(raw.strip())
+    raw_s = raw.strip()
+    if raw_s.startswith("-") and not raw_s.startswith("±"):
+        raise ValueError(f"精度公差不可为负数：{raw!r}")
+    m = TOL_RE.search(raw_s)
     return float(m.group(1)) if m else None
 
 
 def _parse_power_mw(raw: str) -> float | None:
-    m = PWR_RE.search(raw.strip())
+    raw_s = raw.strip()
+    if re.search(r"(?:^|\s)-\s*\d", raw_s):
+        raise ValueError(f"额定功率不可为负数：{raw!r}")
+    m = PWR_RE.search(raw_s)
     if not m:
         return None
     if m.group(1) and m.group(2):
@@ -140,7 +197,10 @@ def _parse_power_mw(raw: str) -> float | None:
 
 
 def _parse_esr_mohm(raw: str) -> float | None:
-    m = ESR_RE.search(raw.strip())
+    raw_s = raw.strip()
+    if re.search(r"(?:^|\s)-\s*\d", raw_s):
+        raise ValueError(f"ESR 不可为负数：{raw!r}")
+    m = ESR_RE.search(raw_s)
     if not m:
         return None
     val = float(m.group(1))
@@ -151,17 +211,33 @@ def _parse_esr_mohm(raw: str) -> float | None:
 
 
 def _classify_library(raw_lib: str, raw_basic_flag: str, raw_preferred: str) -> str:
+    """Strictly classify library ownership; returns 'unknown' for typos/missing/conflicting values."""
     lib = raw_lib.strip().lower()
-    if lib in ("base", "basic", "基础库"):
+    basic_on = raw_basic_flag.strip().lower() in ("1", "true", "yes")
+    pref_on = raw_preferred.strip().lower() in ("1", "true", "yes")
+
+    lib_from_col: str | None = None
+    if lib:
+        if lib in ("base", "basic", "基础库"):
+            lib_from_col = "basic"
+        elif lib in ("expand", "extended", "扩展库", "促销扩展库", "preferred"):
+            lib_from_col = "extended"
+        else:
+            return "unknown"
+
+    if lib_from_col == "basic" and pref_on:
+        return "unknown"
+    if lib_from_col == "extended" and basic_on:
+        return "unknown"
+    if lib_from_col is not None:
+        return lib_from_col
+    if basic_on and pref_on:
+        return "unknown"
+    if basic_on:
         return "basic"
-    if lib in ("expand", "extended", "扩展库", "促销扩展库", "preferred"):
+    if pref_on:
         return "extended"
-    if raw_basic_flag.strip() in ("1", "true", "yes"):
-        return "basic"
-    if raw_preferred.strip() in ("1", "true", "yes"):
-        return "extended"
-    # Conservative fallback: unknown defaults to extended, never silently basic.
-    return "extended"
+    return "unknown"
 
 
 def _infer_category(mpn: str, pkg: str, desc: str, attrs: dict[str, Any], raw_cat: str) -> str:
@@ -202,22 +278,35 @@ def _row_to_part(row: dict[str, str]) -> dict[str, Any] | None:
         return None
     mpn = _pick(row, "mfr", "MFR.Part", "MPN", "Part Number", "型号") or lcsc
     manufacturer = _pick(row, "manufacturer", "品牌", "Brand") or None
-    package = (_pick(row, "package", "Package", "Footprint", "封装") or "UNKNOWN").strip()
+    package = _pick(row, "package", "Package", "Footprint", "封装").strip()
+    if not package:
+        raise ValueError(f"{lcsc} 缺少封装（package）")
     description = _pick(row, "description", "Description", "描述", "LCSC Part Name")
     raw_lib = _pick(row, "library_type", "Library Type", "库类型", "Library")
     raw_basic = _pick(row, "basic")
     raw_pref = _pick(row, "preferred")
     library = _classify_library(raw_lib, raw_basic, raw_pref)
 
+    source_url = _validate_http_url(_pick(row, "source_url", "Source URL", "url", "URL"), lcsc=lcsc)
+    raw_status = _pick(row, "cn_verified_status", "verified_status").lower()
+    if raw_status:
+        if raw_status not in _ALLOWED_EVIDENCE_STATUSES:
+            raise ValueError(f"{lcsc} 存在非法 cn_verified_status：{raw_status!r}")
+        if raw_status == "verified" and not source_url:
+            raise ValueError(f"{lcsc} 标记为 verified 但缺少合法 http(s):// source_url")
+        cn_verified_status = raw_status
+    else:
+        # CSV import never auto-upgrades rows to verified.
+        cn_verified_status = "pending_source" if not source_url else "unverified"
+    verified_date = _pick(row, "verified_date", "checked_date") or None
+
     attrs: dict[str, Any] = {}
     raw_attrs = _pick(row, "attributes", "Attributes")
     if raw_attrs:
-        try:
-            parsed = json.loads(raw_attrs)
-            if isinstance(parsed, dict):
-                attrs = parsed
-        except json.JSONDecodeError:
-            attrs = {}
+        parsed = json.loads(raw_attrs)
+        if not isinstance(parsed, dict):
+            raise ValueError(f"{lcsc} attributes 必须是 JSON 对象")
+        attrs = parsed
 
     raw_cat = _pick(row, "category", "First Category", "Category", "类别")
     category = _infer_category(mpn, package, description, attrs, raw_cat)
@@ -320,6 +409,13 @@ def _row_to_part(row: dict[str, str]) -> dict[str, Any] | None:
                     brief.append(str(attrs[k]))
             description = f"{mpn} {pkg_norm}" + (f" ({', '.join(brief[:3])})" if brief else "")
 
+    value_ohms = _validate_parsed_number(value_ohms, "value_ohms", lcsc, positive=False)
+    value_farads = _validate_parsed_number(value_farads, "value_farads", lcsc, positive=True)
+    tolerance_pct = _validate_parsed_number(tolerance_pct, "tolerance_pct", lcsc, positive=False)
+    voltage_v = _validate_parsed_number(voltage_v, "voltage_v", lcsc, positive=True)
+    power_mw = _validate_parsed_number(power_mw, "power_mw", lcsc, positive=True)
+    esr_mohm = _validate_parsed_number(esr_mohm, "esr_mohm", lcsc, positive=False)
+
     return {
         "lcsc": lcsc,
         "mpn": mpn,
@@ -336,6 +432,14 @@ def _row_to_part(row: dict[str, str]) -> dict[str, Any] | None:
         "esr_mohm": esr_mohm,
         "library": library,
         "description": description,
+        "cn_verified_status": cn_verified_status,
+        "verified_date": verified_date,
+        "source_url": source_url,
+        "raw_library_fields": {
+            "library_type": raw_lib,
+            "basic": raw_basic,
+            "preferred": raw_pref,
+        },
     }
 
 
@@ -343,31 +447,74 @@ def merge_csv_into_parts(
     csv_path: Path,
     base_parts: list[dict[str, Any]],
     *,
+    encoding: str = "utf-8-sig",
     library_filter: str = "all",
     include_lcsc: set[str] | None = None,
     preserve_seed: bool = True,
+    quarantined: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     raw_bytes = csv_path.read_bytes()
     csv_sha = hashlib.sha256(raw_bytes).hexdigest()
-    text = raw_bytes.decode("utf-8-sig", errors="replace")
-    reader = csv.DictReader(text.splitlines())
+    # Strict decode: never silently corrupt non-UTF-8 bytes with replacement characters.
+    text = raw_bytes.decode(encoding)
+    reader = csv.DictReader(
+        io.StringIO(text, newline=""),
+        strict=True,
+        restkey="__extra_cols__",
+        restval="__missing_col__",
+    )
+    fieldnames = reader.fieldnames
+    if not fieldnames:
+        raise ValueError(f"CSV 缺少表头：{csv_path}")
+    lower_headers = {h.strip().lower() for h in fieldnames if h is not None}
+    if not any(h in lower_headers for h in _LCSC_HEADERS):
+        raise ValueError(f"CSV 缺少立创编号列（支持：{', '.join(_LCSC_HEADERS)}），实际表头：{fieldnames}")
 
     by_lcsc: dict[str, dict[str, Any]] = {
         str(p["lcsc"]).strip().upper(): dict(p) for p in base_parts
     }
     include_norm = {c.strip().upper() for c in include_lcsc} if include_lcsc else None
+    seen_csv_lcsc: set[str] = set()
+    data_row_count = 0
 
-    for row in reader:
+    for row_idx, row in enumerate(reader, start=2):
+        if "__extra_cols__" in row:
+            raise ValueError(f"CSV 第 {row_idx} 行列数多于表头：{row['__extra_cols__']}")
+        if any(v == "__missing_col__" for v in row.values()):
+            raise ValueError(f"CSV 第 {row_idx} 行列数少于表头")
+        if not any((v or "").strip() for v in row.values()):
+            continue
+        data_row_count += 1
         part = _row_to_part(row)
         if part is None:
-            continue
+            raise ValueError(f"CSV 第 {row_idx} 行缺少立创编号")
         lcsc = part["lcsc"]
+        if lcsc in seen_csv_lcsc:
+            raise ValueError(f"CSV 存在重复立创编号：{lcsc}（第 {row_idx} 行）")
+        seen_csv_lcsc.add(lcsc)
+
+        raw_lib_info = part.pop("raw_library_fields", {})
+        if part["library"] == "unknown":
+            entry = {
+                "row_no": row_idx,
+                "lcsc": lcsc,
+                "reason": "unknown_or_conflicting_library",
+                "raw_library_fields": raw_lib_info,
+                "part": part,
+            }
+            if quarantined is not None:
+                quarantined.append(entry)
+            continue
+
         is_forced = include_norm is not None and lcsc in include_norm
         if library_filter == "basic" and part["library"] != "basic" and not is_forced:
             continue
         if preserve_seed and lcsc in by_lcsc:
             continue
         by_lcsc[lcsc] = part
+
+    if data_row_count == 0:
+        raise ValueError(f"CSV 未包含任何有效数据行：{csv_path}")
 
     merged = sorted(by_lcsc.values(), key=lambda p: (p["category"], p["package"], int(p["lcsc"][1:])))
     return merged, csv_sha
@@ -384,70 +531,66 @@ def write_sqlite_snapshot(
     disclaimer: str = "",
 ) -> dict[str, str]:
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    if out_path.exists():
-        out_path.unlink()
-    conn = sqlite3.connect(out_path)
+    tmp_path: Path | None = None
     try:
-        create_schema(conn)
-        for p in parts:
+        with tempfile.NamedTemporaryFile(
+            dir=out_path.parent,
+            prefix=f".{out_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+
+        conn = sqlite3.connect(tmp_path)
+        try:
+            create_schema(conn)
+            placeholders = ", ".join("?" for _ in PART_COLUMNS)
+            col_sql = ", ".join(PART_COLUMNS)
+            for p in parts:
+                conn.execute(
+                    f"INSERT INTO parts ({col_sql}) VALUES ({placeholders})",
+                    normalize_seed_part(p),
+                )
+            meta = {
+                "schema_version": schema_version,
+                "built_at": built_at,
+                "source_name": source_name,
+                "source_sha256": source_sha256,
+                "part_count": str(len(parts)),
+                "basic_count": str(sum(1 for p in parts if str(p["library"]).lower() == "basic")),
+                "extended_count": str(sum(1 for p in parts if str(p["library"]).lower() == "extended")),
+                **_status_counts(parts),
+                "disclaimer": disclaimer,
+            }
+            conn.executemany("INSERT INTO metadata (key, value) VALUES (?, ?)", list(meta.items()))
             conn.execute(
                 """
-                INSERT INTO parts (
-                    lcsc, mpn, manufacturer, category, package,
-                    value_ohms, value_farads, tolerance_pct, voltage_v,
-                    power_mw, dielectric, cap_type, esr_mohm, library, description
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO catalog_meta (
+                    source_name, built_at, part_count, basic_count,
+                    extended_count, source_sha256, schema_version, disclaimer
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    str(p["lcsc"]).strip().upper(),
-                    str(p["mpn"]),
-                    p.get("manufacturer"),
-                    str(p["category"]).lower(),
-                    str(p["package"]).upper(),
-                    p.get("value_ohms"),
-                    p.get("value_farads"),
-                    p.get("tolerance_pct"),
-                    p.get("voltage_v"),
-                    p.get("power_mw"),
-                    p.get("dielectric"),
-                    p.get("cap_type"),
-                    p.get("esr_mohm"),
-                    str(p["library"]).lower(),
-                    p.get("description", ""),
+                    meta["source_name"],
+                    meta["built_at"],
+                    int(meta["part_count"]),
+                    int(meta["basic_count"]),
+                    int(meta["extended_count"]),
+                    meta["source_sha256"],
+                    meta["schema_version"],
+                    meta["disclaimer"],
                 ),
             )
-        meta = {
-            "schema_version": schema_version,
-            "built_at": built_at,
-            "source_name": source_name,
-            "source_sha256": source_sha256,
-            "part_count": str(len(parts)),
-            "basic_count": str(sum(1 for p in parts if str(p["library"]).lower() == "basic")),
-            "extended_count": str(sum(1 for p in parts if str(p["library"]).lower() == "extended")),
-            "disclaimer": disclaimer,
-        }
-        conn.executemany("INSERT INTO metadata (key, value) VALUES (?, ?)", list(meta.items()))
-        conn.execute(
-            """
-            INSERT INTO catalog_meta (
-                source_name, built_at, part_count, basic_count,
-                extended_count, source_sha256, schema_version, disclaimer
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                meta["source_name"],
-                meta["built_at"],
-                int(meta["part_count"]),
-                int(meta["basic_count"]),
-                int(meta["extended_count"]),
-                meta["source_sha256"],
-                meta["schema_version"],
-                meta["disclaimer"],
-            ),
-        )
-        conn.commit()
+            conn.commit()
+        finally:
+            conn.close()
+
+        _verify_sqlite_integrity_and_count(tmp_path, len(parts))
+        os.replace(tmp_path, out_path)
+        tmp_path = None
     finally:
-        conn.close()
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
     return meta
 
 
@@ -463,6 +606,8 @@ def main() -> int:
     parser.add_argument("--library-filter", choices=["all", "basic"], default="all", help="导入全部或仅基础库（basic）")
     parser.add_argument("--include-lcsc", help="逗号分隔的额外强制包含料号列表（如 C7593,C8734）")
     parser.add_argument("--no-preserve-seed", action="store_true", help="允许 CSV 覆盖基础种子中的同料号条目")
+    parser.add_argument("--encoding", default="utf-8-sig", help="输入 CSV 编码（严格解码，默认 utf-8-sig，例如 gb18030/gbk）")
+    parser.add_argument("--quarantine-out", type=Path, help="可选：输出未知/冲突库别隔离记录 JSON 路径")
     parser.add_argument("--source-name", help="自定义来源标识（默认使用 CSV 文件名）")
     parser.add_argument("--built-at", help="构建日期（YYYY-MM-DD，默认当天 UTC）")
     args = parser.parse_args()
@@ -487,13 +632,23 @@ def main() -> int:
         if args.include_lcsc
         else None
     )
+    quarantined_rows: list[dict[str, Any]] = []
     merged, csv_sha = merge_csv_into_parts(
         args.csv_file,
         base_parts,
+        encoding=args.encoding,
         library_filter=args.library_filter,
         include_lcsc=include_set,
         preserve_seed=not args.no_preserve_seed,
+        quarantined=quarantined_rows,
     )
+    if args.quarantine_out:
+        args.quarantine_out.parent.mkdir(parents=True, exist_ok=True)
+        args.quarantine_out.write_text(
+            json.dumps(quarantined_rows, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
     built_at = args.built_at or datetime.now(timezone.utc).strftime("%Y-%m-%d")
     source_name = args.source_name or f"csv-import:{args.csv_file.name}"
 
@@ -507,7 +662,22 @@ def main() -> int:
             "parts": merged,
         }
         args.write_seed.parent.mkdir(parents=True, exist_ok=True)
-        args.write_seed.write_text(json.dumps(seed_out, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        seed_payload = json.dumps(seed_out, ensure_ascii=False, indent=2) + "\n"
+        tmp_seed: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=args.write_seed.parent,
+                prefix=f".{args.write_seed.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tf:
+                tmp_seed = Path(tf.name)
+            tmp_seed.write_text(seed_payload, encoding="utf-8", newline="\n")
+            os.replace(tmp_seed, args.write_seed)
+            tmp_seed = None
+        finally:
+            if tmp_seed is not None and tmp_seed.exists():
+                tmp_seed.unlink(missing_ok=True)
 
     out_sha_src = csv_sha if not args.write_seed else hashlib.sha256(args.write_seed.read_bytes()).hexdigest()
     meta = write_sqlite_snapshot(
@@ -519,7 +689,18 @@ def main() -> int:
         schema_version="1.1",
         disclaimer=disclaimer,
     )
-    print(json.dumps({"output": str(args.out), "sqlite_size_bytes": args.out.stat().st_size, "metadata": meta}, ensure_ascii=False, indent=2))
+    print(
+        json.dumps(
+            {
+                "output": str(args.out),
+                "sqlite_size_bytes": args.out.stat().st_size,
+                "quarantined_count": len(quarantined_rows),
+                "metadata": meta,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
     return 0
 
 

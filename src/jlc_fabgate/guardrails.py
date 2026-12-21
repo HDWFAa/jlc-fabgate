@@ -10,8 +10,12 @@ Zero AI guessing: schematic/PCB comments are ignored as untrusted passive text.
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
+
+from .catalog import is_part_verified
+from .validation import validate_order_config
 
 SENSITIVE_PIN_TOKENS = {
     "FB",
@@ -44,7 +48,31 @@ SENSITIVE_NET_RE = re.compile(
 LDO_1117_RE = re.compile(r"(AMS|LM|LD|AZ|AS|AP|NCP)1117", re.IGNORECASE)
 CRYSTAL_DEV_RE = re.compile(r"(XTAL|晶振|谐振器|XL2SI|X3225|X3215|HC-?49|OSCILLATOR)", re.IGNORECASE)
 GROUND_NET_RE = re.compile(r"^(GND|AGND|DGND|PGND|VSS|GND_.*|.*_GND)$", re.IGNORECASE)
-POWER_RAIL_NET_RE = re.compile(r"^(\+?\d+(?:\.\d+)?V\d*|V(?:CC|DD|BUS|BAT|IN|SYS)\w*|\d+V\d+)$", re.IGNORECASE)
+POWER_RAIL_NET_RE = re.compile(r"^(\+?\d+(?:\.\d+)?V\d*|V(?:CC|DD|BUS|BAT|IN|SYS|RAW|MOT|OUT|CORE|REF|CL|CAP|EE|PP)\w*|\d+V\d+)$", re.IGNORECASE)
+POWER_RAIL_HINT_RE = re.compile(
+    r"(?:^|[+_\-\s/])(VIN|VOUT|VDD|VDDA|VDDD|VCC|AVCC|VBUS|VBAT|VSYS|VMOT|VRAW|VPP|VEE|VCL|VCAP|PWR|POWER|RAIL|SUPPLY|BATT|BAT|RAW)(?:$|[+_\-\s/\d])",
+    re.IGNORECASE,
+)
+POWER_PEER_PIN_TOKENS = {
+    "VIN",
+    "VOUT",
+    "VDD",
+    "VDDA",
+    "VDDD",
+    "AVDD",
+    "DVDD",
+    "IOVDD",
+    "VCC",
+    "AVCC",
+    "VBUS",
+    "VBAT",
+    "VSYS",
+    "VCL",
+    "VCAP",
+    "PWR",
+    "SUP",
+}
+UNLABELED_NET_RE = re.compile(r"^\$\d+N\d+$")
 RAIL_VOLT_RE = re.compile(r"(?:^|[+_\-\s])(\d{1,2}(?:\.\d+)?)\s*V(?:$|[_\-\sA-Z0-9])", re.IGNORECASE)
 
 CLASS2_DIELECTRICS = {"X5R", "X7R", "X6S", "Y5V", "Z5U"}
@@ -98,6 +126,29 @@ def _pin_name_is_sensitive(pin_name: str) -> str | None:
     return None
 
 
+def _pin_name_is_power_rail(pin_name: str) -> str | None:
+    tokens = [t for t in re.split(r"[^A-Z0-9]+", pin_name.strip().upper()) if t]
+    for tok in tokens:
+        if tok in POWER_PEER_PIN_TOKENS:
+            return tok
+    return None
+
+
+def _net_looks_like_power_rail(
+    net_name: str, netlist: dict[str, list[dict[str, str]]], self_des: str
+) -> str | None:
+    """Return a concise hint string if net name or peer pins indicate a power/bias rail."""
+    if POWER_RAIL_HINT_RE.search(net_name):
+        return f"net:{net_name}"
+    for peer in netlist.get(net_name, []):
+        if peer.get("designator") == self_des:
+            continue
+        ptok = _pin_name_is_power_rail(str(peer.get("pin_name") or ""))
+        if ptok:
+            return f"{peer.get('designator', '?')}.{peer.get('pin_name', ptok)}"
+    return None
+
+
 def _find_1117_output_nets(
     components: list[dict[str, Any]], netlist: dict[str, list[dict[str, str]]]
 ) -> dict[str, list[str]]:
@@ -142,12 +193,21 @@ def check_safety_guardrails(
     overrides: dict[str, str] | None = None,
     eco_extended_fee_fen: int = 2000,
 ) -> dict[str, Any]:
-    """Run deterministic R/C safety guardrails and whole-part elimination reconciliation."""
-    order = order_config or {}
-    user_rails: dict[str, float] = {
-        str(k): float(v) for k, v in (order.get("rail_voltages") or {}).items()
-    }
-    overrides = {k.upper(): v.lower() for k, v in (overrides or {}).items()}
+    """Run deterministic R/C safety guardrails and whole-part elimination reconciliation.
+
+    Note (P1-03): guardrails output safety states and technical replacement candidates only.
+    Actual integer-fen savings MUST be recalculated by the cost engine (`analyze_bom_cost`)
+    for the real SMT line, coupon count K, full pre/post-swap part set, and overrides.
+    """
+    if type(eco_extended_fee_fen) is not int or eco_extended_fee_fen < 0:
+        raise ValueError(f"eco_extended_fee_fen 必须是非负整数（分），当前值：{eco_extended_fee_fen!r}")
+    order = validate_order_config(order_config)
+    user_rails: dict[str, float] = {}
+    for k, v in (order.get("rail_voltages") or {}).items():
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or float(v) < 0.0:
+            raise ValueError(f"rail_voltages[{k!r}] 必须是非负有限数值，当前值：{v!r}")
+        user_rails[str(k)] = float(v)
+    overrides = {k.strip().upper(): v.strip().lower() for k, v in (overrides or {}).items()}
 
     components = board_inspection.get("components", [])
     netlist: dict[str, list[dict[str, str]]] = board_inspection.get("netlist") or {}
@@ -199,26 +259,102 @@ def check_safety_guardrails(
             reasons.append({"state": new_state, "code": code, "message": message, "evidence": evidence})
 
         # ------------------------------------------------------------------
-        # Check A: High-Voltage Rail Class II MLCC DC-Bias Warning (applies to ALL MLCCs, basic or extended!)
+        # Check 0: Component Pin Coverage & Rail/Signal Classification (P0-07)
         # ------------------------------------------------------------------
         declared_rail_voltages: dict[str, float] = {}
         unknown_rail_nets: list[str] = []
+        unknown_rail_hints: dict[str, str] = {}
+        unlabeled_nets: list[str] = []
+        signal_nets: list[str] = []
+
+        if not netlist_available:
+            pin_coverage_status = "netlist_unavailable"
+        elif not comp_pins or not connected_nets:
+            pin_coverage_status = "missing"
+            mark(
+                "NEEDS_REVIEW",
+                "MISSING_COMPONENT_PINS",
+                "器件引脚或连接网络缺失，无法核验敏感引脚与供电轨压，强制转人工复核并禁止自动换料",
+                {"designator": des, "pin_count": len(comp_pins), "connected_nets": connected_nets},
+            )
+        elif any(not str(p.get("net") or "").strip() for p in comp_pins):
+            pin_coverage_status = "incomplete"
+            mark(
+                "NEEDS_REVIEW",
+                "MISSING_COMPONENT_PINS",
+                "器件存在未标注网络的引脚，引脚覆盖不完整，强制转人工复核并禁止自动换料",
+                {"designator": des, "pin_count": len(comp_pins), "connected_nets": connected_nets},
+            )
+        else:
+            pin_coverage_status = "complete"
+
         for net in connected_nets:
             v = _extract_declared_rail_voltage(net, user_rails)
             if v is not None:
                 if v > 0:
                     declared_rail_voltages[net] = v
-            elif not GROUND_NET_RE.match(net):
+                continue
+            if GROUND_NET_RE.match(net):
+                continue
+            is_unlabeled = bool(UNLABELED_NET_RE.match(net))
+            rail_hint = _net_looks_like_power_rail(net, netlist, des)
+            if is_unlabeled:
+                unlabeled_nets.append(net)
+            if rail_hint is not None:
                 unknown_rail_nets.append(net)
+                unknown_rail_hints[net] = rail_hint
+            elif not is_unlabeled:
+                signal_nets.append(net)
 
         max_rail_v = max(declared_rail_voltages.values()) if declared_rail_voltages else None
         pkg = (cat_entry.get("package") if cat_entry else comp.get("package") or "").strip().upper()
         dielectric = (cat_entry.get("dielectric") if cat_entry else None)
         cap_type = (cat_entry.get("cap_type") if cat_entry else None)
         rated_v = cat_entry.get("voltage_v") if cat_entry else None
+        diel_upper = str(dielectric or "").upper()
+        is_bias_sensitive_cap = rc_kind == "capacitor" and (
+            diel_upper in CLASS2_DIELECTRICS
+            or str(cap_type or "").upper() == "MLCC"
+            or (not diel_upper and not cap_type and pkg in ("0201", "0402", "0603", "0805", "1206"))
+        )
 
+        if declared_rail_voltages:
+            rail_voltage_status = "declared"
+        elif pin_coverage_status != "complete" or unknown_rail_nets or unlabeled_nets or is_bias_sensitive_cap:
+            rail_voltage_status = "unknown"
+        else:
+            # Ordinary non-power signal nets on resistors are explicitly not_applicable (not forced unknown).
+            rail_voltage_status = "not_applicable"
+
+        if unknown_rail_nets:
+            mark(
+                "NEEDS_REVIEW",
+                "UNKNOWN_RAIL_VOLTAGE",
+                f"器件连接至未声明电压的疑似电源/偏置轨（{', '.join(unknown_rail_nets)}），"
+                "请补充 order_config.rail_voltages 确认轨压后再评估；禁止进入自动换料清单",
+                {"unknown_rail_nets": unknown_rail_nets, "hints": unknown_rail_hints},
+            )
+        elif is_bias_sensitive_cap and rail_voltage_status == "unknown" and pin_coverage_status == "complete":
+            mark(
+                "NEEDS_REVIEW",
+                "UNKNOWN_RAIL_VOLTAGE_BIAS_CAP",
+                f"偏置敏感电容（{pkg} {diel_upper or cap_type or 'MLCC'}）所连网络 {connected_nets} 均未声明工作电压，"
+                "无法核算直流偏置容值衰减与耐压余量，转人工复核且禁止自动换料",
+                {"connected_nets": connected_nets, "package": pkg, "dielectric": diel_upper or None},
+            )
+
+        if unlabeled_nets and library == "extended" and not unknown_rail_nets:
+            mark(
+                "NEEDS_REVIEW",
+                "UNLABELED_NET_REVIEW",
+                f"扩展料候选连接至未命名自动网络（{', '.join(unlabeled_nets)}），无法确认电路功能与工作电压，转人工复核且禁止自动换料",
+                {"unlabeled_nets": unlabeled_nets},
+            )
+
+        # ------------------------------------------------------------------
+        # Check A: High-Voltage Rail Class II MLCC DC-Bias Warning (applies to ALL MLCCs, basic or extended!)
+        # ------------------------------------------------------------------
         if rc_kind == "capacitor" and max_rail_v is not None and max_rail_v >= 9.0:
-            diel_upper = str(dielectric or "").upper()
             if diel_upper in CLASS2_DIELECTRICS:
                 small_pkg = pkg in ("0201", "0402", "0603")
                 low_margin = rated_v is not None and float(rated_v) < max_rail_v * 2.5
@@ -340,9 +476,14 @@ def check_safety_guardrails(
                         )
 
         # ------------------------------------------------------------------
-        # Check D: Non-Downgrade Basic Replacement Search (for extended R/C)
+        # Check D: Non-Downgrade Basic Replacement Search & Evidence Status (P1-03, P1-09)
         # ------------------------------------------------------------------
         best_candidate: dict[str, Any] | None = None
+        parameter_matched_candidate: dict[str, Any] | None = None
+        orig_is_overridden = bool(lcsc and lcsc in overrides)
+        orig_verified = orig_is_overridden or (cat_entry is not None and is_part_verified(cat_entry))
+        cand_verified = False
+
         if library == "extended":
             if cat_entry is None:
                 mark(
@@ -351,14 +492,47 @@ def check_safety_guardrails(
                     f"扩展料号 {lcsc or '缺失'} 未命中离线库参数，无法验证不降级条件，转人工复核",
                 )
             else:
-                cands = catalog.find_basic_rc_candidates(cat_entry, allow_package_downsize=False)
+                if not orig_verified:
+                    ev_status = cat_entry.get("cn_verified_status") or "untagged"
+                    mark(
+                        "NEEDS_REVIEW",
+                        "UNVERIFIED_PART_EVIDENCE",
+                        f"原扩展料 {lcsc} 国内库证据状态为 '{ev_status}'（非 verified），须人工核实库归属与参数，排除出自动换料与已核实节省金额",
+                        {
+                            "lcsc": lcsc,
+                            "cn_verified_status": cat_entry.get("cn_verified_status"),
+                            "source_url": cat_entry.get("source_url"),
+                        },
+                    )
+                cands = catalog.find_basic_rc_candidates(
+                    cat_entry, allow_package_downsize=False, overrides=overrides
+                )
                 if cands:
-                    best_candidate = {
-                        "lcsc": cands[0]["lcsc"],
-                        "mpn": cands[0]["mpn"],
-                        "package": cands[0]["package"],
-                        "description": cands[0]["description"],
+                    top = cands[0]
+                    top_lcsc = str(top["lcsc"]).strip().upper()
+                    cand_verified = is_part_verified(top)
+                    parameter_matched_candidate = {
+                        "lcsc": top_lcsc,
+                        "mpn": top["mpn"],
+                        "package": top["package"],
+                        "description": top["description"],
+                        "cn_verified_status": top.get("cn_verified_status"),
+                        "verified_date": top.get("verified_date"),
+                        "source_url": top.get("source_url"),
                     }
+                    best_candidate = parameter_matched_candidate
+                    if not cand_verified:
+                        cand_ev = top.get("cn_verified_status") or "untagged"
+                        mark(
+                            "NEEDS_REVIEW",
+                            "UNVERIFIED_CANDIDATE_EVIDENCE",
+                            f"参数匹配候选 {top_lcsc} 国内库证据状态为 '{cand_ev}'（非 verified），仅作参数匹配参考展示，禁止自动换料与计入已核实节省金额",
+                            {
+                                "candidate_lcsc": top_lcsc,
+                                "cn_verified_status": top.get("cn_verified_status"),
+                                "source_url": top.get("source_url"),
+                            },
+                        )
                 else:
                     # Check if a smaller-package Basic exists — explicitly block downsizing on HV rails or generally!
                     mark(
@@ -374,10 +548,25 @@ def check_safety_guardrails(
                 f"料号 {lcsc or '缺失'} 库归属未知，禁止推荐替换",
             )
         else:
-            # Already basic: keep state if it has HV MLCC or 1117 warning/block, else no swap needed.
-            if not reasons:
+            # Already basic: flag unverified evidence status (e.g. pending_login) too; else keep HV/1117 flags.
+            if cat_entry is not None and not orig_verified:
+                ev_status = cat_entry.get("cn_verified_status") or "untagged"
+                mark(
+                    "NEEDS_REVIEW",
+                    "UNVERIFIED_PART_EVIDENCE",
+                    f"基础库料号 {lcsc} 国内库证据状态为 '{ev_status}'（非 verified），须登录复核库归属",
+                    {
+                        "lcsc": lcsc,
+                        "cn_verified_status": cat_entry.get("cn_verified_status"),
+                        "source_url": cat_entry.get("source_url"),
+                    },
+                )
+            elif not reasons:
                 state = "ALREADY_BASIC"
 
+        can_auto_recommend = (
+            state == "CANDIDATE" and best_candidate is not None and orig_verified and cand_verified
+        )
         item = {
             "designator": des,
             "lcsc": lcsc,
@@ -385,10 +574,18 @@ def check_safety_guardrails(
             "package": pkg,
             "value": comp.get("value") or (cat_entry.get("description") if cat_entry else ""),
             "library": library,
+            "cn_verified_status": cat_entry.get("cn_verified_status") if cat_entry else None,
+            "verified_date": cat_entry.get("verified_date") if cat_entry else None,
+            "source_url": cat_entry.get("source_url") if cat_entry else None,
+            "pin_coverage_status": pin_coverage_status,
             "rail_voltage_v": max_rail_v,
-            "rail_voltage_status": "declared" if max_rail_v is not None else "unknown",
+            "rail_voltage_status": rail_voltage_status,
+            "unknown_rail_nets": unknown_rail_nets,
+            "unlabeled_nets": unlabeled_nets,
+            "signal_nets": signal_nets,
             "state": state,
-            "recommended_replacement": best_candidate if state == "CANDIDATE" else None,
+            "parameter_matched_candidate": parameter_matched_candidate,
+            "recommended_replacement": best_candidate if can_auto_recommend else None,
             "whole_part_override": None,
             "reasons": reasons,
         }
@@ -412,12 +609,16 @@ def check_safety_guardrails(
                     "lcsc": lcsc,
                     "designators": refs,
                     "status": "full_elimination_safe",
-                    "saving_fen": eco_extended_fee_fen,
+                    "saving_fen": None,
                     "replacement": group[0]["recommended_replacement"],
-                    "reason": f"全板 {len(refs)} 处位号（{', '.join(refs)}）均通过安全护栏，整料号完全消除可省 {eco_extended_fee_fen / 100:.2f} 元换料费",
+                    "parameter_matched_candidate": group[0].get("parameter_matched_candidate"),
+                    "reason": (
+                        f"全板 {len(refs)} 处位号（{', '.join(refs)}）均通过安全护栏且原/目标料证据已核实；"
+                        "实际节省金额须由费用引擎按真实产线、券数 K 及替换前后整板料号重算"
+                    ),
                 }
             )
-        else:
+        elif blocked_refs:
             locked = blocked_refs + review_refs
             for g in group:
                 if g["state"] == "CANDIDATE":
@@ -429,7 +630,7 @@ def check_safety_guardrails(
                             "code": "PARTIAL_REPLACEMENT_ZERO_SAVING",
                             "message": (
                                 f"同扩展料号 {lcsc} 共有 {len(refs)} 处位号，其中 {', '.join(locked)} 被安全护栏拦截/待复核；"
-                                "原料号仍需保留在飞达中，替换本位号无法减少 ¥20 换料费（净收益 ¥0），故不推荐部分替换"
+                                "原料号仍需保留在飞达中，替换本位号无法消除原料号换料费（净收益 ¥0），故不推荐部分替换"
                             ),
                             "evidence": {"lcsc": lcsc, "locked_refs": locked, "all_refs": refs},
                         }
@@ -441,6 +642,7 @@ def check_safety_guardrails(
                     "status": "partial_blocked_zero_saving" if cand_refs else "all_blocked",
                     "saving_fen": 0,
                     "replacement": None,
+                    "parameter_matched_candidate": group[0].get("parameter_matched_candidate"),
                     "locked_designators": locked,
                     "reason": (
                         f"料号 {lcsc} 的位号 {', '.join(locked)} 未通过安全护栏，"
@@ -448,10 +650,45 @@ def check_safety_guardrails(
                     ),
                 }
             )
+        else:
+            # NEEDS_REVIEW only (no hard BLOCKED): keep parameter match preview, exclude from auto-swap & verified savings.
+            for g in group:
+                if g["state"] == "CANDIDATE":
+                    g["whole_part_override"] = "PENDING_REVIEW_GROUP"
+                    g["recommended_replacement"] = None
+                    g["reasons"].append(
+                        {
+                            "state": "NEEDS_REVIEW",
+                            "code": "GROUP_PENDING_REVIEW",
+                            "message": (
+                                f"同扩展料号 {lcsc} 的位号 {', '.join(review_refs)} 仍待人工复核，"
+                                "整组暂排除出自动换料清单与已核实节省金额"
+                            ),
+                            "evidence": {"lcsc": lcsc, "review_refs": review_refs, "all_refs": refs},
+                        }
+                    )
+            part_eliminations.append(
+                {
+                    "lcsc": lcsc,
+                    "designators": refs,
+                    "status": "needs_review_pending",
+                    "saving_fen": None,
+                    "replacement": None,
+                    "parameter_matched_candidate": group[0].get("parameter_matched_candidate"),
+                    "locked_designators": review_refs,
+                    "reason": (
+                        f"料号 {lcsc} 的位号 {', '.join(review_refs)} 待人工复核（轨压/引脚/证据未核实），"
+                        "仅保留参数匹配候选供核对，排除出自动换料与已核实节省金额"
+                    ),
+                }
+            )
 
     blocked_count = sum(1 for i in items if i["state"] == "BLOCKED")
     review_count = sum(1 for i in items if i["state"] == "NEEDS_REVIEW")
     candidate_count = sum(1 for i in items if i["state"] == "CANDIDATE" and i["whole_part_override"] is None)
+    full_elims = sum(1 for p in part_eliminations if p["status"] == "full_elimination_safe")
+    review_groups = sum(1 for p in part_eliminations if p["status"] == "needs_review_pending")
+    total_verified_saving_fen: int | None = 0 if (full_elims == 0 and review_groups == 0) else None
 
     return {
         "netlist_available": netlist_available,
@@ -460,11 +697,13 @@ def check_safety_guardrails(
             "blocked_count": blocked_count,
             "needs_review_count": review_count,
             "safe_candidate_count": candidate_count,
-            "full_eliminations": sum(1 for p in part_eliminations if p["status"] == "full_elimination_safe"),
+            "full_eliminations": full_elims,
+            "needs_review_groups": review_groups,
             "partial_zero_saving_groups": sum(
                 1 for p in part_eliminations if p["status"] == "partial_blocked_zero_saving"
             ),
-            "total_verified_saving_fen": sum(p["saving_fen"] for p in part_eliminations),
+            "total_verified_saving_fen": total_verified_saving_fen,
+            "savings_reconciled_by_cost_engine": False,
         },
         "items": items,
         "part_eliminations": part_eliminations,

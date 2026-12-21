@@ -117,6 +117,107 @@ class FixturesEndToEndTest(unittest.TestCase):
         self.assertEqual(data["pcb_dfm"]["summary"]["fail_count"], 4)
         self.assertTrue(any(a["priority"] == "P0_BLOCKER" and a["pillar"] == "pcb_dfm" for a in data["agent_actions"]))
 
+    def test_p0_08_readonly_sha256_mismatch_blocks_actions_and_exits_nonzero(self):
+        from unittest.mock import patch
+
+        from jlc_fabgate.audit import audit_board, render_audit_markdown
+
+        proj = FIXTURES / "fixture1_small_2layer"
+        with patch("jlc_fabgate.audit.compute_dir_sha256", side_effect=["aaa111", "bbb222"]):
+            res = audit_board(proj, order_config={"full_reel_coupon_k": 0})
+        self.assertIs(res["readonly_sha256_verified"], False)
+        self.assertEqual(res["status"], "readonly_violation")
+        self.assertEqual(res["exit_code"], 3)
+        self.assertIsNone(res["bom_cost"])
+        self.assertIsNone(res["guardrails"])
+        self.assertEqual(len(res["agent_actions"]), 1)
+        self.assertEqual(res["agent_actions"][0]["priority"], "P0_BLOCKER")
+        self.assertEqual(res["agent_actions"][0]["rule_code"], "READONLY_SHA256_MISMATCH")
+        md = render_audit_markdown(res)
+        self.assertIn("校验失败", md)
+        self.assertNotIn("未校验", md)
+        self.assertNotIn("replace_extended_part_whole_group", md)
+
+        # Disabled verification MUST stay None and render "未校验" (distinct from False).
+        res_off = audit_board(proj, order_config={"full_reel_coupon_k": 0}, verify_readonly_sha256=False)
+        self.assertIsNone(res_off["readonly_sha256_verified"])
+        self.assertEqual(res_off["exit_code"], 0)
+        self.assertIn("未校验", render_audit_markdown(res_off))
+
+    def test_p1_03_f1_savings_recalculated_for_k_override_and_double_sided(self):
+        import tempfile
+
+        from jlc_fabgate.audit import audit_board, render_audit_markdown
+
+        proj = FIXTURES / "fixture1_small_2layer"
+
+        # K=1: 7500 -> 5000 (saving 2500, NOT hardcoded 4000!)
+        r_k1 = audit_board(proj, order_config={"full_reel_coupon_k": 1})
+        self.assertEqual(r_k1["bom_cost"]["summary"]["eco_subtotal_fen"], 7500)
+        self.assertEqual(r_k1["bom_cost"]["summary"]["eco_after_safe_swap_fen"], 5000)
+        self.assertEqual(r_k1["bom_cost"]["summary"]["total_safe_saving_fen"], 2500)
+        self.assertEqual(r_k1["guardrails"]["summary"]["total_verified_saving_fen"], 2500)
+        self.assertTrue(all(pe["saving_fen"] is None for pe in r_k1["guardrails"]["part_eliminations"]))
+
+        # K=2: 6000 -> 5000 (saving 1000, NOT hardcoded 4000!)
+        r_k2 = audit_board(proj, order_config={"full_reel_coupon_k": 2})
+        self.assertEqual(r_k2["bom_cost"]["summary"]["eco_subtotal_fen"], 6000)
+        self.assertEqual(r_k2["bom_cost"]["summary"]["eco_after_safe_swap_fen"], 5000)
+        self.assertEqual(r_k2["bom_cost"]["summary"]["total_safe_saving_fen"], 1000)
+        self.assertEqual(r_k2["guardrails"]["summary"]["total_verified_saving_fen"], 1000)
+
+        # K=null: both subtotals and savings MUST be None and exit 2!
+        r_kn = audit_board(proj, order_config={"full_reel_coupon_k": None})
+        self.assertEqual(r_kn["exit_code"], 2)
+        self.assertIsNone(r_kn["bom_cost"]["summary"]["eco_subtotal_fen"])
+        self.assertIsNone(r_kn["bom_cost"]["summary"]["eco_after_safe_swap_fen"])
+        self.assertIsNone(r_kn["bom_cost"]["summary"]["total_safe_saving_fen"])
+        self.assertIsNone(r_kn["guardrails"]["summary"]["total_verified_saving_fen"])
+        self.assertFalse(any(a["action_type"] == "replace_extended_part_whole_group" for a in r_kn["agent_actions"]))
+
+        # Double-sided + std_diff_fee_fen=123: verified_x_fen & savings MUST be None; Markdown shows std subtotal independently!
+        r_both = audit_board(proj, order_config={"mounting_sides": "both", "std_diff_fee_fen": 123, "full_reel_coupon_k": 0})
+        bs_both = r_both["bom_cost"]["summary"]
+        self.assertIsNone(bs_both["verified_x_fen"])
+        self.assertIsNone(bs_both["total_safe_saving_fen"])
+        self.assertEqual(bs_both["eliminable_extended_parts"], 0)
+        self.assertIsNone(r_both["guardrails"]["summary"]["total_verified_saving_fen"])
+        self.assertEqual(bs_both["std_subtotal_fen"], 42400)  # 40000 + 3*800
+        self.assertFalse(any(a["action_type"] == "replace_extended_part_whole_group" for a in r_both["agent_actions"]))
+        md_both = render_audit_markdown(r_both)
+        self.assertIn("双面标准型 SMT 小计", md_both)
+        self.assertIn("424.00 元", md_both)
+
+        # Override C25744 -> extended: R1 (C60490) MUST NOT be recommended to swap to C25744!
+        with tempfile.TemporaryDirectory() as td:
+            ov = Path(td) / "ov.json"
+            ov.write_text(json.dumps({"C25744": "extended"}), encoding="utf-8")
+            r_ov = audit_board(proj, order_config={"full_reel_coupon_k": 0}, override_path=ov)
+        r1 = next(i for i in r_ov["guardrails"]["items"] if i["designator"] == "R1")
+        self.assertNotEqual((r1.get("recommended_replacement") or {}).get("lcsc"), "C25744")
+        self.assertNotEqual((r1.get("parameter_matched_candidate") or {}).get("lcsc"), "C25744")
+
+    def test_p0_07_and_p1_09_ra6e2_audit_isolates_unknown_rails_and_pending_login(self):
+        ra6e2 = Path(
+            r"C:\Users\overseas\.gemini\antigravity\brain\d44529bc-8b28-4016-848c-cf25dccb9372"
+            r"\scratch\refs\easyeda-viewer\samples\RA6E2-eprj3"
+        )
+        if not ra6e2.exists():
+            self.skipTest("External RA6E2 sample not present on this machine")
+        from jlc_fabgate.audit import audit_board
+
+        res = audit_board(ra6e2, board_id="PCB1", order_config={"full_reel_coupon_k": 0})
+        self.assertEqual(res["exit_code"], 2)
+        items = {i["designator"]: i for i in res["guardrails"]["items"]}
+        for ref in ("C15", "C16", "R8"):
+            self.assertEqual(items[ref]["state"], "NEEDS_REVIEW", ref)
+            self.assertIsNone(items[ref]["recommended_replacement"], ref)
+        self.assertEqual(items["C16"]["cn_verified_status"], "pending_login")
+        self.assertEqual(items["C16"]["parameter_matched_candidate"]["lcsc"], "C16772")
+        self.assertIsNone(res["guardrails"]["summary"]["total_verified_saving_fen"])
+        self.assertIsNone(res["bom_cost"]["summary"]["total_safe_saving_fen"])
+        self.assertFalse(any(a["action_type"] == "replace_extended_part_whole_group" for a in res["agent_actions"]))
+
 
 if __name__ == "__main__":
     unittest.main()

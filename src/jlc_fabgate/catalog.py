@@ -20,6 +20,13 @@ DIELECTRIC_RANK: dict[str, int] = {
 }
 
 
+def is_part_verified(part: dict[str, Any] | None) -> bool:
+    """Return True only when a catalog entry has explicit CN verified evidence status."""
+    if not part:
+        return False
+    return str(part.get("cn_verified_status") or "").strip().lower() == "verified"
+
+
 def _close_value(a: float | None, b: float | None) -> bool:
     if a is None or b is None:
         return False
@@ -61,7 +68,10 @@ class OfflineCatalog:
         return dict(row) if row is not None else None
 
     def find_basic_rc_candidates(
-        self, orig_part: dict[str, Any], allow_package_downsize: bool = False
+        self,
+        orig_part: dict[str, Any],
+        allow_package_downsize: bool = False,
+        overrides: dict[str, str] | None = None,
     ) -> list[dict[str, Any]]:
         """Find Basic library R/C parts matching nominal value & package without electrical downgrade.
 
@@ -73,26 +83,35 @@ class OfflineCatalog:
         - power_mw (candidate must be >= original for resistors)
         - dielectric class (C0G/NP0 > X7R > X5R > Y5V; candidate rank must be >= original)
         - capacitor chemistry (never suggests MLCC directly for TANTALUM/ELECTROLYTIC without flagging)
+
+        Respects user-supplied `overrides` ({LCSC: 'basic'|'extended'}) when filtering candidate libraries.
+        Note: candidates with unverified evidence status may still be returned for parameter-match inspection;
+        callers (e.g. guardrails) must gate automatic swaps and verified savings on `is_part_verified()`.
         """
         cat = orig_part.get("category")
         if cat not in ("resistor", "capacitor"):
             return []
 
+        ov = {k.strip().upper(): v.strip().lower() for k, v in (overrides or {}).items()}
         pkg = str(orig_part.get("package") or "").upper()
         if allow_package_downsize:
             rows = self._conn.execute(
-                "SELECT * FROM parts WHERE category = ? AND library = 'basic'", (cat,)
+                "SELECT * FROM parts WHERE category = ?", (cat,)
             ).fetchall()
         else:
             rows = self._conn.execute(
-                "SELECT * FROM parts WHERE category = ? AND package = ? AND library = 'basic'",
+                "SELECT * FROM parts WHERE category = ? AND package = ?",
                 (cat, pkg),
             ).fetchall()
 
         matches: list[dict[str, Any]] = []
         for row in rows:
             cand = dict(row)
-            if cand["lcsc"] == orig_part.get("lcsc"):
+            cand_lcsc = str(cand["lcsc"]).strip().upper()
+            eff_lib = ov.get(cand_lcsc, str(cand.get("library") or "").strip().lower())
+            if eff_lib != "basic":
+                continue
+            if cand_lcsc == str(orig_part.get("lcsc") or "").strip().upper():
                 continue
             if cat == "resistor":
                 if not _close_value(orig_part.get("value_ohms"), cand.get("value_ohms")):
@@ -104,11 +123,14 @@ class OfflineCatalog:
                     continue
                 if not self._non_downgrade_capacitor(orig_part, cand):
                     continue
+            if cand_lcsc in ov:
+                cand["library"] = eff_lib
             matches.append(cand)
 
-        # Deterministic ranking: prefer tighter tolerance, higher voltage, lower LCSC number.
+        # Deterministic ranking: prefer verified evidence first, then tighter tolerance, higher voltage, lower LCSC.
         matches.sort(
             key=lambda c: (
+                0 if is_part_verified(c) else 1,
                 c.get("tolerance_pct") if c.get("tolerance_pct") is not None else 999.0,
                 -(c.get("voltage_v") or 0.0),
                 c["lcsc"],

@@ -20,12 +20,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Verify catalog snapshot build reproducibility
-        run: python scripts/build_catalog_snapshot.py
+      - name: Verify committed catalog snapshot matches seed (read-only, LF SHA-256 & row-by-row)
+        run: python -X utf8 scripts/build_catalog_snapshot.py --check
       - name: Run zero-dependency unittest suite
-        run: python -m unittest discover -s tests -v
+        run: python -X utf8 -m unittest discover -s tests -v
       - name: Run automated acceptance runner
-        run: python scripts/run_acceptance.py
+        run: python -X utf8 scripts/run_acceptance.py
+      - name: Verify catalog snapshot build reproducibility (isolated temp output)
+        run: |
+          python -X utf8 -c "import pathlib, subprocess, sys, tempfile; d = tempfile.TemporaryDirectory(); out = pathlib.Path(d.name) / 'catalog_snapshot.sqlite'; subprocess.check_call([sys.executable, '-X', 'utf8', 'scripts/build_catalog_snapshot.py', '--out', str(out)]); subprocess.check_call([sys.executable, '-X', 'utf8', 'scripts/build_catalog_snapshot.py', '--check', '--out', str(out)])"
       - name: Smoke test CLI markdown audit on Fixture 1
         env:
           PYTHONPATH: src

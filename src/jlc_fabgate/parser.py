@@ -20,16 +20,134 @@ import hashlib
 import json
 import math
 import re
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
+
+from .validation import sanitize_untrusted_text
 
 MIL_TO_MM = 0.0254
 VALID_CANVAS_UNITS = {"mil", "mm", "inch"}
 COPPER_LAYER_TYPES = {"TOP", "BOTTOM", "SIGNAL", "PLANE", "INNER"}
+LAYER_PHYS_UNIT_TO_MM = {"mm": 1.0, "mil": MIL_TO_MM, "0.1mm": 0.1, "inch": 25.4}
+THROUGH_VIA_TYPES = {"", "NORMAL", "THROUGH", "SUTURE"}
 NON_BOM_KEYWORDS = ("QRCODE", "QR_CODE", "二维码", "LOGO", "FIDUCIAL", "MARK", "FRAME", "TITLEBLOCK", "图框")
 THT_PACKAGE_HINTS = ("插件", "直插", "HDR", "PZ2.54", "PH2.0", "XH2.54", "DIP", "THT", "THROUGH", "AXIAL", "RADIAL", "TO-220", "TO-92")
 BGA_HINTS = ("BGA", "WLCSP", "FBGA", "LFBGA", "TFBGA", "VFBGA", "UFBGA", "CSP")
 TINY_PACKAGE_RE = re.compile(r"(?:^|[^0-9A-Z])(0201|01005)(?:[^0-9A-Z]|$)", re.IGNORECASE)
+
+
+def _is_finite_num(val: Any) -> bool:
+    """Return True for finite int/float numbers while excluding booleans."""
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _parse_ticket_exact(raw_ticket: Any) -> tuple[int | Fraction, str | None]:
+    """Parse V4 `ticket` without float precision loss (preserves arbitrary-precision integers)."""
+    if raw_ticket is None:
+        return 0, None
+    if isinstance(raw_ticket, bool):
+        return 0, "ticket 为布尔值，非合法数值"
+    if isinstance(raw_ticket, int):
+        return raw_ticket, None
+    if isinstance(raw_ticket, float):
+        if not math.isfinite(raw_ticket):
+            return 0, f"ticket 不是有限数值：{raw_ticket}"
+        if raw_ticket.is_integer():
+            return int(raw_ticket), None
+        return Fraction(raw_ticket), None
+    if isinstance(raw_ticket, str):
+        s = raw_ticket.strip()
+        if not s:
+            return 0, "ticket 为空字符串"
+        try:
+            return int(s), None
+        except ValueError:
+            pass
+        try:
+            d = Decimal(s)
+        except InvalidOperation:
+            return 0, f"ticket 无法解析为数值：{raw_ticket!r}"
+        if not d.is_finite():
+            return 0, f"ticket 不是有限数值：{raw_ticket!r}"
+        if d == d.to_integral_value():
+            return int(d), None
+        return Fraction(d), None
+    return 0, f"ticket 类型非法：{type(raw_ticket).__name__}"
+
+
+def _ticket_rank(ticket: Any) -> int | Fraction:
+    """Normalize a ticket value for exact comparison in `resolve_v4_records`."""
+    if isinstance(ticket, (int, Fraction)) and not isinstance(ticket, bool):
+        return ticket
+    val, err = _parse_ticket_exact(ticket)
+    return 0 if err else val
+
+
+def _orient_2d(ax: float, ay: float, bx: float, by: float, cx: float, cy: float) -> float:
+    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+
+
+def _on_segment_2d(ax: float, ay: float, bx: float, by: float, px: float, py: float) -> bool:
+    return (
+        min(ax, bx) - 1e-9 <= px <= max(ax, bx) + 1e-9
+        and min(ay, by) - 1e-9 <= py <= max(ay, by) + 1e-9
+    )
+
+
+def _segments_intersect_2d(
+    ax1: float, ay1: float, ax2: float, ay2: float, bx1: float, by1: float, bx2: float, by2: float
+) -> bool:
+    o1 = _orient_2d(ax1, ay1, ax2, ay2, bx1, by1)
+    o2 = _orient_2d(ax1, ay1, ax2, ay2, bx2, by2)
+    o3 = _orient_2d(bx1, by1, bx2, by2, ax1, ay1)
+    o4 = _orient_2d(bx1, by1, bx2, by2, ax2, ay2)
+
+    if ((o1 > 1e-12 and o2 < -1e-12) or (o1 < -1e-12 and o2 > 1e-12)) and (
+        (o3 > 1e-12 and o4 < -1e-12) or (o3 < -1e-12 and o4 > 1e-12)
+    ):
+        return True
+    if abs(o1) <= 1e-12 and _on_segment_2d(ax1, ay1, ax2, ay2, bx1, by1):
+        return True
+    if abs(o2) <= 1e-12 and _on_segment_2d(ax1, ay1, ax2, ay2, bx2, by2):
+        return True
+    if abs(o3) <= 1e-12 and _on_segment_2d(bx1, by1, bx2, by2, ax1, ay1):
+        return True
+    if abs(o4) <= 1e-12 and _on_segment_2d(bx1, by1, bx2, by2, ax2, ay2):
+        return True
+    return False
+
+
+def _is_simple_closed_polygon(pts: list[tuple[float, float]]) -> bool:
+    """Return True iff `pts` defines a non-degenerate, non-self-intersecting closed polygon."""
+    n = len(pts)
+    if n < 3:
+        return False
+    area2 = sum(pts[k][0] * pts[(k + 1) % n][1] - pts[(k + 1) % n][0] * pts[k][1] for k in range(n))
+    if abs(area2) <= 1e-6:
+        return False
+    for i in range(n):
+        p1, p2 = pts[i], pts[(i + 1) % n]
+        if math.hypot(p2[0] - p1[0], p2[1] - p1[1]) <= 1e-9:
+            return False
+        # Adjacent edge backtrack check (prev -> p1 -> p2).
+        prev = pts[(i - 1) % n]
+        v1x, v1y = prev[0] - p1[0], prev[1] - p1[1]
+        v2x, v2y = p2[0] - p1[0], p2[1] - p1[1]
+        len1, len2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
+        if len1 > 1e-9 and len2 > 1e-9:
+            cross = v1x * v2y - v1y * v2x
+            dot = v1x * v2x + v1y * v2y
+            if abs(cross) <= 1e-9 * len1 * len2 and dot > 0.0:
+                return False
+        for j in range(i + 1, n):
+            if j == i + 1 or (i == 0 and j == n - 1):
+                continue
+            q1, q2 = pts[j], pts[(j + 1) % n]
+            if _segments_intersect_2d(p1[0], p1[1], p2[0], p2[1], q1[0], q1[1], q2[0], q2[1]):
+                return False
+    return True
 
 
 def decode_text_safe(raw: bytes) -> str:
@@ -160,11 +278,16 @@ def parse_document_file(file_path: Path, rel_label: str) -> tuple[list[dict[str,
 
         rec_type = str(outer.get("type") or "")
         id_str, id_val = _normalize_id(outer.get("id"))
-        raw_ticket = outer.get("ticket", 0)
-        try:
-            ticket = float(raw_ticket) if raw_ticket is not None else 0.0
-        except (TypeError, ValueError):
-            ticket = 0.0
+        ticket, ticket_err = _parse_ticket_exact(outer.get("ticket"))
+        if ticket_err:
+            parse_errors.append(
+                {
+                    "file": rel_label,
+                    "line_no": line_no,
+                    "reason": f"非法 ticket 字段：{ticket_err}",
+                    "snippet": line[:120],
+                }
+            )
 
         if rec_type == "DOCHEAD":
             if not isinstance(inner, dict):
@@ -237,8 +360,8 @@ def resolve_v4_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if prev is None:
             winners[key] = rec
             continue
-        cur_rank = (rec["ticket"], rec["client"])
-        prev_rank = (prev["ticket"], prev["client"])
+        cur_rank = (_ticket_rank(rec.get("ticket")), str(rec.get("client") or ""))
+        prev_rank = (_ticket_rank(prev.get("ticket")), str(prev.get("client") or ""))
         if cur_rank >= prev_rank:
             winners[key] = rec
 
@@ -259,9 +382,9 @@ def _points_from_single_path(path: list[Any]) -> list[tuple[float, float]]:
     if not path or not isinstance(path, list):
         return pts
     head = path[0]
-    if head == "R" and len(path) >= 5:
+    if head == "R" and len(path) >= 5 and all(_is_finite_num(path[k]) for k in range(1, 5)):
         x, y, w, h = float(path[1]), float(path[2]), float(path[3]), float(path[4])
-        rot = float(path[5]) if len(path) >= 6 and isinstance(path[5], (int, float)) else 0.0
+        rot = float(path[5]) if len(path) >= 6 and _is_finite_num(path[5]) else 0.0
         # EasyEDA R: x, y is top-left (in Y-up or Y-down, width along +x, height along -y/+y).
         # Compute 4 corners relative to (x, y) and rotate by rot degrees.
         rad = math.radians(rot)
@@ -271,12 +394,13 @@ def _points_from_single_path(path: list[Any]) -> list[tuple[float, float]]:
             ry = y + dx * sa + dy * ca
             pts.append((rx, ry))
         return pts
-    if head == "CIRCLE" and len(path) >= 4:
+    if head == "CIRCLE" and len(path) >= 4 and all(_is_finite_num(path[k]) for k in range(1, 4)):
         cx, cy, r = float(path[1]), float(path[2]), abs(float(path[3]))
         pts.extend([(cx - r, cy), (cx + r, cy), (cx, cy - r), (cx, cy + r)])
         return pts
 
-    # Generic vertex stream: X Y ("L"|"ARC"|"CARC"|"C") ...
+    # Generic vertex stream: X Y ("L"|"ARC"|"CARC"|"C"|"Q"|"Z") ...
+    # Per easyeda-viewer (`geom.ts`): ARC/CARC takes `angleDeg, endX, endY`.
     i = 0
     n = len(path)
     mode = "L"
@@ -287,28 +411,91 @@ def _points_from_single_path(path: list[Any]) -> list[tuple[float, float]]:
             i += 1
             continue
         if mode in ("ARC", "CARC"):
-            # EasyEDA ARC in path: angle, endX, endY  OR  endX, endY, angle
-            if i + 2 < n and all(isinstance(path[j], (int, float)) for j in (i, i + 1, i + 2)):
-                # Include endpoints conservatively; if previous point exists, sample midpoint bulge.
-                a0, a1, a2 = float(path[i]), float(path[i + 1]), float(path[i + 2])
-                # Heuristic: in EasyEDA cn/pcb/shape.md: startX startY ARC angle endX endY
-                # In older style: endX endY angle. Handle both safely when coords exist.
-                if pts and abs(a0) <= 360.0 and (abs(a1) > 0 or abs(a2) > 0):
-                    angle_deg, ex, ey = a0, a1, a2
-                else:
-                    ex, ey, angle_deg = a0, a1, a2
+            if i + 2 < n and all(_is_finite_num(path[j]) for j in (i, i + 1, i + 2)):
+                angle_deg, ex, ey = float(path[i]), float(path[i + 1]), float(path[i + 2])
                 if pts and abs(angle_deg) > 1e-3:
                     sx, sy = pts[-1]
                     pts.extend(_sample_arc_points(sx, sy, ex, ey, angle_deg))
                 pts.append((ex, ey))
                 i += 3
+                mode = "L"
                 continue
-        if i + 1 < n and isinstance(path[i], (int, float)) and isinstance(path[i + 1], (int, float)):
+        if mode == "C" and i + 5 < n and all(_is_finite_num(path[j]) for j in range(i, i + 6)):
+            pts.extend([(float(path[i]), float(path[i + 1])), (float(path[i + 2]), float(path[i + 3])), (float(path[i + 4]), float(path[i + 5]))])
+            i += 6
+            mode = "L"
+            continue
+        if mode == "Q" and i + 3 < n and all(_is_finite_num(path[j]) for j in range(i, i + 4)):
+            pts.extend([(float(path[i]), float(path[i + 1])), (float(path[i + 2]), float(path[i + 3]))])
+            i += 4
+            mode = "L"
+            continue
+        if i + 1 < n and _is_finite_num(path[i]) and _is_finite_num(path[i + 1]):
             pts.append((float(path[i]), float(path[i + 1])))
             i += 2
         else:
             i += 1
     return pts
+
+
+def _scale_path_item(item: list[Any], scale: float) -> list[Any] | None:
+    """Scale coordinate values of a flat EasyEDA path item by `scale` (preserving tokens & angles).
+
+    Matches `easyeda-viewer/src/core/render/geom.ts` `scalePathItem` (POURED.pourFill uses 0.1x doc units).
+    """
+    if not isinstance(item, list) or not item:
+        return None
+    head = item[0]
+    if head == "CIRCLE":
+        if len(item) != 4 or not all(_is_finite_num(v) for v in item[1:4]):
+            return None
+        return ["CIRCLE", float(item[1]) * scale, float(item[2]) * scale, float(item[3]) * scale]
+    if head == "R":
+        if len(item) not in (5, 6, 7) or not all(_is_finite_num(v) for v in item[1:]):
+            return None
+        out_r: list[Any] = [
+            "R",
+            float(item[1]) * scale,
+            float(item[2]) * scale,
+            float(item[3]) * scale,
+            float(item[4]) * scale,
+        ]
+        if len(item) >= 6:
+            out_r.append(float(item[5]))  # rotation degrees
+        if len(item) >= 7:
+            out_r.append(float(item[6]) * scale)  # corner radius in length units
+        return out_r
+
+    out: list[Any] = []
+    i = 0
+    n = len(item)
+    while i < n:
+        v = item[i]
+        if isinstance(v, str):
+            up = v.upper()
+            out.append(v)
+            i += 1
+            if up in ("ARC", "CARC"):
+                if i + 2 >= n or not all(_is_finite_num(item[j]) for j in (i, i + 1, i + 2)):
+                    return None
+                out.extend([float(item[i]), float(item[i + 1]) * scale, float(item[i + 2]) * scale])
+                i += 3
+            elif up == "C":
+                if i + 5 >= n or not all(_is_finite_num(item[j]) for j in range(i, i + 6)):
+                    return None
+                out.extend([float(item[j]) * scale for j in range(i, i + 6)])
+                i += 6
+            elif up == "Q":
+                if i + 3 >= n or not all(_is_finite_num(item[j]) for j in range(i, i + 4)):
+                    return None
+                out.extend([float(item[j]) * scale for j in range(i, i + 4)])
+                i += 4
+            continue
+        if not _is_finite_num(v):
+            return None
+        out.append(float(v) * scale)
+        i += 1
+    return out
 
 
 def _sample_arc_points(
@@ -501,29 +688,43 @@ def _polygon_from_single_path_mil(path: list[Any]) -> list[tuple[float, float]] 
     if not path or not isinstance(path, list):
         return None
     head = path[0]
-    if head == "R" and len(path) >= 5:
+    if head == "R":
+        if len(path) not in (5, 6, 7) or not all(_is_finite_num(v) for v in path[1:]):
+            return None
         x, y, w, h = float(path[1]), float(path[2]), float(path[3]), float(path[4])
-        rot = float(path[5]) if len(path) >= 6 and isinstance(path[5], (int, float)) else 0.0
-        radius = float(path[6]) if len(path) >= 7 and isinstance(path[6], (int, float)) else 0.0
+        if w <= 0.0 or h <= 0.0:
+            return None
+        rot = float(path[5]) if len(path) >= 6 else 0.0
+        radius = float(path[6]) if len(path) >= 7 else 0.0
+        if radius < 0.0:
+            return None
         pts = _sample_rounded_rect_points(x, y, w, h, rot, radius)
-        return pts if len(pts) >= 3 else None
-    if head == "CIRCLE" and len(path) >= 4:
-        cx, cy, r = float(path[1]), float(path[2]), abs(float(path[3]))
+        if len(pts) >= 2 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) <= 1e-6:
+            pts.pop()
+        return pts if _is_simple_closed_polygon(pts) else None
+    if head == "CIRCLE":
+        if len(path) != 4 or not all(_is_finite_num(v) for v in path[1:4]):
+            return None
+        cx, cy, r = float(path[1]), float(path[2]), float(path[3])
         if r <= 1e-6:
             return None
         steps = 36
-        return [
+        pts = [
             (cx + r * math.cos(2.0 * math.pi * k / steps), cy + r * math.sin(2.0 * math.pi * k / steps))
             for k in range(steps)
         ]
+        return pts if _is_simple_closed_polygon(pts) else None
 
-    # Reject vertex streams containing curves/holes/unknown opcodes or multiple flat subpaths (e.g. M...Z M...Z)
-    # conservatively so DFM-04 never merges disjoint islands into one polygon.
+    # Reject vertex streams containing curves/holes/unknown opcodes, trailing garbage, unclosed
+    # rings, self-intersections, or multiple flat subpaths (e.g. M...Z M...Z).
     pts: list[tuple[float, float]] = []
+    first_pt: tuple[float, float] | None = None
+    last_pt: tuple[float, float] | None = None
     i = 0
     n = len(path)
     saw_move = False
     saw_close = False
+    expect_coord_after_op = False
     while i < n:
         tok = path[i]
         if isinstance(tok, str):
@@ -532,89 +733,252 @@ def _polygon_from_single_path_mil(path: list[Any]) -> list[tuple[float, float]] 
                 if saw_move or pts or saw_close:
                     return None
                 saw_move = True
+                expect_coord_after_op = True
                 i += 1
                 continue
             if up in ("Z", "CLOSE"):
-                if saw_close or not pts:
+                if saw_close or not pts or expect_coord_after_op:
                     return None
                 saw_close = True
                 i += 1
                 continue
             if up == "L":
-                if saw_close:
+                if saw_close or not pts or expect_coord_after_op:
                     return None
+                expect_coord_after_op = True
                 i += 1
                 continue
             return None
         if saw_close:
             return None
-        if i + 1 < n and isinstance(path[i], (int, float)) and isinstance(path[i + 1], (int, float)):
+        if i + 1 < n and _is_finite_num(path[i]) and _is_finite_num(path[i + 1]):
             pt = (float(path[i]), float(path[i + 1]))
+            if first_pt is None:
+                first_pt = pt
+            last_pt = pt
+            expect_coord_after_op = False
             if not pts or math.hypot(pt[0] - pts[-1][0], pt[1] - pts[-1][1]) > 1e-6:
                 pts.append(pt)
             i += 2
         else:
             return None
+    if expect_coord_after_op or first_pt is None or last_pt is None:
+        return None
+    is_closed = saw_close or (math.hypot(first_pt[0] - last_pt[0], first_pt[1] - last_pt[1]) <= 1e-6)
+    if not is_closed:
+        return None
     if len(pts) >= 2 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) <= 1e-6:
         pts.pop()
-    if len(pts) < 3:
-        return None
-    # Verify non-degenerate signed area (shoelace).
-    area2 = sum(pts[k][0] * pts[(k + 1) % len(pts)][1] - pts[(k + 1) % len(pts)][0] * pts[k][1] for k in range(len(pts)))
-    if abs(area2) <= 1e-6:
+    if not _is_simple_closed_polygon(pts):
         return None
     return pts
 
 
-def _extract_pour_geometry_mm(layer_id: int, d: dict[str, Any]) -> dict[str, Any] | None:
-    """Extract copper pour geometry conservatively.
+def _is_non_solid_pour_type(pour_data: dict[str, Any]) -> bool:
+    pt = pour_data.get("pourType")
+    if isinstance(pt, str):
+        val = pt.strip().upper()
+        return bool(val and val != "SOLID")
+    if isinstance(pt, dict):
+        inner_pt = pt.get("pourType")
+        if isinstance(inner_pt, str):
+            val = inner_pt.strip().upper()
+            return bool(val and val != "SOLID")
+    return False
 
-    Only single simple solid closed paths (`R`, `CIRCLE`, or straight-segment polygons without holes)
-    yield `geometry_status="polygon"`. Multi-subpath pours (which may carry voids/cutouts or disjoint
-    islands), curved vertex streams, or missing paths yield `geometry_status="unknown"` so DFM-04
-    refuses to falsely waive disconnected nets.
+
+def _bbox_from_points_mm(pts_mil: list[tuple[float, float]]) -> dict[str, float | None]:
+    if not pts_mil:
+        return {"min_x_mm": None, "min_y_mm": None, "max_x_mm": None, "max_y_mm": None}
+    return {
+        "min_x_mm": round(min(p[0] for p in pts_mil) * MIL_TO_MM, 5),
+        "min_y_mm": round(min(p[1] for p in pts_mil) * MIL_TO_MM, 5),
+        "max_x_mm": round(max(p[0] for p in pts_mil) * MIL_TO_MM, 5),
+        "max_y_mm": round(max(p[1] for p in pts_mil) * MIL_TO_MM, 5),
+    }
+
+
+def _extract_poured_fill_geometry_mm(
+    layer_id: int,
+    pour_id: str,
+    pour_data: dict[str, Any],
+    poured_data: dict[str, Any],
+) -> dict[str, Any]:
+    """Extract real etched copper fill geometry from `POURED.pourFill` (linked by parent `POUR` ID).
+
+    Per `easyeda-viewer` (`src/core/render/pcb.ts` L796-816, L1595-1615 and `geom.ts` L41-46):
+    - `POUR.path` is only the design boundary rectangle/polygon; actual poured copper with cutouts
+      and island removal lives in `POURED.pourFill`.
+    - `pourFill` coordinates are in 0.1x PCB doc units and MUST be multiplied by 10 before mil->mm.
+    - Stroke-only entries (`fill: false`) are border-wrap strokes (包边), not solid filled polygons.
+    - Any fill containing curves (ARC/CARC/C/Q), multiple subpaths (holes/islands), or invalid tokens
+      returns `geometry_status="unknown"` without ever falling back to `POUR.path`.
     """
-    net_name = str(d.get("netName") or "").strip()
+    pour_fill = poured_data.get("pourFill")
+    if not isinstance(pour_fill, list):
+        return {
+            "layer_id": layer_id,
+            "pour_id": pour_id,
+            "source": "poured_fill",
+            "geometry_status": "unknown",
+            "reason": "invalid_pour_fill",
+            "polygons_mm": [],
+            "subpath_count": 0,
+            "has_arc": False,
+            **_bbox_from_points_mm([]),
+        }
+
+    fill_subpaths: list[list[Any]] = []
+    has_bad_subpath = False
+    has_arc = False
+    has_other_curve = False
+    for pf in pour_fill:
+        if not isinstance(pf, dict):
+            has_bad_subpath = True
+            continue
+        if pf.get("fill") is False:
+            continue
+        raw_path = pf.get("path")
+        if not isinstance(raw_path, list) or not raw_path:
+            has_bad_subpath = True
+            continue
+        subs = raw_path if isinstance(raw_path[0], list) else [raw_path]
+        for sub in subs:
+            if not isinstance(sub, list) or not sub:
+                has_bad_subpath = True
+                continue
+            scaled = _scale_path_item(sub, 10.0)
+            if scaled is None:
+                has_bad_subpath = True
+                continue
+            for tok in scaled:
+                if isinstance(tok, str):
+                    up = tok.upper()
+                    if up in ("ARC", "CARC"):
+                        has_arc = True
+                    elif up in ("C", "Q"):
+                        has_other_curve = True
+            fill_subpaths.append(scaled)
+
+    all_pts: list[tuple[float, float]] = []
+    for sub in fill_subpaths:
+        all_pts.extend(_points_from_single_path(sub))
+    bbox = _bbox_from_points_mm(all_pts)
+    meta = {
+        "layer_id": layer_id,
+        "pour_id": pour_id,
+        "source": "poured_fill",
+        "subpath_count": len(fill_subpaths),
+        "has_arc": has_arc,
+    }
+
+    if _is_non_solid_pour_type(pour_data):
+        return {**meta, "geometry_status": "unknown", "reason": "non_solid_pour_type", "polygons_mm": [], **bbox}
+    if not fill_subpaths:
+        reason = "malformed_pour_subpath" if has_bad_subpath else "empty_or_stroke_only_pour_fill"
+        return {**meta, "geometry_status": "unknown", "reason": reason, "polygons_mm": [], **bbox}
+    if has_bad_subpath:
+        return {**meta, "geometry_status": "unknown", "reason": "malformed_pour_subpath", "polygons_mm": [], **bbox}
+    if has_arc or has_other_curve:
+        return {**meta, "geometry_status": "unknown", "reason": "poured_fill_has_curves", "polygons_mm": [], **bbox}
+    if len(fill_subpaths) != 1:
+        return {
+            **meta,
+            "geometry_status": "unknown",
+            "reason": "poured_fill_multi_subpath_or_holes",
+            "polygons_mm": [],
+            **bbox,
+        }
+
+    str_ops = [tok.upper() for tok in fill_subpaths[0] if isinstance(tok, str)]
+    if str_ops.count("M") > 1 or any(op in ("Z", "CLOSE") for op in str_ops[:-1]):
+        return {
+            **meta,
+            "geometry_status": "unknown",
+            "reason": "poured_fill_multi_subpath_or_holes",
+            "polygons_mm": [],
+            **bbox,
+        }
+
+    poly_mil = _polygon_from_single_path_mil(fill_subpaths[0])
+    if poly_mil is None:
+        return {**meta, "geometry_status": "unknown", "reason": "unsupported_poured_fill_path", "polygons_mm": [], **bbox}
+
+    poly_mm = [[round(x * MIL_TO_MM, 5), round(y * MIL_TO_MM, 5)] for x, y in poly_mil]
+    xs = [p[0] for p in poly_mm]
+    ys = [p[1] for p in poly_mm]
+    return {
+        **meta,
+        "geometry_status": "polygon",
+        "reason": None,
+        "polygons_mm": [poly_mm],
+        "min_x_mm": min(xs),
+        "min_y_mm": min(ys),
+        "max_x_mm": max(xs),
+        "max_y_mm": max(ys),
+    }
+
+
+def _extract_pour_geometry_mm(layer_id: int, d: dict[str, Any], pour_id: str = "") -> dict[str, Any] | None:
+    """Extract copper pour boundary geometry conservatively when no `POURED` record exists.
+
+    Only single simple solid closed paths (`R`, `CIRCLE`, or straight-segment polygons without holes,
+    curves, trailing tokens, or self-intersections) yield `geometry_status="polygon"`.
+    """
+    base_meta = {"layer_id": layer_id, "pour_id": pour_id, "source": "pour_boundary_unpoured"}
+    if _is_non_solid_pour_type(d):
+        return {
+            **base_meta,
+            "geometry_status": "unknown",
+            "reason": "non_solid_pour_type",
+            "polygons_mm": [],
+            "subpath_count": 0,
+            "has_arc": False,
+            **_bbox_from_points_mm([]),
+        }
+
     path = d.get("path")
     has_void_keys = any(bool(d.get(k)) for k in ("cutout", "cutouts", "holes", "islands"))
 
     sub_paths: list[list[Any]] = []
+    malformed_subpath = False
     if isinstance(path, list) and path:
         if isinstance(path[0], list):
-            sub_paths = [s for s in path if isinstance(s, list) and s]
+            for s in path:
+                if isinstance(s, list) and s:
+                    sub_paths.append(s)
+                else:
+                    malformed_subpath = True
         else:
             sub_paths = [path]
 
     if not sub_paths:
         return {
-            "layer_id": layer_id,
+            **base_meta,
             "geometry_status": "unknown",
-            "reason": "missing_pour_path",
+            "reason": "malformed_pour_subpath" if malformed_subpath else "missing_pour_path",
             "polygons_mm": [],
-            "min_x_mm": None,
-            "min_y_mm": None,
-            "max_x_mm": None,
-            "max_y_mm": None,
+            "subpath_count": 0,
+            "has_arc": False,
+            **_bbox_from_points_mm([]),
         }
 
     # Compute bbox conservatively even when exact topology is unknown.
     all_pts: list[tuple[float, float]] = []
+    has_arc = False
     for sub in sub_paths:
         all_pts.extend(_points_from_single_path(sub))
-    bbox = (
-        {
-            "min_x_mm": round(min(p[0] for p in all_pts) * MIL_TO_MM, 5),
-            "min_y_mm": round(min(p[1] for p in all_pts) * MIL_TO_MM, 5),
-            "max_x_mm": round(max(p[0] for p in all_pts) * MIL_TO_MM, 5),
-            "max_y_mm": round(max(p[1] for p in all_pts) * MIL_TO_MM, 5),
-        }
-        if all_pts
-        else {"min_x_mm": None, "min_y_mm": None, "max_x_mm": None, "max_y_mm": None}
-    )
+        if any(isinstance(tok, str) and tok.upper() in ("ARC", "CARC") for tok in sub):
+            has_arc = True
+    bbox = _bbox_from_points_mm(all_pts)
+    meta = {**base_meta, "subpath_count": len(sub_paths), "has_arc": has_arc}
+
+    if malformed_subpath:
+        return {**meta, "geometry_status": "unknown", "reason": "malformed_pour_subpath", "polygons_mm": [], **bbox}
 
     if len(sub_paths) != 1 or has_void_keys:
         return {
-            "layer_id": layer_id,
+            **meta,
             "geometry_status": "unknown",
             "reason": "multi_subpath_or_void_pour" if len(sub_paths) != 1 else "pour_has_cutout_metadata",
             "polygons_mm": [],
@@ -625,7 +989,7 @@ def _extract_pour_geometry_mm(layer_id: int, d: dict[str, Any]) -> dict[str, Any
     str_ops = [tok.upper() for tok in sub_paths[0] if isinstance(tok, str)]
     if str_ops.count("M") > 1 or any(op in ("Z", "CLOSE") for op in str_ops[:-1]):
         return {
-            "layer_id": layer_id,
+            **meta,
             "geometry_status": "unknown",
             "reason": "multi_subpath_or_void_pour",
             "polygons_mm": [],
@@ -635,7 +999,7 @@ def _extract_pour_geometry_mm(layer_id: int, d: dict[str, Any]) -> dict[str, Any
     poly_mil = _polygon_from_single_path_mil(sub_paths[0])
     if poly_mil is None:
         return {
-            "layer_id": layer_id,
+            **meta,
             "geometry_status": "unknown",
             "reason": "unsupported_pour_path",
             "polygons_mm": [],
@@ -646,7 +1010,7 @@ def _extract_pour_geometry_mm(layer_id: int, d: dict[str, Any]) -> dict[str, Any
     xs = [p[0] for p in poly_mm]
     ys = [p[1] for p in poly_mm]
     return {
-        "layer_id": layer_id,
+        **meta,
         "geometry_status": "polygon",
         "reason": None,
         "polygons_mm": [poly_mm],
@@ -684,6 +1048,15 @@ def _transform_pad_geometry(
     ly = float(pad.get("centerY") or 0.0)
 
     pad_layer = pad.get("layerId")
+    pad_layer_int: int | None = None
+    if isinstance(pad_layer, int) and not isinstance(pad_layer, bool):
+        pad_layer_int = pad_layer
+    elif isinstance(pad_layer, str) and pad_layer.isdigit():
+        pad_layer_int = int(pad_layer)
+
+    raw_plated = pad.get("plated")
+    plated_bool = True if raw_plated is None else bool(raw_plated)
+
     hole = pad.get("hole")
     has_hole = False
     if isinstance(hole, dict):
@@ -693,13 +1066,21 @@ def _transform_pad_geometry(
             has_hole = float(hole[1]) > 0
         except (TypeError, ValueError):
             has_hole = False
-    is_tht = pad_layer == 12 or has_hole
+    is_tht = pad_layer_int == 12 or has_hole
     is_bottom = comp_layer_id == 2
 
     # Bottom-side placement applies R(comp_angle) * M_y (flip local Y first, then rotate).
     if is_bottom:
         ly = -ly
-    effective_layer = 12 if is_tht else (2 if is_bottom else 1)
+    # Preserve raw pad layer attributes (e.g. explicit layer 2 or inner layers 15..46);
+    # only remap face-up top-side layer 1 onto bottom layer 2 for bottom-mounted components
+    # (mirrors `easyeda-viewer/src/core/render/pcb.ts` L1236-1248).
+    if is_tht:
+        effective_layer = 12
+    elif pad_layer_int is not None:
+        effective_layer = 2 if (is_bottom and pad_layer_int == 1) else pad_layer_int
+    else:
+        effective_layer = 2 if is_bottom else 1
 
     ang_rad = math.radians(comp_angle)
     ca, sa = math.cos(ang_rad), math.sin(ang_rad)
@@ -725,21 +1106,35 @@ def _transform_pad_geometry(
     hy_mm = hy_mil * MIL_TO_MM
     pnum = str(pad.get("num") or "").strip()
 
-    # EasyEDA stores unequal-axis ELLIPSE/OVAL pads; DFM-01 treats non-circular pads
-    # using their rotated rectangular bounding box as a conservative approximation.
+    # Shape classification aligned with EasyEDA Pro / easyeda-viewer (`pcb.ts`) copper semantics:
+    # equal w/h ELLIPSE/CIRCLE/ROUND is a circle; OVAL and w != h ELLIPSE are half-circle-cap
+    # stadium (oblong / "oval") pads, never pointed mathematical ellipses. Keep raw_pad_type for provenance.
     is_circle = ptype in ("ELLIPSE", "CIRCLE", "ROUND") and abs(pw_mil - ph_mil) <= 1e-3 and pw_mil > 0
-    is_noncircular_ellipse = ptype in ("ELLIPSE", "OVAL") and not is_circle
+    if is_circle:
+        shape = "circle"
+        geometry_approx = "exact"
+    elif ptype in ("OVAL", "ELLIPSE") and pw_mil > 0 and ph_mil > 0:
+        shape = "oval"
+        geometry_approx = "exact"
+    elif ptype in ("RECT", "SQUARE"):
+        shape = "rect"
+        geometry_approx = "exact"
+    else:
+        shape = "rect"
+        geometry_approx = "rotated_rect_bbox_conservative"
     return {
         "designator": designator,
         "pad_num": pnum,
         "pin_id": f"{designator}.{pnum}" if pnum else designator,
         "net": net_name,
         "layer_id": effective_layer,
+        "raw_layer_id": pad_layer_int,
+        "plated": plated_bool,
         "is_tht": is_tht,
         "fitted": fitted,
-        "shape": "circle" if is_circle else "rect",
+        "shape": shape,
         "raw_pad_type": ptype,
-        "geometry_approx": "rotated_rect_bbox_conservative" if is_noncircular_ellipse else "exact",
+        "geometry_approx": geometry_approx,
         "cx_mm": round(cx_mm, 5),
         "cy_mm": round(cy_mm, 5),
         "width_mm": round(pw_mil * MIL_TO_MM, 5),
@@ -798,9 +1193,8 @@ def _extract_outline_bbox_mm(active_recs: list[dict[str, Any]]) -> tuple[float |
 
 
 def _calibrate_thickness_mm(active_recs: list[dict[str, Any]]) -> tuple[float | None, str]:
-    """Sum LAYER_PHYS thicknesses with mil vs 0.1 mm unit calibration."""
-    entries: list[tuple[int | None, float, str]] = []
-    explicit_unit: str | None = None
+    """Sum LAYER_PHYS thicknesses with per-layer unit conversion and strict validation."""
+    entries: list[tuple[int | None, float, str, str | None]] = []
     for rec in active_recs:
         if rec["type"] != "LAYER_PHYS":
             continue
@@ -808,29 +1202,42 @@ def _calibrate_thickness_mm(active_recs: list[dict[str, Any]]) -> tuple[float | 
         if not isinstance(d, dict):
             continue
         th = d.get("thickness")
-        if isinstance(th, (int, float)) and th > 0:
-            lid = _extract_layer_id(rec["id_val"], d)
-            mat = str(d.get("material") or "").upper()
-            entries.append((lid, float(th), mat))
-        if isinstance(d.get("thicknessUnit"), str):
-            explicit_unit = d["thicknessUnit"].strip().lower()
-        elif isinstance(d.get("unit"), str):
-            explicit_unit = d["unit"].strip().lower()
+        if th is None or (isinstance(th, (int, float)) and not isinstance(th, bool) and th == 0):
+            continue
+        if not _is_finite_num(th) or float(th) < 0.0:
+            return None, f"invalid_layer_phys_thickness:{th!r}"
+        raw_unit = d.get("thicknessUnit")
+        if raw_unit is None:
+            raw_unit = d.get("unit")
+        layer_unit: str | None = None
+        if raw_unit is not None:
+            if not isinstance(raw_unit, str) or raw_unit.strip().lower() not in LAYER_PHYS_UNIT_TO_MM:
+                return None, f"invalid_layer_phys_unit:{raw_unit!r}"
+            layer_unit = raw_unit.strip().lower()
+        lid = _extract_layer_id(rec["id_val"], d)
+        mat = str(d.get("material") or "").upper()
+        entries.append((lid, float(th), mat, layer_unit))
 
     if not entries:
         return None, "missing_layer_phys"
 
-    total_raw = sum(v for _, v, _ in entries)
-    copper_vals = [v for lid, v, mat in entries if lid in (1, 2, *range(15, 47)) or mat == "COPPER"]
+    explicit_units = {u for _, _, _, u in entries if u is not None}
+    has_implicit = any(u is None for _, _, _, u in entries)
+    if explicit_units and has_implicit:
+        return None, "mixed_explicit_and_implicit_layer_phys_units"
 
-    if explicit_unit == "0.1mm":
-        return round(total_raw * 0.1, 3), "layer_phys_explicit_0.1mm"
-    if explicit_unit == "mm":
-        return round(total_raw, 3), "layer_phys_explicit_mm"
-    if explicit_unit == "mil":
-        return round(total_raw * MIL_TO_MM, 3), "layer_phys_explicit_mil"
+    if explicit_units:
+        total_mm = sum(v * LAYER_PHYS_UNIT_TO_MM[u] for _, v, _, u in entries if u is not None)
+        if not math.isfinite(total_mm) or total_mm <= 0.0:
+            return None, "invalid_layer_phys_total"
+        if len(explicit_units) == 1:
+            only_unit = next(iter(explicit_units))
+            return round(total_mm, 3), f"layer_phys_explicit_{only_unit}"
+        return round(total_mm, 3), "layer_phys_explicit_mixed"
 
-    # Auto-calibrate:
+    total_raw = sum(v for _, v, _, _ in entries)
+    copper_vals = [v for lid, v, mat, _ in entries if lid in (1, 2, *range(15, 47)) or mat == "COPPER"]
+    # Auto-calibrate when all records omit explicit units:
     # Real EasyEDA Pro .epcb2 files store thickness in mil (1.6 mm = 62.994 mil; 1oz copper = 1.378 mil).
     # V4 0.1 mm-scaled records store thickness in 0.1 mm tenths (1.6 mm = 16.0; 1oz copper = 0.35).
     max_copper = max(copper_vals) if copper_vals else 0.0
@@ -1057,6 +1464,94 @@ def _parse_schematic_enrichment(
                     entry["description"] = str(dev_attrs["LCSC Part Name"])
 
     return by_designator, parse_errors, untrusted_comments
+
+
+def _parse_optional_layer_id(raw: Any) -> int | None:
+    if isinstance(raw, list) and len(raw) >= 2:
+        raw = raw[1]
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str) and raw.strip().isdigit():
+        return int(raw.strip())
+    return None
+
+
+def _build_copper_stack_order(declared_copper: dict[int, dict[str, Any]]) -> list[int]:
+    """Return physical copper stack order: Top (1), sorted Inner (15..46), Bottom (2)."""
+    if not declared_copper:
+        return [1, 2]
+    lids = set(declared_copper.keys())
+    inners = sorted(lid for lid in lids if lid not in (1, 2))
+    stack: list[int] = []
+    if 1 in lids:
+        stack.append(1)
+    stack.extend(inners)
+    if 2 in lids:
+        stack.append(2)
+    return stack or [1, 2]
+
+
+def _resolve_via_span(d: dict[str, Any], copper_stack: list[int]) -> dict[str, Any]:
+    """Extract via plating, layer span, and unused inner layers conservatively."""
+    via_type = str(d.get("viaType") or "").strip().upper()
+    raw_plated = d.get("plated")
+    plated_known = raw_plated is None or isinstance(raw_plated, bool)
+    if isinstance(raw_plated, bool):
+        plated = raw_plated
+    elif raw_plated is None:
+        plated = via_type not in ("NPTH", "NON_PLATED", "NONPLATED")
+    else:
+        plated = False
+
+    raw_unused = d.get("unusedInnerLayers")
+    unused_inner: list[int] = []
+    unused_ok = True
+    if raw_unused is None:
+        unused_inner = []
+    elif isinstance(raw_unused, list):
+        for entry in raw_unused:
+            lid = _parse_optional_layer_id(entry)
+            if lid is None:
+                unused_ok = False
+                break
+            unused_inner.append(lid)
+    else:
+        unused_ok = False
+    unused_set = set(unused_inner)
+
+    from_raw = next((d.get(k) for k in ("fromLayer", "startLayer", "startLayerId", "layerFrom", "topLayer") if d.get(k) is not None), None)
+    to_raw = next((d.get(k) for k in ("toLayer", "endLayer", "endLayerId", "layerTo", "bottomLayer") if d.get(k) is not None), None)
+    from_layer = _parse_optional_layer_id(from_raw)
+    to_layer = _parse_optional_layer_id(to_raw)
+
+    span_known = True
+    connected: list[int] = []
+    if not plated_known or not unused_ok:
+        span_known = False
+    elif not plated:
+        connected = []
+    elif from_raw is not None or to_raw is not None:
+        if from_layer is None or to_layer is None or from_layer not in copper_stack or to_layer not in copper_stack:
+            span_known = False
+        else:
+            i1, i2 = copper_stack.index(from_layer), copper_stack.index(to_layer)
+            lo, hi = (i1, i2) if i1 <= i2 else (i2, i1)
+            connected = [lid for lid in copper_stack[lo : hi + 1] if lid not in unused_set or lid in (from_layer, to_layer)]
+    elif via_type in THROUGH_VIA_TYPES:
+        connected = [lid for lid in copper_stack if lid not in unused_set]
+    else:
+        # Blind/buried/unknown via type without explicit valid layer endpoints.
+        span_known = False
+
+    return {
+        "via_type": via_type or "NORMAL",
+        "plated": plated,
+        "from_layer": from_layer,
+        "to_layer": to_layer,
+        "unused_inner_layers": sorted(unused_set),
+        "connected_layers": connected,
+        "layer_span_known": span_known,
+    }
 
 
 def _resolve_footprint_info(
@@ -1347,23 +1842,31 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
     # Resolve V4 active records in the PCB segment.
     active_recs = resolve_v4_records(pcb_seg["records"])
 
-    # 1. CANVAS unit validation (strict lowercase check).
+    # 1. CANVAS unit validation (strict lowercase check) with explicit default-mil disclosure.
     canvas_rec = next((r["data"] for r in active_recs if r["type"] == "CANVAS" and isinstance(r["data"], dict)), None)
     canvas_unit: str | None = None
     canvas_unit_valid = True
+    canvas_unit_defaulted = False
+    canvas_unit_source = "explicit"
     if canvas_rec is None:
-        warnings.append("PCB 缺少 CANVAS 记录，按默认 mil 内部坐标解析")
+        warnings.append("PCB 缺少 CANVAS 记录，已按默认 mil 内部坐标解析（请核实实物尺寸）")
         canvas_unit = None
+        canvas_unit_defaulted = True
+        canvas_unit_source = "missing_canvas_default_mil"
     else:
         raw_unit = canvas_rec.get("unit")
-        if raw_unit is None:
+        if raw_unit is None or (isinstance(raw_unit, str) and not raw_unit.strip()):
             canvas_unit = "mil"
+            canvas_unit_defaulted = True
+            canvas_unit_source = "missing_unit_default_mil"
+            warnings.append("CANVAS 缺少 unit 字段，已按默认 mil 内部坐标解析（请核实实物尺寸）")
         else:
             canvas_unit = str(raw_unit)
             if canvas_unit not in VALID_CANVAS_UNITS:
                 canvas_unit_valid = False
+                canvas_unit_source = "invalid_unit"
                 warnings.append(
-                    f"CANVAS.unit 值 '{canvas_unit}' 不符合小写规范（合法值：mil / mm / inch），已标记待确认"
+                    f"CANVAS.unit 值 '{sanitize_untrusted_text(canvas_unit, max_len=32)}' 不符合小写规范（合法值：mil / mm / inch），已标记待确认"
                 )
 
     # 2. Board outline dimensions & raw outline segments (mm) for DFM engine.
@@ -1388,6 +1891,22 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
         if is_copper and in_use:
             declared_copper[lid] = {"layer_id": lid, "layer_type": ltype, "layer_name": lname, "primitive_count": 0}
 
+    # Pre-index active POURED records by parent POUR id (orphan POURED records are stale caches).
+    poured_by_parent: dict[str, dict[str, Any]] = {}
+    for rec in active_recs:
+        if rec["type"] != "POURED" or not isinstance(rec["data"], dict):
+            continue
+        id_val = rec["id_val"]
+        parent_id = ""
+        if isinstance(id_val, list) and len(id_val) >= 2 and str(id_val[0]) == "POURED":
+            parent_id = str(id_val[1]).strip()
+        elif isinstance(rec["id"], str) and rec["id"].startswith("POURED,"):
+            parent_id = rec["id"].split(",", 1)[1].strip()
+        if parent_id:
+            poured_by_parent[parent_id] = rec["data"]
+
+    copper_stack = _build_copper_stack_order(declared_copper)
+
     # Count copper activity & collect trace width / via drills / DFM geometry.
     min_trace_width_mil: float | None = None
     via_count = 0
@@ -1408,9 +1927,10 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
             via_count += 1
             vx = d.get("centerX")
             vy = d.get("centerY")
-            if isinstance(vx, (int, float)) and isinstance(vy, (int, float)):
-                hole_d_mil = float(d.get("holeDiameter") or 0.0)
-                outer_d_mil = float(d.get("viaDiameter") or hole_d_mil or 0.0)
+            if _is_finite_num(vx) and _is_finite_num(vy):
+                hole_d_mil = float(d.get("holeDiameter") or 0.0) if _is_finite_num(d.get("holeDiameter")) else 0.0
+                outer_d_mil = float(d.get("viaDiameter") or hole_d_mil or 0.0) if _is_finite_num(d.get("viaDiameter")) else hole_d_mil
+                via_span = _resolve_via_span(d, copper_stack)
                 via_geometries.append(
                     {
                         "id": rec["id"],
@@ -1419,6 +1939,7 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
                         "cy_mm": round(float(vy) * MIL_TO_MM, 5),
                         "hole_diameter_mm": round(hole_d_mil * MIL_TO_MM, 5),
                         "outer_diameter_mm": round(outer_d_mil * MIL_TO_MM, 5),
+                        **via_span,
                     }
                 )
             continue
@@ -1427,21 +1948,21 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
             if txt and len(txt) >= 12:
                 untrusted_comments.append(txt)
         lid = _extract_layer_id(rec["id_val"], d)
-        if lid in declared_copper and tp in ("LINE", "ARC", "CARC", "POLY", "POUR", "POURED", "FILL", "PAD", "COMPONENT"):
+        if lid in declared_copper and tp in ("LINE", "ARC", "CARC", "POLY", "POUR", "FILL", "PAD", "COMPONENT"):
             declared_copper[lid]["primitive_count"] += 1
         if lid in declared_copper and tp in ("LINE", "ARC", "CARC"):
             w = d.get("width")
-            w_mil = float(w) if isinstance(w, (int, float)) and w > 0 else 0.0
+            w_mil = float(w) if _is_finite_num(w) and float(w) > 0 else 0.0
             if w_mil > 0:
                 if min_trace_width_mil is None or w_mil < min_trace_width_mil:
                     min_trace_width_mil = w_mil
-            if all(isinstance(d.get(k), (int, float)) for k in ("startX", "startY", "endX", "endY")):
+            if all(_is_finite_num(d.get(k)) for k in ("startX", "startY", "endX", "endY")):
                 net_name = str(d.get("netName") or "").strip()
                 ltype = declared_copper[lid]["layer_type"]
                 if tp == "LINE":
                     raw_t = [(float(d["startX"]), float(d["startY"]), float(d["endX"]), float(d["endY"]), "line")]
                 else:
-                    ang = float(d.get("angle", 0.0) or 0.0)
+                    ang = float(d.get("angle", 0.0) or 0.0) if _is_finite_num(d.get("angle")) else 0.0
                     arc_pts = _sample_arc_points(
                         float(d["startX"]), float(d["startY"]), float(d["endX"]), float(d["endY"]), ang
                     )
@@ -1464,20 +1985,30 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
                             "kind": kind,
                         }
                     )
-        elif lid in declared_copper and tp in ("POUR", "POURED"):
+        elif lid in declared_copper and tp == "POUR":
             net_name = str(d.get("netName") or "").strip()
-            pour_rec = _extract_pour_geometry_mm(lid, d)
-            if pour_rec is not None and (net_name or pour_rec["geometry_status"] == "polygon"):
+            if not net_name:
+                continue
+            pour_id = str(rec["id"])
+            poured_data = poured_by_parent.get(pour_id)
+            if poured_data is not None:
+                # Never treat the design boundary POUR.path as copper when a POURED record exists.
+                pour_rec = _extract_poured_fill_geometry_mm(lid, pour_id, d, poured_data)
+            else:
+                pour_rec = _extract_pour_geometry_mm(lid, d, pour_id=pour_id)
+            if pour_rec is not None:
                 pours_by_net.setdefault(net_name, []).append(pour_rec)
 
     effective_copper = [info for info in declared_copper.values() if info["primitive_count"] > 0]
     empty_copper = [info for info in declared_copper.values() if info["primitive_count"] == 0]
     if empty_copper:
-        names = [e["layer_name"] for e in empty_copper]
+        names = [sanitize_untrusted_text(e["layer_name"], max_len=48) for e in empty_copper]
         warnings.append(f"检测到空铜层（声明启用但无任何铜皮/走线/焊盘）：{', '.join(names)}")
 
     # 4. Thickness calibration.
     thickness_mm, thickness_source = _calibrate_thickness_mm(active_recs)
+    if thickness_mm is None and thickness_source.startswith(("invalid_layer_phys", "mixed_explicit_and_implicit")):
+        warnings.append(f"LAYER_PHYS 板厚数据存在非法值或单位混用（{thickness_source}），已标记待确认")
 
     # 5. Collect ATTR & PAD_NET maps for COMPONENTs.
     attrs_by_parent: dict[str, dict[str, Any]] = {}
@@ -1507,7 +2038,9 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
     # 6. Build component list, pad geometries & netlist.
     components: list[dict[str, Any]] = []
     pad_geometries: list[dict[str, Any]] = []
+    pad_net_pins: list[dict[str, Any]] = []
     net_to_pins: dict[str, list[dict[str, str]]] = {}
+    seen_comp_ids: set[str] = set()
     top_smd_count = 0
     bottom_smd_count = 0
     tht_hole_total = 0
@@ -1519,17 +2052,23 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
         if rec["type"] != "COMPONENT" or not isinstance(rec["data"], dict):
             continue
         cid = rec["id"]
+        seen_comp_ids.add(cid)
         d = rec["data"]
         cattrs = attrs_by_parent.get(cid, {})
         inner_attrs = d.get("attrs") if isinstance(d.get("attrs"), dict) else {}
+        # Explicit instance attribute precedence: external ATTR (non-empty) > embedded COMPONENT.attrs (non-empty) > DEVICE.attributes.
+        instance_attrs: dict[str, Any] = {
+            **{k: v for k, v in inner_attrs.items() if v not in (None, "")},
+            **{k: v for k, v in cattrs.items() if v not in (None, "")},
+        }
 
-        designator = str(cattrs.get("Designator") or inner_attrs.get("Designator") or "").strip()
-        dev_uuid = str(cattrs.get("Device") or "")
-        fp_uuid = str(cattrs.get("Footprint") or "")
+        designator = str(instance_attrs.get("Designator") or "").strip()
+        dev_uuid = str(instance_attrs.get("Device") or "").strip()
+        fp_uuid = str(instance_attrs.get("Footprint") or "").strip()
 
         dev_meta = device_metas.get(dev_uuid, {})
         dev_attrs = dev_meta.get("attributes", {}) if isinstance(dev_meta.get("attributes"), dict) else {}
-        sym_uuid = str(cattrs.get("Symbol") or dev_attrs.get("Symbol") or dev_meta.get("symbol") or "")
+        sym_uuid = str(instance_attrs.get("Symbol") or dev_attrs.get("Symbol") or dev_meta.get("symbol") or "")
         fp_info = _resolve_footprint_info(fp_uuid, dev_uuid, footprint_data, device_metas)
 
         device_name = str(dev_meta.get("title") or "")
@@ -1545,17 +2084,17 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
         if not device_name and sch_info.get("device_name"):
             device_name = sch_info["device_name"]
 
-        footprint_name = fp_info["title"] or str(dev_attrs.get("Supplier Footprint") or "")
-        supplier_fp = str(dev_attrs.get("Supplier Footprint") or "")
-        lcsc = _extract_lcsc(cattrs, dev_attrs) or sch_info.get("lcsc")
+        footprint_name = fp_info["title"] or str(instance_attrs.get("Supplier Footprint") or dev_attrs.get("Supplier Footprint") or "")
+        supplier_fp = str(instance_attrs.get("Supplier Footprint") or dev_attrs.get("Supplier Footprint") or "")
+        lcsc = _extract_lcsc(instance_attrs, dev_attrs) or sch_info.get("lcsc")
         add_into_bom = str(
-            cattrs.get("Add into BOM")
+            instance_attrs.get("Add into BOM")
             or sch_info.get("add_into_bom")
             or dev_attrs.get("Add into BOM")
             or "yes"
         )
         value = str(
-            cattrs.get("Value")
+            instance_attrs.get("Value")
             or sch_info.get("value")
             or dev_attrs.get("Value")
             or dev_attrs.get("Resistance")
@@ -1615,12 +2154,12 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
                 )
 
         # Resolve pin connections & world-space pad geometries.
-        # DNP components are excluded from BOM/cost/net_to_pins, but their physical PCB copper
-        # pads still exist on the board and must participate in DFM-01/DFM-04 checks.
+        # DNP (and any padded NON_BOM) components are excluded from BOM/cost/net_to_pins,
+        # but their physical PCB copper pads still exist on the board and must participate in DFM checks.
         pin_name_map = sch_info.get("pin_names") or pcb_symbol_pins.get(sym_uuid) or {}
         comp_pad_nets = pad_nets_by_comp.get(cid, {})
-        if fitted or role == "DNP":
-            comp_des = designator or cid
+        comp_des = designator or cid
+        if fitted or role == "DNP" or fp_info["pads"]:
             for pad in fp_info["pads"]:
                 if not isinstance(pad, dict):
                     continue
@@ -1639,6 +2178,16 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
         for pnum, net_name in sorted(comp_pad_nets.items()):
             pname = pin_name_map.get(pnum, pnum)
             pins.append({"pin_number": pnum, "pin_name": pname, "net": net_name})
+            pad_net_pins.append(
+                {
+                    "component_id": cid,
+                    "designator": comp_des,
+                    "pad_num": pnum,
+                    "pin_id": f"{comp_des}.{pnum}" if pnum else comp_des,
+                    "net": net_name,
+                    "fitted": fitted,
+                }
+            )
             if fitted:
                 net_to_pins.setdefault(net_name, []).append(
                     {
@@ -1673,6 +2222,22 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
             }
         )
 
+    # Preserve orphaned PAD_NET entries referencing missing COMPONENT records so DFM-04 never hides them.
+    for orphan_cid, comp_pad_nets in sorted(pad_nets_by_comp.items()):
+        if orphan_cid in seen_comp_ids:
+            continue
+        for pnum, net_name in sorted(comp_pad_nets.items()):
+            pad_net_pins.append(
+                {
+                    "component_id": orphan_cid,
+                    "designator": orphan_cid,
+                    "pad_num": pnum,
+                    "pin_id": f"{orphan_cid}.{pnum}" if pnum else orphan_cid,
+                    "net": net_name,
+                    "fitted": False,
+                }
+            )
+
     components.sort(key=lambda c: (c["designator"], c["component_id"]))
 
     if top_smd_count > 0 and bottom_smd_count > 0:
@@ -1696,7 +2261,13 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
 
     if parse_errors:
         status = "error"
-    elif not canvas_unit_valid or width_mm is None or height_mm is None:
+    elif (
+        not canvas_unit_valid
+        or canvas_unit_defaulted
+        or width_mm is None
+        or height_mm is None
+        or (thickness_mm is None and thickness_source.startswith(("invalid_layer_phys", "mixed_explicit_and_implicit")))
+    ):
         status = "warning"
     else:
         status = "ok"
@@ -1716,6 +2287,8 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
         "canvas": {
             "unit": canvas_unit,
             "unit_valid": canvas_unit_valid,
+            "unit_defaulted": canvas_unit_defaulted,
+            "unit_source": canvas_unit_source,
         },
         "geometry": {
             "width_mm": width_mm,
@@ -1760,9 +2333,11 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
         "pcb_geometry": {
             "outline_segments": outline_segments,
             "pad_geometries": pad_geometries,
+            "pad_net_pins": pad_net_pins,
             "via_geometries": via_geometries,
             "tracks_by_net": tracks_by_net,
             "pours_by_net": pours_by_net,
+            "copper_stack_order": copper_stack,
         },
         "untrusted_comments": untrusted_comments[:50],
         "parse_errors": parse_errors,

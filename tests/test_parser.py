@@ -441,6 +441,235 @@ class ParserTest(unittest.TestCase):
             self.assertTrue(all(p["fitted"] for p in pad_geoms if p["designator"] == "H4"))
             self.assertTrue(all(not p["fitted"] for p in pad_geoms if p["designator"] == "H1"))
 
+    def test_p0_01_pad_preserves_explicit_layer_and_plated_flag(self):
+        pad_l2 = {"num": "1", "layerId": 2, "centerX": 0, "centerY": 0, "defaultPad": {"padType": "RECT", "width": 20, "height": 20}}
+        pad_l15 = {"num": "2", "layerId": 15, "centerX": 0, "centerY": 0, "defaultPad": {"padType": "RECT", "width": 20, "height": 20}}
+        pad_npth = {"num": "3", "layerId": 12, "plated": False, "centerX": 0, "centerY": 0, "hole": {"width": 20, "height": 20}, "defaultPad": {"padType": "ELLIPSE", "width": 40, "height": 40}}
+        pg_l2 = _transform_pad_geometry("U1", {"x": 0, "y": 0, "angle": 0}, 1, pad_l2, "N1")
+        pg_l15 = _transform_pad_geometry("U1", {"x": 0, "y": 0, "angle": 0}, 1, pad_l15, "N2")
+        pg_npth = _transform_pad_geometry("U1", {"x": 0, "y": 0, "angle": 0}, 2, pad_npth, "N3")
+        self.assertEqual(pg_l2["layer_id"], 2)
+        self.assertEqual(pg_l2["raw_layer_id"], 2)
+        self.assertEqual(pg_l15["layer_id"], 15)
+        self.assertEqual(pg_l15["raw_layer_id"], 15)
+        self.assertEqual(pg_npth["layer_id"], 12)
+        self.assertFalse(pg_npth["plated"])
+
+    def test_p0_02_instance_attr_precedence_and_pad_net_coverage(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "attr_prio"
+            root.mkdir(parents=True)
+            (root / "pcb").mkdir()
+            (root / "sch" / "Schematic1").mkdir(parents=True)
+            idx = {
+                "name": "attr-prio",
+                "format": "folder",
+                "profile": {
+                    "boards": {"b1": {"uuid": "b1", "title": "Board1"}},
+                    "pcbs": {"p1": {"uuid": "p1", "title": "PCB1", "board": "b1"}},
+                    "schematics": {"s1": {"uuid": "s1", "name": "Schematic1", "board": "b1"}},
+                    "sheets": {"sh1": {"uuid": "sh1", "title": "P1", "schematic_uuid": "s1"}},
+                },
+            }
+            (root / "attr-prio.eprj3").write_text(json.dumps(idx), encoding="utf-8")
+            lines = [
+                _rec({"type": "DOCHEAD", "ticket": 1}, {"docType": "DEVICE", "uuid": "dev-r", "client": "c1"}),
+                _rec({"type": "META", "ticket": 1, "id": "META"}, {"title": "R-DEV", "attributes": {"Footprint": "fp-r", "Supplier Part": "C11111", "Add into BOM": "yes"}}),
+                _rec({"type": "DOCHEAD", "ticket": 1}, {"docType": "FOOTPRINT", "uuid": "fp-r", "client": "c1"}),
+                _rec({"type": "META", "ticket": 1, "id": "META"}, {"title": "R0402"}),
+                _rec({"type": "PAD", "ticket": 1, "id": "p1"}, {"layerId": 1, "num": "1", "centerX": -20, "centerY": 0, "defaultPad": {"padType": "RECT", "width": 20, "height": 20}}),
+                _rec({"type": "DOCHEAD", "ticket": 2}, {"docType": "PCB", "uuid": "p1", "client": "c1"}),
+                _rec({"type": "CANVAS", "ticket": 1, "id": "CANVAS"}, {"originX": 0, "originY": 0, "unit": "mil"}),
+                _rec({"type": "LAYER", "ticket": 1, "id": '["LAYER",1]'}, {"layerType": "TOP", "layerName": "Top", "use": True}),
+                _rec({"type": "LAYER", "ticket": 1, "id": '["LAYER",11]'}, {"layerType": "OUTLINE", "layerName": "Outline", "use": True}),
+                _rec({"type": "POLY", "ticket": 1, "id": "out"}, {"layerId": 11, "path": ["R", 0, 1000, 1000, 1000, 0, 0]}),
+                # R1: embedded attrs C22222 overrides device C11111; external ATTR C33333 overrides embedded C22222.
+                _rec({"type": "COMPONENT", "ticket": 1, "id": "c1"}, {"layerId": 1, "x": 500, "y": 500, "angle": 0, "attrs": {"Designator": "R1", "Device": "dev-r", "Supplier Part": "C22222"}}),
+                _rec({"type": "ATTR", "ticket": 1, "id": "a1"}, {"parentId": "c1", "key": "Supplier Part", "value": "C33333"}),
+                _rec({"type": "PAD_NET", "ticket": 1, "id": '["PAD_NET","c1","1","p1"]'}, {"padNet": "VCC"}),
+                # R2: DNP with PAD_NET for missing pin 2 -> MUST appear in pad_net_pins!
+                _rec({"type": "COMPONENT", "ticket": 1, "id": "c2"}, {"layerId": 1, "x": 700, "y": 500, "angle": 0, "attrs": {"Designator": "R2", "Device": "dev-r", "Add into BOM": "no"}}),
+                _rec({"type": "PAD_NET", "ticket": 1, "id": '["PAD_NET","c2","2","p2"]'}, {"padNet": "VCC"}),
+                # Orphan PAD_NET referencing missing component c_orphan
+                _rec({"type": "PAD_NET", "ticket": 1, "id": '["PAD_NET","c_orphan","1","p1"]'}, {"padNet": "ORPH"}),
+            ]
+            (root / "pcb" / "PCB1.epcb2").write_text("\n".join(lines), encoding="utf-8")
+            (root / "sch" / "Schematic1" / "P1.esch2").write_text(_rec({"type": "DOCHEAD", "ticket": 1}, {"docType": "SCH_PAGE", "uuid": "sh1", "client": "c1"}), encoding="utf-8")
+            res = inspect_eprj3(root)
+            by_des = {c["designator"]: c for c in res["components"]}
+            self.assertEqual(by_des["R1"]["lcsc"], "C33333")
+            self.assertEqual(by_des["R1"]["pad_count"], 1)
+            self.assertEqual(by_des["R2"]["lcsc"], "C11111")
+            self.assertEqual(by_des["R2"]["assembly_role"], "DNP")
+            pin_ids = {(e["pin_id"], e["net"]) for e in res["pcb_geometry"]["pad_net_pins"]}
+            self.assertIn(("R1.1", "VCC"), pin_ids)
+            self.assertIn(("R2.2", "VCC"), pin_ids)
+            self.assertIn(("c_orphan.1", "ORPH"), pin_ids)
+
+    def test_p0_03_poured_fill_linked_by_parent_id_scales_10x_and_ignores_orphans(self):
+        from jlc_fabgate.parser import _extract_poured_fill_geometry_mm, _extract_pour_geometry_mm
+
+        pour_data = {"layerId": 1, "netName": "5V", "pourType": {"pourType": "SOLID", "fineness": 8}, "path": [["R", 0, 1000, 1000, 1000]]}
+        # 1) POURED with 0.1x straight rect -> polygon scaled 10x (0..1000 mil = 0..25.4 mm).
+        poured_ok = {"pourFill": [{"fill": True, "strokeWidth": 0, "path": [[0, 0, "L", 100, 0, 100, 50, 0, 50, "Z"]]}]}
+        r_ok = _extract_poured_fill_geometry_mm(1, "p1", pour_data, poured_ok)
+        self.assertEqual(r_ok["geometry_status"], "polygon")
+        self.assertEqual(r_ok["source"], "poured_fill")
+        self.assertAlmostEqual(r_ok["max_x_mm"], 1000.0 * MIL_TO_MM, delta=1e-4)
+        self.assertAlmostEqual(r_ok["max_y_mm"], 500.0 * MIL_TO_MM, delta=1e-4)
+
+        # 2) POURED with ARC curve -> unknown, NEVER falls back to POUR.path rect (max_x is 1000*MIL, NOT 5000).
+        poured_arc = {"pourFill": [{"fill": True, "strokeWidth": 0, "path": [[10, 0, "ARC", 90, 20, 10, "L", 10, 10, 10, 0]]}]}
+        r_arc = _extract_poured_fill_geometry_mm(1, "p1", {"layerId": 1, "path": [["R", 0, 5000, 5000, 5000]]}, poured_arc)
+        self.assertEqual(r_arc["geometry_status"], "unknown")
+        self.assertEqual(r_arc["reason"], "poured_fill_has_curves")
+        self.assertTrue(r_arc["has_arc"])
+        self.assertAlmostEqual(r_arc["max_x_mm"], 200.0 * MIL_TO_MM, delta=1e-3)
+
+        # 3) Stroke-only POURED -> unknown (empty_or_stroke_only_pour_fill)
+        poured_stroke = {"pourFill": [{"fill": False, "strokeWidth": 0.8, "path": [[0, 0, "L", 10, 0, 10, 10]]}]}
+        r_st = _extract_poured_fill_geometry_mm(1, "p1", pour_data, poured_stroke)
+        self.assertEqual(r_st["geometry_status"], "unknown")
+        self.assertEqual(r_st["reason"], "empty_or_stroke_only_pour_fill")
+
+        # 4) Multi-subpath (hole/islands) POURED -> unknown
+        poured_multi = {"pourFill": [{"fill": True, "path": [[0, 0, 100, 0, 100, 100, 0, 100, 0, 0], [20, 20, 40, 20, 40, 40, 20, 40, 20, 20]]}]}
+        r_mu = _extract_poured_fill_geometry_mm(1, "p1", pour_data, poured_multi)
+        self.assertEqual(r_mu["geometry_status"], "unknown")
+        self.assertEqual(r_mu["subpath_count"], 2)
+
+        # 5) Non-solid pourType -> unknown
+        r_hatch = _extract_pour_geometry_mm(1, {"pourType": "HATCH", "path": ["R", 0, 10, 10, 10]})
+        self.assertEqual(r_hatch["geometry_status"], "unknown")
+        self.assertEqual(r_hatch["reason"], "non_solid_pour_type")
+
+    def test_p0_04_strict_pour_path_validation_rejects_suffix_unclosed_bowtie(self):
+        from jlc_fabgate.parser import _extract_pour_geometry_mm
+
+        bad_paths = [
+            ["R", 0, 0, 10, 10, "ARC", 99, 2, 3],
+            ["CIRCLE", 0, 0, 10, "M", 1, 1, "Z"],
+            ["M", 0, 0, "L", 10, 0, 10, 10],  # unclosed
+            ["M", 0, 0, 10, 10, 0, 10, 5, 0, "Z"],  # bowtie self-intersection
+            ["R", 0, 0, -10, 10],  # non-positive width
+            ["R", 0, 0, 10, 10, 0, -1],  # negative corner radius
+            ["CIRCLE", 0, 0, 0],  # zero radius
+            ["R", 0, 0, True, 10],  # boolean masquerading as number
+            ["M", 0, 0, 10, 0, float("nan"), 10, "Z"],  # NaN coordinate
+            [["R", 0, 10, 10, 10], "bad_subpath"],  # malformed nested subpath
+        ]
+        for bp in bad_paths:
+            res = _extract_pour_geometry_mm(1, {"netName": "GND", "path": bp})
+            self.assertEqual(res["geometry_status"], "unknown", f"should reject {bp!r}")
+
+        good_paths = [
+            ["R", 0, 10, 20, 10, 0, 2],
+            ["CIRCLE", 5, 5, 10],
+            ["M", 0, 0, "L", 10, 0, 10, 10, 0, 10, "Z"],
+        ]
+        for gp in good_paths:
+            res = _extract_pour_geometry_mm(1, {"netName": "GND", "path": gp})
+            self.assertEqual(res["geometry_status"], "polygon", f"should accept {gp!r}")
+
+    def test_p2_01_layer_phys_mixed_units_and_validation(self):
+        from jlc_fabgate.parser import _calibrate_thickness_mm
+
+        th_ok, src_ok = _calibrate_thickness_mm([
+            {"type": "LAYER_PHYS", "id_val": ["LAYER_PHYS", 1], "data": {"thickness": 1.5, "thicknessUnit": "mm"}},
+            {"type": "LAYER_PHYS", "id_val": ["LAYER_PHYS", 2], "data": {"thickness": 4.0, "thicknessUnit": "mil"}},
+        ])
+        self.assertAlmostEqual(th_ok, 1.5 + 4.0 * MIL_TO_MM, delta=0.001)
+        self.assertEqual(src_ok, "layer_phys_explicit_mixed")
+
+        th_mix, src_mix = _calibrate_thickness_mm([
+            {"type": "LAYER_PHYS", "id_val": ["LAYER_PHYS", 1], "data": {"thickness": 1.5, "thicknessUnit": "mm"}},
+            {"type": "LAYER_PHYS", "id_val": ["LAYER_PHYS", 2], "data": {"thickness": 4.0}},
+        ])
+        self.assertIsNone(th_mix)
+        self.assertEqual(src_mix, "mixed_explicit_and_implicit_layer_phys_units")
+
+        th_bad, src_bad = _calibrate_thickness_mm([
+            {"type": "LAYER_PHYS", "id_val": ["LAYER_PHYS", 1], "data": {"thickness": 1.5, "thicknessUnit": "cm"}},
+        ])
+        self.assertIsNone(th_bad)
+        self.assertIn("invalid_layer_phys_unit", src_bad)
+
+        th_neg, src_neg = _calibrate_thickness_mm([
+            {"type": "LAYER_PHYS", "id_val": ["LAYER_PHYS", 1], "data": {"thickness": -1.0, "thicknessUnit": "mm"}},
+        ])
+        self.assertIsNone(th_neg)
+        self.assertIn("invalid_layer_phys_thickness", src_neg)
+
+    def test_p2_01_high_bit_ticket_precision_and_invalid_ticket_error(self):
+        recs = [
+            {"type": "ATTR", "id": "a1", "ticket": 9007199254740992, "client": "z", "data": {"value": "WRONG_LOW"}, "line_no": 1},
+            {"type": "ATTR", "id": "a1", "ticket": 9007199254740993, "client": "a", "data": {"value": "RIGHT_HIGH"}, "line_no": 2},
+        ]
+        resolved = resolve_v4_records(recs)
+        self.assertEqual(len(resolved), 1)
+        self.assertEqual(resolved[0]["data"]["value"], "RIGHT_HIGH")
+
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "ticket.epcb2"
+            f.write_text(
+                "\n".join([
+                    _rec({"type": "DOCHEAD", "ticket": 1}, {"docType": "PCB", "uuid": "p1", "client": "c1"}),
+                    _rec({"type": "ATTR", "ticket": 9007199254740992, "id": "x", "client": "z"}, {"value": "LOW"}),
+                    _rec({"type": "ATTR", "ticket": 9007199254740993, "id": "x", "client": "a"}, {"value": "HIGH"}),
+                    _rec({"type": "ATTR", "ticket": "bad_ticket", "id": "y", "client": "a"}, {"value": "BAD"}),
+                    _rec({"type": "ATTR", "ticket": True, "id": "z", "client": "a"}, {"value": "BOOL"}),
+                ]),
+                encoding="utf-8",
+            )
+            segs, errs = parse_document_file(f, "ticket.epcb2")
+            self.assertEqual(len(errs), 2)
+            self.assertEqual([e["line_no"] for e in errs], [4, 5])
+            active = resolve_v4_records(segs[0]["records"])
+            x_rec = next(r for r in active if r["id"] == "x")
+            self.assertEqual(x_rec["data"]["value"], "HIGH")
+
+    def test_p2_01_canvas_unit_missing_discloses_default_mil(self):
+        with tempfile.TemporaryDirectory() as td:
+            proj = _make_minimal_eprj3(Path(td) / "no_unit")
+            epcb = proj / "pcb" / "PCB1.epcb2"
+            epcb.write_text(epcb.read_text(encoding="utf-8").replace(', "unit": "mil"', ""), encoding="utf-8")
+            res = inspect_eprj3(proj)
+            self.assertEqual(res["status"], "warning")
+            self.assertEqual(res["canvas"]["unit"], "mil")
+            self.assertTrue(res["canvas"]["unit_defaulted"])
+            self.assertEqual(res["canvas"]["unit_source"], "missing_unit_default_mil")
+            self.assertTrue(any("缺少 unit" in w for w in res["warnings"]))
+
+    def test_p2_new_02_ellipse_pad_unequal_wh_maps_to_oval_stadium(self):
+        # EasyEDA Pro renders ELLIPSE with w != h as half-circle-cap stadium (oval), while w == h is circle.
+        w_mil = 2.0 / MIL_TO_MM
+        h_mil = 1.0 / MIL_TO_MM
+        pg_oblong = _transform_pad_geometry(
+            "D1",
+            {"x": 0.0, "y": 0.0, "angle": 45.0},
+            1,
+            {"num": "1", "layerId": 1, "centerX": 0.0, "centerY": 0.0, "defaultPad": {"padType": "ELLIPSE", "width": w_mil, "height": h_mil}},
+            "NET1",
+        )
+        self.assertIsNotNone(pg_oblong)
+        self.assertEqual(pg_oblong["shape"], "oval")
+        self.assertEqual(pg_oblong["raw_pad_type"], "ELLIPSE")
+        self.assertEqual(pg_oblong["geometry_approx"], "exact")
+        self.assertIsNone(pg_oblong["radius_mm"])
+
+        pg_round = _transform_pad_geometry(
+            "D1",
+            {"x": 0.0, "y": 0.0, "angle": 0.0},
+            1,
+            {"num": "2", "layerId": 1, "centerX": 0.0, "centerY": 0.0, "defaultPad": {"padType": "ELLIPSE", "width": h_mil, "height": h_mil}},
+            "NET2",
+        )
+        self.assertIsNotNone(pg_round)
+        self.assertEqual(pg_round["shape"], "circle")
+        self.assertEqual(pg_round["raw_pad_type"], "ELLIPSE")
+        self.assertEqual(pg_round["geometry_approx"], "exact")
+        self.assertAlmostEqual(pg_round["radius_mm"], 0.5, delta=1e-4)
+
 
 if __name__ == "__main__":
     unittest.main()

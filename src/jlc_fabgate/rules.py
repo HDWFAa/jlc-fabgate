@@ -13,6 +13,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .validation import validate_order_config
+
 DEFAULT_RULES_PATH = Path(__file__).resolve().parents[2] / "data" / "rules_2026_cn.json"
 
 
@@ -27,8 +29,8 @@ def _approx_in(value: float | None, allowed: list[float], tol: float = 0.08) -> 
     return any(abs(value - target) <= tol for target in allowed)
 
 
-def _normalize_color(raw: str | None) -> str:
-    val = (raw or "green").strip().lower()
+def _normalize_color(raw: str) -> str:
+    val = raw.strip().lower()
     aliases = {
         "绿": "green",
         "绿色": "green",
@@ -50,8 +52,14 @@ def _normalize_color(raw: str | None) -> str:
     return aliases.get(val, val)
 
 
-def _normalize_finish(raw: str | None) -> str:
-    val = (raw or "OSP").strip().upper()
+def _normalize_finish(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError(f"surface_finish 必须是字符串或 null，当前类型：{type(raw).__name__}")
+    val = raw.strip().upper()
+    if not val:
+        return ""
     aliases = {
         "喷锡": "HASL",
         "有铅喷锡": "HASL",
@@ -72,7 +80,7 @@ def check_fab_gates(
 ) -> dict[str, Any]:
     """Evaluate 2026 PCB free-coupon gate, Economic SMT gate, and hidden surcharges."""
     rules = load_rules(rules_path)
-    order = order_config or {}
+    order = validate_order_config(order_config)
     pcb_r = rules["pcb_free_coupon_2026"]
     smt_r = rules["smt_economic_2026"]
     sur_r = rules["hidden_surcharges_2026"]
@@ -89,14 +97,18 @@ def check_fab_gates(
     effective_layers = layers.get("effective_copper_count", declared_layers)
     empty_layers = layers.get("empty_copper_layers", [])
 
-    soldermask = _normalize_color(order.get("soldermask_color", "green"))
-    surface_finish = _normalize_finish(order.get("surface_finish", "OSP"))
-    quantity = int(order.get("pcb_quantity", 5))
+    # Default values apply ONLY when keys are absent from order_config (explicit null/"" is validated!).
+    soldermask = _normalize_color(order["soldermask_color"]) if "soldermask_color" in order else "green"
+    surface_finish = _normalize_finish(order["surface_finish"]) if "surface_finish" in order else "OSP"
+    surface_finish_source = "explicit" if "surface_finish" in order else "default_omitted_OSP"
+    quantity = order["pcb_quantity"] if "pcb_quantity" in order else 5
+    if type(quantity) is not int or quantity <= 0:
+        raise ValueError(f"pcb_quantity 必须是正整数，当前值：{quantity!r}")
     customer_panelize = bool(order.get("customer_panelize", asm.get("panelize_enabled", False)))
     factory_internal_panel = bool(order.get("factory_internal_panel", False))
     impedance_control = bool(order.get("impedance_control", False))
     enig_area_pct = order.get("enig_area_pct")
-    material = str(order.get("material", "FR-4")).upper()
+    material = order["material"].strip().upper() if "material" in order else "FR-4"
 
     mounting_sides = order.get("mounting_sides", asm.get("mounting_sides", "none"))
     tiny_packages = feat.get("tiny_packages", [])
@@ -252,29 +264,7 @@ def check_fab_gates(
             {"impedance_control": True},
         )
 
-    # BGA <= 0.25 mm pad forced ENIG vs OSP free coupon conflict + ENIG gold area rule
-    bga_max_pad_trigger = float(pcb_r["bga_forced_enig_max_pad_mm"])
-    forced_enig_by_bga = min_bga_pad_mm is not None and min_bga_pad_mm <= bga_max_pad_trigger
-    effective_finish = "ENIG" if forced_enig_by_bga else surface_finish
-
-    if forced_enig_by_bga:
-        bga_refs = [b["designator"] for b in bga_components] or ["order_override"]
-        if surface_finish in ("OSP", "HASL", "LEAD_FREE_HASL"):
-            add_coupon(
-                "BGA_FORCED_ENIG_CONFLICT",
-                "error",
-                f"检出 BGA 焊盘直径 {min_bga_pad_mm:.3f} mm ≤ {bga_max_pad_trigger} mm（位号：{', '.join(bga_refs)}），"
-                f"工艺将强制升级为沉金（ENIG），直接击穿当前所选 {surface_finish} 免费打样券方案",
-                {"min_bga_pad_mm": min_bga_pad_mm, "selected_finish": surface_finish, "bga_refs": bga_refs},
-            )
-        else:
-            add_coupon(
-                "BGA_REQUIRES_ENIG_CONFIRMED",
-                "info",
-                f"检出 BGA 焊盘 ≤ {bga_max_pad_trigger} mm，已按沉金（ENIG）工艺评估",
-                {"min_bga_pad_mm": min_bga_pad_mm, "bga_refs": bga_refs},
-            )
-
+    # P1-01: validate user-requested surface_finish FIRST, before BGA forced ENIG override!
     allowed_free_finishes = {
         str(f).strip().upper() for f in pcb_r.get("allowed_free_surface_finish", ["OSP", "ENIG"])
     }
@@ -286,29 +276,85 @@ def check_fab_gates(
         )
     }
 
-    if effective_finish in ("HASL", "LEAD_FREE_HASL"):
+    if surface_finish is None or surface_finish == "":
+        requested_finish_status = "unknown"
+        req_finish_display = "<null>" if surface_finish is None else "<empty>"
+    elif surface_finish in allowed_free_finishes:
+        requested_finish_status = "allowed_free"
+        req_finish_display = surface_finish
+    elif surface_finish in known_unsupported_finishes:
+        requested_finish_status = "known_unsupported"
+        req_finish_display = surface_finish
+    else:
+        requested_finish_status = "unknown"
+        req_finish_display = surface_finish
+
+    if requested_finish_status == "unknown":
+        add_coupon(
+            "SURFACE_FINISH_UNKNOWN",
+            "warning",
+            f"请求的表面处理 '{req_finish_display}' 为空或未识别，不在 2026 免费打样券白名单"
+            f"（{', '.join(sorted(allowed_free_finishes))}）内，需人工确认",
+            {
+                "requested_surface_finish": surface_finish,
+                "surface_finish_source": surface_finish_source,
+                "allowed_free_surface_finish": sorted(allowed_free_finishes),
+            },
+        )
+    elif surface_finish in ("HASL", "LEAD_FREE_HASL"):
         cancel_date = pcb_r.get("hasl_coupon_cancelled_date", "2026-08-07")
         add_coupon(
             "HASL_FREE_COUPON_CANCELLED",
             "error",
-            f"表面处理为 {effective_finish}：产线仍可付费制造，但自 {cancel_date} 起国内站喷锡免费打样券已全面取消，"
+            f"表面处理为 {surface_finish}：产线仍可付费制造，但自 {cancel_date} 起国内站喷锡免费打样券已全面取消，"
             "由 OSP 全面替代（q7i62511.html）；请改选 OSP 以使用免费打样券",
-            {"effective_finish": effective_finish, "cancelled_date": cancel_date},
+            {"requested_surface_finish": surface_finish, "cancelled_date": cancel_date},
         )
-    elif effective_finish not in allowed_free_finishes:
-        if effective_finish in known_unsupported_finishes:
+    elif requested_finish_status == "known_unsupported":
+        add_coupon(
+            "SURFACE_FINISH_NOT_FREE_COUPON",
+            "error",
+            f"表面处理为 {surface_finish}：不在 2026 免费打样券允许白名单"
+            f"（{', '.join(sorted(allowed_free_finishes))}）内，无法核销免费券",
+            {
+                "requested_surface_finish": surface_finish,
+                "allowed_free_surface_finish": sorted(allowed_free_finishes),
+            },
+        )
+
+    # BGA <= 0.25 mm pad forced ENIG (never masks invalid/unsupported requested_surface_finish!)
+    bga_max_pad_trigger = float(pcb_r["bga_forced_enig_max_pad_mm"])
+    forced_enig_by_bga = min_bga_pad_mm is not None and min_bga_pad_mm <= bga_max_pad_trigger
+    effective_finish = "ENIG" if forced_enig_by_bga else surface_finish
+
+    if forced_enig_by_bga:
+        bga_refs = [b["designator"] for b in bga_components] or ["order_override"]
+        if requested_finish_status == "unknown":
             add_coupon(
-                "SURFACE_FINISH_NOT_FREE_COUPON",
+                "BGA_FORCED_ENIG_REQUIRES_CONFIRMATION",
+                "warning",
+                f"检出 BGA 焊盘直径 {min_bga_pad_mm:.3f} mm ≤ {bga_max_pad_trigger} mm（位号：{', '.join(bga_refs)}），"
+                f"工艺需强制升级为沉金（ENIG）；但原始请求表面处理 '{req_finish_display}' 为空或未识别，禁止掩盖原输入错误，请先修正并明确确认切 ENIG",
+                {
+                    "min_bga_pad_mm": min_bga_pad_mm,
+                    "requested_surface_finish": surface_finish,
+                    "bga_refs": bga_refs,
+                },
+            )
+        elif surface_finish in ("OSP", "HASL", "LEAD_FREE_HASL") or requested_finish_status == "known_unsupported":
+            add_coupon(
+                "BGA_FORCED_ENIG_CONFLICT",
                 "error",
-                f"表面处理为 {effective_finish}：不在 2026 免费打样券允许白名单（{', '.join(sorted(allowed_free_finishes))}）内，无法核销免费券",
-                {"effective_finish": effective_finish, "allowed_free_surface_finish": sorted(allowed_free_finishes)},
+                f"检出 BGA 焊盘直径 {min_bga_pad_mm:.3f} mm ≤ {bga_max_pad_trigger} mm（位号：{', '.join(bga_refs)}），"
+                f"工艺将强制升级为沉金（ENIG），与原始请求表面处理 {req_finish_display} 冲突且需明确确认切 ENIG",
+                {"min_bga_pad_mm": min_bga_pad_mm, "selected_finish": surface_finish, "bga_refs": bga_refs},
             )
         else:
             add_coupon(
-                "SURFACE_FINISH_UNKNOWN",
-                "warning",
-                f"表面处理 '{effective_finish}' 未识别，不在 2026 免费打样券白名单（{', '.join(sorted(allowed_free_finishes))}）内，需人工确认是否支持免费券",
-                {"effective_finish": effective_finish, "allowed_free_surface_finish": sorted(allowed_free_finishes)},
+                "BGA_REQUIRES_ENIG_CONFIRMED",
+                "info",
+                f"检出 BGA 焊盘 ≤ {bga_max_pad_trigger} mm，已按沉金（ENIG）工艺评估",
+                {"min_bga_pad_mm": min_bga_pad_mm, "bga_refs": bga_refs},
             )
 
     if effective_finish == "ENIG":
@@ -432,7 +478,14 @@ def check_fab_gates(
             {"soldermask_color": soldermask},
         )
 
-    if effective_finish not in smt_r["supported_surface_finish"]:
+    if requested_finish_status == "unknown":
+        add_smt(
+            "SMT_SURFACE_FINISH_UNKNOWN",
+            "warning",
+            f"请求的表面处理 '{req_finish_display}' 为空或未识别，无法核验经济型 SMT 表面处理支持情况",
+            {"requested_surface_finish": surface_finish},
+        )
+    elif effective_finish not in smt_r["supported_surface_finish"]:
         add_smt(
             "SMT_FINISH_UNSUPPORTED",
             "error",
@@ -461,13 +514,39 @@ def check_fab_gates(
     eco_smt_status = "ineligible" if smt_blockers > 0 else "needs_review" if smt_reviews > 0 else "eligible"
 
     # ------------------------------------------------------------------
-    # 3. Small-board < 70 x 70 mm + Standard SMT Panelization Coupling
+    # 3. Small-board < 70 x 70 mm + Standard SMT Panelization Coupling & 70mm Operator Conflict
     # ------------------------------------------------------------------
     std_min_s = float(smt_r["standard_smt_min_side_mm"])
-    is_small_board_lt_70 = (
-        width_mm is not None and height_mm is not None and (width_mm < std_min_s or height_mm < std_min_s)
+    std_op_conflict = smt_r.get("standard_smt_min_side_operator_conflict")
+    std_min_note = smt_r.get("standard_smt_min_side_note")
+    min_board_side = (
+        min(float(width_mm), float(height_mm)) if (width_mm is not None and height_mm is not None) else None
     )
+    hit_exact_70 = min_board_side is not None and min_board_side == std_min_s
+    boundary_70_notice: dict[str, Any] | None = None
+    if std_op_conflict:
+        boundary_70_notice = {
+            "threshold_mm": std_min_s,
+            "operator_conflict": list(std_op_conflict),
+            "hit_exact_boundary": hit_exact_70,
+            "note": std_min_note
+            or f"标准型 SMT 最小边长 {std_min_s:g} mm 存在 {std_op_conflict} 口径冲突，边界尺寸需登录下单页或客服确认",
+        }
+        if hit_exact_70:
+            add_smt(
+                "STANDARD_SMT_70MM_BOUNDARY_CONFLICT",
+                "warning" if eco_smt_status == "ineligible" else "info",
+                f"【{std_min_s:g} mm 边界口径冲突】当前最小边长恰好 {min_board_side:g} mm，"
+                f"官方规则存在 {std_op_conflict} 冲突（{boundary_70_notice['note']}），请登录下单页核实是否须拼板",
+                boundary_70_notice,
+            )
+            if eco_smt_status == "ineligible":
+                # Keep eco_smt_status ineligible while recording smt_reviews > 0 for exit code 2.
+                pass
+
+    is_small_board_lt_70 = min_board_side is not None and min_board_side < std_min_s
     coupling_alert: dict[str, Any] | None = None
+    conflict_suffix = f"（注意：规则对 {std_min_s:g} mm 边界存在 {std_op_conflict} 口径冲突：{std_min_note}）" if std_op_conflict else ""
     if is_small_board_lt_70:
         if eco_smt_status == "ineligible":
             coupling_alert = {
@@ -476,7 +555,7 @@ def check_fab_gates(
                 "message": (
                     f"【小板拼板耦合陷阱】当前板框 {width_mm} × {height_mm} mm 存在边长 < {std_min_s:.0f} mm，"
                     "但因上述工艺原因已被踢出经济型 SMT，必须升级标准型 SMT（要求长宽均 ≥ 70 mm，可加工艺边或拼板）。"
-                    "若采用客户拼板补足 70 × 70 mm，将同步击穿 2026 PCB 免费打样券“单片出货”条款！"
+                    f"若采用客户拼板补足 70 × 70 mm，将同步击穿 2026 PCB 免费打样券“单片出货”条款！{conflict_suffix}"
                 ),
                 "width_mm": width_mm,
                 "height_mm": height_mm,
@@ -488,7 +567,8 @@ def check_fab_gates(
                 "severity": "info",
                 "message": (
                     f"【小板 70×70 边界提示】当前板框 {width_mm} × {height_mm} mm 小于标准型 SMT 最小边长 {std_min_s:.0f} mm。"
-                    "当前满足经济型 SMT 无需拼板；若后续改为双面贴片或特殊工艺被迫升级标准型并采用客户拼板，将同步失去免费打样券资格。"
+                    "当前满足经济型 SMT 无需拼板；若后续改为双面贴片或特殊工艺被迫升级标准型并采用客户拼板，"
+                    f"将同步失去免费打样券资格。{conflict_suffix}"
                 ),
                 "width_mm": width_mm,
                 "height_mm": height_mm,
@@ -629,18 +709,42 @@ def check_fab_gates(
             )
 
     # ------------------------------------------------------------------
-    # 5. Manufacturability (distinct from coupon eligibility!)
+    # 5. Three-state Manufacturability (distinct from coupon eligibility!)
     # ------------------------------------------------------------------
-    manufacturable = True
     manuf_notes: list[str] = []
-    if width_mm is not None and height_mm is not None and (width_mm < 10.0 or height_mm < 10.0):
-        manuf_notes.append("单片边长 < 10 mm 需加工艺边或拼板方可上产线")
+    below_min_10 = width_mm is not None and height_mm is not None and (width_mm < 10.0 or height_mm < 10.0)
+    has_missing_manuf_inputs = (
+        width_mm is None
+        or height_mm is None
+        or thickness_mm is None
+        or declared_layers is None
+        or requested_finish_status == "unknown"
+        or eco_smt_status == "needs_review"
+    )
+    if below_min_10:
+        manufacturable = "ineligible"
+        manuf_notes.append("单片边长 < 10 mm，不可直接单片上产线，需加工艺边或拼板后方可生产")
+    elif has_missing_manuf_inputs:
+        manufacturable = "needs_review"
+        manuf_notes.append("尺寸、板厚、铜层或表面处理等关键参数未确认，暂无法承诺可生产或经济型产线准入")
+    else:
+        manufacturable = "eligible"
+
     if effective_finish in ("HASL", "LEAD_FREE_HASL"):
         manuf_notes.append("喷锡（HASL/LEAD_FREE_HASL）产线仍可付费制造，仅 2026 免费打样券已取消并由 OSP 替代")
-    if eco_smt_status == "ineligible":
+    if below_min_10:
+        recommended_smt_tier = "needs_panelization"
+    elif eco_smt_status == "ineligible":
+        recommended_smt_tier = "standard"
         manuf_notes.append("经济型 SMT 不可接单，需改走标准型 SMT 产线")
+    elif manufacturable == "needs_review":
+        recommended_smt_tier = "needs_review"
     else:
+        recommended_smt_tier = "economic"
         manuf_notes.append("经济型与标准型 SMT 产线均可生产")
+
+    if boundary_70_notice and boundary_70_notice["hit_exact_boundary"]:
+        manuf_notes.append(boundary_70_notice["note"])
 
     return {
         "rules_version": rules["version"],
@@ -655,6 +759,7 @@ def check_fab_gates(
             "effective_copper_layers": effective_layers,
             "soldermask_color": soldermask,
             "requested_surface_finish": surface_finish,
+            "surface_finish_source": surface_finish_source,
             "effective_surface_finish": effective_finish,
             "pcb_quantity": quantity,
             "customer_panelize": customer_panelize,
@@ -665,7 +770,7 @@ def check_fab_gates(
         },
         "fab_manufacturability": {
             "manufacturable": manufacturable,
-            "recommended_smt_tier": "standard" if eco_smt_status == "ineligible" else "economic",
+            "recommended_smt_tier": recommended_smt_tier,
             "notes": manuf_notes,
         },
         "free_pcb_coupon_2026": {
@@ -681,5 +786,6 @@ def check_fab_gates(
             "findings": smt_findings,
         },
         "small_board_panel_coupling": coupling_alert,
+        "standard_smt_70mm_boundary_notice": boundary_70_notice,
         "hidden_surcharges": surcharges,
     }

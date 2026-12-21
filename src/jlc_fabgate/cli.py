@@ -1,4 +1,12 @@
-"""Zero-dependency CLI entry point (`jlc-fabgate`) with 1-to-1 subcommands matching MCP tools."""
+"""Zero-dependency CLI entry point (`jlc-fabgate`) with 1-to-1 subcommands matching MCP tools.
+
+Consistency contract:
+- CLI and MCP share the exact same core engines, `order_config` validation (`validation.py`),
+  and business `exit_code` semantics (0=pass, 2=needs_review/unknown/DFM FAIL, 3=input/parse error)
+  when invoked with identical `.eprj3` project arguments and explicit JSON output (`--format json`).
+- `--counts` and `--bom` on `bom-cost` are CLI-only v0.1.0 standalone integer-fen arithmetic modes
+  that bypass `.eprj3` inspection, fab gates, and PCB DFM checks.
+"""
 
 from __future__ import annotations
 
@@ -19,6 +27,7 @@ from .dfm import check_pcb_dfm
 from .guardrails import check_safety_guardrails
 from .parser import inspect_eprj3
 from .rules import check_fab_gates
+from .validation import validate_order_config
 
 
 class _StrictArgumentParser(argparse.ArgumentParser):
@@ -32,9 +41,7 @@ def _load_order_json(path: Path | None) -> dict[str, Any]:
     if not path.exists():
         raise FileNotFoundError(f"订单配置文件不存在：{path}")
     data = json.loads(path.read_text(encoding="utf-8-sig"))
-    if not isinstance(data, dict):
-        raise ValueError("订单配置文件顶层必须是 JSON 对象")
-    return data
+    return validate_order_config(data)
 
 
 def _print_json(data: Any) -> None:
@@ -64,7 +71,10 @@ def _cmd_fab_gates(args: argparse.Namespace) -> int:
     _print_json(res)
     if (
         res["free_pcb_coupon_2026"]["status"] == "needs_review"
+        or res["free_pcb_coupon_2026"]["review_count"] > 0
         or res["economic_smt_2026"]["status"] == "needs_review"
+        or res["economic_smt_2026"]["review_count"] > 0
+        or res["fab_manufacturability"]["manufacturable"] == "needs_review"
         or insp["status"] == "warning"
     ):
         return EXIT_UNKNOWN
@@ -89,8 +99,15 @@ def _cmd_dfm(args: argparse.Namespace) -> int:
 
 def _cmd_bom_cost(args: argparse.Namespace) -> int:
     if args.counts is not None or args.bom is not None:
-        # Preserved v0.1.0 integer-fen arithmetic / normalized CSV comparison mode.
+        if args.project is not None:
+            print("参数错误：--counts/--bom 独立算术模式不可同时传入 .eprj3 工程路径", file=sys.stderr)
+            return EXIT_ERROR
+        # Preserved CLI-only v0.1.0 integer-fen arithmetic / normalized CSV comparison mode.
+        # Note: this legacy mode bypasses .eprj3 inspection, fab gates, and PCB DFM checks.
         if args.bom is not None:
+            if args.counts is not None:
+                print("参数错误：--bom 与 --counts 不可同时使用", file=sys.stderr)
+                return EXIT_ERROR
             if args.coupon is not None:
                 print("参数错误：CSV 模式应逐料填写券状态", file=sys.stderr)
                 return EXIT_ERROR
@@ -100,9 +117,15 @@ def _cmd_bom_cost(args: argparse.Namespace) -> int:
         x_fen = None if args.extra is None else parse_yuan(args.extra)
         comp = compare(counts, x_fen, load_rates())
         if args.format == "json":
-            _print_json(asdict(comp))
+            payload = asdict(comp)
+            payload["mode"] = "cli_legacy_arithmetic"
+            payload["note"] = "仅 CLI 独有 v0.1.0 纯算术模式（不走工程准入与 DFM 分支）；未提供 --extra 时 result 为 unknown（退出码 2）"
+            _print_json(payload)
         else:
-            print(f"经济型起步+换料：{money(comp.eco_fen)} | 标准型起步+换料：{money(comp.std_fen)} | 结论：{comp.result}")
+            print(
+                f"[仅 CLI 纯算术模式，未走工程准入/DFM] 经济型起步+换料：{money(comp.eco_fen)} | "
+                f"标准型起步+换料：{money(comp.std_fen)} | 结论：{comp.result}"
+            )
         return EXIT_UNKNOWN if comp.result == "unknown" else EXIT_OK
 
     if args.project is None:
@@ -176,7 +199,11 @@ def _cmd_mcp(_: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = _StrictArgumentParser(
         prog="jlc-fabgate",
-        description="JLC FabGate（嘉立创投板闸门）：.eprj3 离线工艺门禁、BOM 成本精算与阻容安全护栏",
+        description=(
+            "JLC FabGate（嘉立创投板闸门）：.eprj3 离线工艺门禁、BOM 成本精算与阻容安全护栏。\n"
+            "CLI/MCP 一致性口径：仅针对相同工程参数（.eprj3 + --board + --order + --override）及显式 JSON 输出；"
+            "退出码 0=通过，2=待确认/未知项或 DFM FAIL 阻断，3=输入/参数/JSON 配置错误或源码损坏。"
+        ),
     )
     p.add_argument("--version", action="version", version=f"jlc-fabgate {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
@@ -192,22 +219,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_fg.add_argument("--order", type=Path, help="订单条件 JSON 文件")
     p_fg.set_defaults(func=_cmd_fab_gates)
 
-    p_dfm = sub.add_parser("dfm", help="PCB 物理级 DFM 几何与连通性检查（对应 check_pcb_dfm）")
+    p_dfm = sub.add_parser("dfm", help="PCB 物理级 DFM 几何与连通性检查（未覆盖跨网短路；对应 check_pcb_dfm）")
     p_dfm.add_argument("project", type=Path, help=".eprj3 工程目录")
     p_dfm.add_argument("--board", help="多板工程指定板卡")
     p_dfm.add_argument("--order", type=Path, help="订单条件 JSON 文件（可含 rail_currents_a）")
     p_dfm.set_defaults(func=_cmd_dfm)
 
-    p_bc = sub.add_parser("bom-cost", help="离线库 BOM 成本精算与跨档比较（对应 analyze_bom_cost）")
-    p_bc.add_argument("project", nargs="?", type=Path, help=".eprj3 工程目录（可选，或用 --bom / --counts）")
+    p_bc = sub.add_parser(
+        "bom-cost",
+        help="离线库 BOM 成本精算与跨档比较（工程模式对应 analyze_bom_cost；--bom/--counts 为仅 CLI 独有算术模式）",
+    )
+    p_bc.add_argument("project", nargs="?", type=Path, help=".eprj3 工程目录（与 MCP 一致模式）")
     p_bc.add_argument("--board", help="多板工程指定板卡")
     p_bc.add_argument("--order", type=Path, help="订单条件 JSON 文件")
     p_bc.add_argument("--override", type=Path, help="自定义国内库校准 CSV/JSON")
-    p_bc.add_argument("--bom", type=Path, help="规范化 CSV BOM 文件（兼容 v0.1.0 算术验证模式）")
-    p_bc.add_argument("--counts", type=int, nargs=2, metavar=("N", "E"), help="手工指定计费总种类 N 与扩展料种类 E")
-    p_bc.add_argument("--coupon", type=int, help="可选整盘换料减免券数量 K")
-    p_bc.add_argument("--extra", help="标准型其他费用减经济型其他费用（元，支持负数与最多两位小数）")
-    p_bc.add_argument("--format", choices=["json", "md"], default="json", help="输出格式")
+    p_bc.add_argument("--bom", type=Path, help="[仅 CLI 独有] 规范化 CSV BOM 文件（v0.1.0 算术模式，不走工程准入/DFM）")
+    p_bc.add_argument("--counts", type=int, nargs=2, metavar=("N", "E"), help="[仅 CLI 独有] 手工指定 N/E（v0.1.0 纯算术 compare 模式，不走工程准入/DFM，缺 --extra 返回 unknown/2）")
+    p_bc.add_argument("--coupon", type=int, help="[仅 CLI 独有] 搭配 --counts 的整盘换料减免券数量 K")
+    p_bc.add_argument("--extra", help="[仅 CLI 独有] 搭配 --counts/--bom 的标准型减经济型其他费用（元，最多两位小数）")
+    p_bc.add_argument("--format", choices=["json", "md"], default="json", help="输出格式（--counts/--bom 模式下支持 json/md；工程模式固定输出 JSON）")
     p_bc.set_defaults(func=_cmd_bom_cost)
 
     p_gr = sub.add_parser("guardrails", help="阻容级确定性电气安全护栏（对应 check_safety_guardrails）")
@@ -217,12 +247,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_gr.add_argument("--override", type=Path, help="自定义国内库校准 CSV/JSON")
     p_gr.set_defaults(func=_cmd_guardrails)
 
-    p_au = sub.add_parser("audit", help="一键执行完整 5 步投板闸门审计并输出 agent_actions（对应 audit_board）")
+    p_au = sub.add_parser("audit", help="一键执行完整投板闸门审计并输出 agent_actions（未覆盖跨网短路；对应 audit_board）")
     p_au.add_argument("project", type=Path, help=".eprj3 工程目录")
     p_au.add_argument("--board", help="多板工程指定板卡")
     p_au.add_argument("--order", type=Path, help="订单条件 JSON 文件")
     p_au.add_argument("--override", type=Path, help="自定义国内库校准 CSV/JSON")
-    p_au.add_argument("--format", choices=["md", "json"], default="md", help="输出格式（默认 md）")
+    p_au.add_argument("--format", choices=["md", "json"], default="md", help="输出格式（默认 md；与 MCP 对齐时请显式传 json）")
     p_au.set_defaults(func=_cmd_audit)
 
     p_mcp = sub.add_parser("mcp", help="启动标准 stdio MCP Server")
@@ -236,7 +266,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (OSError, csv.Error, json.JSONDecodeError, ValueError) as exc:
+    except (OSError, csv.Error, json.JSONDecodeError, ValueError, TypeError) as exc:
         print(f"输入错误：{exc}", file=sys.stderr)
         return EXIT_ERROR
 
