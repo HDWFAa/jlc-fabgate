@@ -1,7 +1,7 @@
 {"type": "DOCHEAD", "ticket": 1}||{"docType": "FOOTPRINT", "uuid": "fp-0603", "client": "fg"}|
 {"type": "META", "ticket": 1, "id": "META"}||{"title": "R0603"}|
-{"type": "PAD", "ticket": 1, "id": "p1"}||{"layerId": 1, "num": "1", "centerX": -20.0, "centerY": 0, "hole": null, "defaultPad": {"padType": "RECT", "width": 20, "height": 20}}|
-{"type": "PAD", "ticket": 2, "id": "p2"}||{"layerId": 1, "num": "2", "centerX": 20.0, "centerY": 0, "hole": null, "defaultPad": {"padType": "RECT", "width": 20, "height": 20}}|
+{"type": "PAD", "ticket": 1, "id": "p1"}||{"layerId": 1, "num": "1", "centerX": -20.0, "centerY": 0, "hole": null, "defaultPad": {"padType": "RECT", "width": 20.0, "height": 20.0}}|
+{"type": "PAD", "ticket": 2, "id": "p2"}||{"layerId": 1, "num": "2", "centerX": 20.0, "centerY": 0, "hole": null, "defaultPad": {"padType": "RECT", "width": 20.0, "height": 20.0}}|
 {"type": "DOCHEAD", "ticket": 1}||{"docType": "DEVICE", "uuid": "dev-r10k-bas", "client": "fg"}|
 {"type": "META", "ticket": 1, "id": "META"}||{"title": "0603WAF1002T5E", "attributes": {"Supplier Footprint": "0603", "Add into BOM": "yes", "Supplier Part": "C25804"}}|
 {"type": "DOCHEAD", "ticket": 1}||{"docType": "DEVICE", "uuid": "dev-conn", "client": "fg"}|
@@ -49,4 +49,6 @@
 {"type": "LINE", "ticket": 30, "id": "f6_5v_3"}||{"layerId": 1, "startX": 920, "startY": 300, "endX": 920, "endY": 600, "width": 6.0, "netName": "+5V"}|
 {"type": "LINE", "ticket": 30, "id": "f6_gnd_1"}||{"layerId": 1, "startX": 520, "startY": 15.9055, "endX": 1320, "endY": 15.9055, "width": 12.0, "netName": "GND"}|
 {"type": "LINE", "ticket": 30, "id": "f6_gnd_2"}||{"layerId": 1, "startX": 1320, "startY": 15.9055, "endX": 1320, "endY": 600, "width": 12.0, "netName": "GND"}|
-{"type": "LINE", "ticket": 30, "id": "f6_sig_1"}||{"layerId": 1, "startX": 480, "startY": 600, "endX": 880, "endY": 600, "width": 10.0, "netName": "SIG_BROKEN"}|
+{"type": "LINE", "ticket": 30, "id": "f6_sig_1a"}||{"layerId": 1, "startX": 480, "startY": 600, "endX": 480, "endY": 700, "width": 10.0, "netName": "SIG_BROKEN"}|
+{"type": "LINE", "ticket": 30, "id": "f6_sig_1b"}||{"layerId": 1, "startX": 480, "startY": 700, "endX": 880, "endY": 700, "width": 10.0, "netName": "SIG_BROKEN"}|
+{"type": "LINE", "ticket": 30, "id": "f6_sig_1c"}||{"layerId": 1, "startX": 880, "startY": 700, "endX": 880, "endY": 600, "width": 10.0, "netName": "SIG_BROKEN"}|

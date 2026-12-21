@@ -11,8 +11,8 @@ Key guarantees:
   `DFM PASS`, `DFM WARN（待人工复核，无 P0 阻断）`,
   `DFM FAIL-CLOSED（已知曲线铺铜边界 POUR_GEOMETRY_UNKNOWN，无其他阻断）`, and
   `DFM FAIL（含阻断或未知几何）`.
-- Marks any missing real boards, manual evidence, or uncovered checks (`cross_net_short_circuit`)
-  explicitly as `partial` rather than `pass`.
+- Marks any missing real boards, manual evidence, or remaining uncovered checks (`pour_to_other_net_clearance`,
+  `solder_mask_bridge`, `silkscreen_over_pad`) explicitly as `partial` rather than `pass`.
 """
 
 from __future__ import annotations
@@ -48,7 +48,7 @@ UNIFIED_SIZE_TOL_MM = 0.03
 
 CLI_EXIT_CODE_SEMANTICS = {
     "0": "确定性通过（允许 DFM WARN / P3 提示；仍须执行原生 DRC）",
-    "2": "存在待确认/未知项或 DFM FAIL 阻断（含多板待选、未知料号、缺失差价费、POUR_GEOMETRY_UNKNOWN）",
+    "2": "存在待确认/未知项或 DFM FAIL 阻断（含多板待选、未知料号、缺失差价费、POUR_GEOMETRY_UNKNOWN、CROSS_NET_SHORT / CROSS_NET_CLEARANCE_FAIL）",
     "3": "输入路径/参数/JSON 配置错误或源码行损坏",
 }
 
@@ -311,7 +311,7 @@ def _discover_real_boards(simulate_missing: bool = False) -> list[dict[str, Any]
             "expected_height_mm": 49.53,
             "size_tol_mm": UNIFIED_SIZE_TOL_MM,
             "expected_dfm_statuses": ("PASS", "WARN"),
-            "allow_known_pour_limit": True,
+            "allow_known_pour_limit": False,
         },
         {
             "name": "RA6E2-eprj3",
@@ -325,7 +325,7 @@ def _discover_real_boards(simulate_missing: bool = False) -> list[dict[str, Any]
             "expected_height_mm": 22.86,
             "size_tol_mm": UNIFIED_SIZE_TOL_MM,
             "expected_dfm_statuses": ("PASS", "WARN"),
-            "allow_known_pour_limit": True,
+            "allow_known_pour_limit": False,
         },
     ]
     if simulate_missing:
@@ -456,7 +456,7 @@ def main(argv: list[str] | None = None) -> int:
     g1_tests = _run_modules(["test_parser.py", "test_fixtures_e2e.py"])
     g2_tests = _run_modules(["test_fab_gates.py", "test_fixtures_e2e.py"])
     g3_tests = _run_modules(["test_cost.py", "test_catalog_swaps.py"])
-    g4_tests = _run_modules(["test_dfm.py", "test_fixtures_e2e.py"])
+    g4_tests = _run_modules(["test_dfm.py", "test_dfm_v5.py", "test_fixtures_e2e.py"])
     g5_tests = _run_modules(["test_guardrails.py", "test_mcp.py"])
 
     gate_test_blocks = [g1_tests, g2_tests, g3_tests, g4_tests, g5_tests]
@@ -518,7 +518,10 @@ def main(argv: list[str] | None = None) -> int:
         )
     if warn_boards:
         g4_missing.append(f"以下板卡存在 DFM WARN 待人工复核（无 P0 阻断）：{', '.join(warn_boards)}")
-    g4_missing.append("跨网短路（同层异网铜距/走线重叠）未纳入 DFM-01–DFM-04 检查范围，投板前须运行嘉立创 EDA 原生 DRC")
+    g4_missing.append(
+        "DFM-05 已覆盖走线/焊盘/过孔间跨网短路与最小铜距；仍未覆盖铺铜边界对异网间距（pour_to_other_net_clearance）、"
+        "阻焊桥（solder_mask_bridge）与丝印压焊盘（silkscreen_over_pad），投板前须运行嘉立创 EDA 原生 DRC"
+    )
     g5_missing = [
         "150 秒 1080p 中文字幕演示视频与真实 AI 客户端连续修板录屏待人工补录",
         "立创开源平台活动页正式提交选题待完成",

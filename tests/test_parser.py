@@ -518,12 +518,15 @@ class ParserTest(unittest.TestCase):
         self.assertAlmostEqual(r_ok["max_x_mm"], 1000.0 * MIL_TO_MM, delta=1e-4)
         self.assertAlmostEqual(r_ok["max_y_mm"], 500.0 * MIL_TO_MM, delta=1e-4)
 
-        # 2) POURED with ARC curve -> unknown, NEVER falls back to POUR.path rect (max_x is 1000*MIL, NOT 5000).
+        # 2) POURED with ARC curve -> discretized polygon (10x scaled), NEVER falls back to POUR.path rect (max_x is 200*MIL, NOT 5000).
         poured_arc = {"pourFill": [{"fill": True, "strokeWidth": 0, "path": [[10, 0, "ARC", 90, 20, 10, "L", 10, 10, 10, 0]]}]}
         r_arc = _extract_poured_fill_geometry_mm(1, "p1", {"layerId": 1, "path": [["R", 0, 5000, 5000, 5000]]}, poured_arc)
-        self.assertEqual(r_arc["geometry_status"], "unknown")
-        self.assertEqual(r_arc["reason"], "poured_fill_has_curves")
+        self.assertEqual(r_arc["geometry_status"], "polygon")
+        self.assertIsNone(r_arc["reason"])
         self.assertTrue(r_arc["has_arc"])
+        self.assertEqual(r_arc["hole_count"], 0)
+        self.assertEqual(len(r_arc["regions_mm"]), 1)
+        self.assertGreater(len(r_arc["regions_mm"][0]["rings_mm"][0]), 3)
         self.assertAlmostEqual(r_arc["max_x_mm"], 200.0 * MIL_TO_MM, delta=1e-3)
 
         # 3) Stroke-only POURED -> unknown (empty_or_stroke_only_pour_fill)
@@ -532,11 +535,16 @@ class ParserTest(unittest.TestCase):
         self.assertEqual(r_st["geometry_status"], "unknown")
         self.assertEqual(r_st["reason"], "empty_or_stroke_only_pour_fill")
 
-        # 4) Multi-subpath (hole/islands) POURED -> unknown
+        # 4) Multi-subpath (outer + anti-pad hole) POURED -> even-odd region with hole_count=1; legacy polygons_mm stays empty.
         poured_multi = {"pourFill": [{"fill": True, "path": [[0, 0, 100, 0, 100, 100, 0, 100, 0, 0], [20, 20, 40, 20, 40, 40, 20, 40, 20, 20]]}]}
         r_mu = _extract_poured_fill_geometry_mm(1, "p1", pour_data, poured_multi)
-        self.assertEqual(r_mu["geometry_status"], "unknown")
+        self.assertEqual(r_mu["geometry_status"], "polygon")
+        self.assertEqual(r_mu["fill_rule"], "even_odd")
         self.assertEqual(r_mu["subpath_count"], 2)
+        self.assertEqual(r_mu["island_count"], 1)
+        self.assertEqual(r_mu["hole_count"], 1)
+        self.assertEqual(r_mu["polygons_mm"], [])
+        self.assertEqual(r_mu["regions_mm"][0]["ring_roles"], ["outer", "hole"])
 
         # 5) Non-solid pourType -> unknown
         r_hatch = _extract_pour_geometry_mm(1, {"pourType": "HATCH", "path": ["R", 0, 10, 10, 10]})

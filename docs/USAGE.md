@@ -117,9 +117,9 @@ jlc-fabgate audit fixtures/fixture1_small_2layer --order fixtures/order_eco.json
 - **2026 经济型 SMT 准入**：**通过**
 - **【小板 70×70 边界提示】当前板框 50.0 × 40.0 mm 小于标准型 SMT 最小边长 70 mm。当前满足经济型 SMT 无需拼板；若后续改为双面贴片或特殊工艺被迫升级标准型并采用客户拼板，将同步失去免费打样券资格。（注意：规则对 70 mm 边界存在 \['\>', '≥'\] 口径冲突：server\_guide\_30669.html 写“大于 7×7 cm”，另一页写“70×70 mm（含）以上”，边界需登录下单页或客服确认。）**
 
-## 三、PCB 物理级 DFM 几何检查（DFM-01–DFM-04）
-- **总体状态**：`WARN`（PASS `3` / WARN `1` / FAIL `0`） · 核查焊盘 `10` 个、过孔 `0` 个、连通网络 `2/4`
-- **覆盖边界声明**：`uncovered_checks=['cross_net_short_circuit']`，`requires_native_drc=true` — 未覆盖跨网短路（同层异网铜距/走线重叠）检查，投板前必须执行嘉立创 EDA 原生 DRC 与人工复核。
+## 三、PCB 物理级 DFM 几何检查（DFM-01–DFM-05）
+- **总体状态**：`WARN`（PASS `4` / WARN `1` / FAIL `0`） · 核查焊盘 `10` 个、过孔 `0` 个、连通网络 `2/4`
+- **覆盖边界声明**：`uncovered_checks=['pour_to_other_net_clearance', 'solder_mask_bridge', 'silkscreen_over_pad']`，`requires_native_drc=true` — DFM-05 已覆盖走线/焊盘/过孔间的跨网短路与最小铜距检查；仍未覆盖铺铜边界对异网间距、阻焊桥与丝印压焊盘检查，投板前必须执行嘉立创 EDA 原生 DRC 与人工复核。
 - **DFM-01 板边安全距与器件越界**：`PASS`
   - [INFO] `EDGE_CLEARANCE_OK`：全部 10 个焊盘与 0 个过孔均位于板框内，最小板边铜距 9.398 mm（≥ 0.50 mm）
 - **DFM-02 板框闭合性与轮廓完整性**：`PASS`
@@ -329,7 +329,7 @@ jlc-fabgate audit "你的工程路径" --order my_order.json --override my_overr
 | 退出码 | 含义 | 常见原因 | 处理方式 |
 | :---: | --- | --- | --- |
 | **`0`** | 完整确定性通过（或仅含 `WARN` 提示） | 工程解析成功、无未知库料号、无待复核护栏项、无 DFM `FAIL` 阻断、无损坏行（注：单面经济型纸面已更优且未录入实单差价费时，保持 `verified_x_fen: null` 并输出 `P3_MANUAL_VERIFY` 提示，仍返回 `0`） | 可参考报告结论，并继续保留 EDA 原生 DRC（如跨网短路检查）与官网最终下单价核验 |
-| **`2`** | 存在未知/待确认或 DFM 阻断项（**非崩溃**） | ① 多板工程未指定 `--board`<br>② 有贴片料号未命中离线库快照或缺失立创编号<br>③ 沉金板未填 `enig_area_pct`<br>④ 存在 `NEEDS_REVIEW` 阻容项（如未知库料号、高压偏置、1117 输出电容）<br>⑤ `CANVAS.unit` 非法大写或缺失<br>⑥ **满足经济型且纸面上标准型更便宜（`theoretical_threshold_fen > 0`），但缺少实单差价费数据时**<br>⑦ **`DFM-01`–`DFM-04` 任一检查为 `FAIL`**（含板边距 `< 0.30 mm`/越界、板框未闭合、声明载流超限、未布线/断路，或 `POUR_GEOMETRY_UNKNOWN` 无法验证铺铜拓扑时） | ① 加上 `--board <板卡名>`<br>② 用 `--override my_overrides.csv` 补全库归属<br>③ 在 `order.json` 补 `enig_area_pct` / `rail_voltages` / `rail_currents_a` / `std_diff_fee_fen`<br>④ 按报告 **`agent_actions`** 中的 `P0_BLOCKER` 清单在 EDA 中修板或人工复核后重跑 |
+| **`2`** | 存在未知/待确认或 DFM 阻断项（**非崩溃**） | ① 多板工程未指定 `--board`<br>② 有贴片料号未命中离线库快照或缺失立创编号<br>③ 沉金板未填 `enig_area_pct`<br>④ 存在 `NEEDS_REVIEW` 阻容项（如未知库料号、高压偏置、1117 输出电容）<br>⑤ `CANVAS.unit` 非法大写或缺失<br>⑥ **满足经济型且纸面上标准型更便宜（`theoretical_threshold_fen > 0`），但缺少实单差价费数据时**<br>⑦ **`DFM-01`–`DFM-05` 任一检查为 `FAIL`**（含板边距 `< 0.30 mm`/越界、板框未闭合、声明载流超限、未布线/断路、`POUR_GEOMETRY_UNKNOWN`，或 `CROSS_NET_SHORT` / `CROSS_NET_CLEARANCE_FAIL`） | ① 加上 `--board <板卡名>`<br>② 用 `--override my_overrides.csv` 补全库归属<br>③ 在 `order.json` 补 `enig_area_pct` / `rail_voltages` / `rail_currents_a` / `std_diff_fee_fen`<br>④ 按报告 **`agent_actions`** 中的 `P0_BLOCKER` 清单在 EDA 中修板或人工复核后重跑 |
 | **`3`** | 输入错误 / 配置非法 / 工程文件损坏 | ① 路径不存在、CLI 参数拼写错误或 `order_config` 类型/取值非法（如 `pcb_quantity` 为 `null`/浮点 `5.9`/布尔、`surface_finish=1`、`rail_currents_a=1`）<br>② `.epcb2` / `.esch2` 某一行 JSON 损坏 | 按终端输出的错误原因或**具体文件名与行号**排查源文件/配置参数 |
 
 ### Q1b：当前 MCP 工具列表、协议语义与 PCB DFM 的已知边界是什么？
@@ -338,8 +338,8 @@ jlc-fabgate audit "你的工程路径" --order my_order.json --override my_overr
 - **协议层 `isError` 与业务层 `exit_code` 的区别**：MCP 返回 `isError: false` 仅表示无协议/参数/输入/损坏异常（`exit_code=3`），**不代表业务通过**；调用方仍须读取响应 `_meta.exit_code`（或 `audit_board` 顶层 `exit_code`）：`0`=通过、`2`=待确认/未知项或 DFM `FAIL` 阻断。对非 JSON 对象输入（如 `[]`、标量），MCP 返回标准 JSON-RPC `-32600 Invalid Request` 并保持服务循环不退出。
 - **DFM 检查边界（请勿当作完整 EDA DRC 的替代品）**：
   - `DFM-01` 中圆形（`circle`）、矩形（`rect`）、跑道形（`oval`，含 `OVAL` 与宽≠高 `ELLIPSE`，对齐 EasyEDA Pro 渲染语义）均采用 **`exact` 解析几何距离计算**；仅未知异形焊盘回退 `rotated_rect_bbox_conservative` 外包保守近似。
-  - `DFM-04` 按层核查实心铺铜几何接触；对多子路径（含扁平 `M…Z M…Z`）、含圆弧或缺失路径的铺铜，保守标记 `POUR_GEOMETRY_UNKNOWN`（退出码 `2`）拒绝自动放行，需在 EDA 中人工确认连通性。
-  - **跨网短路（同层异网铜距/走线重叠）未纳入当前 `jlc-fabgate v1.1.0`（规则 `2026-cn-v4.1`）`DFM-01`–`DFM-04` 检查范围**（运行时 JSON 返回 `uncovered_checks: ["cross_net_short_circuit"]` 与 `requires_native_drc: true`），投板前必须同时运行嘉立创 EDA 原生 DRC。
+  - `DFM-04` 按层核查实心铺铜几何接触，现已支持含弧（`ARC`/`CARC`，弦高误差 `<= 0.005 mm`）与多子路径/带洞 `POURED.pourFill`（奇偶规则区分实铜与反焊盘挖空洞，含 `fill: false, strokeWidth > 0` 热焊盘辐条）；对未闭合、自交、未知指令或空 `pourFill` 仍保守标记 `POUR_GEOMETRY_UNKNOWN`（退出码 `2`）。
+  - `DFM-05` 已覆盖走线/焊盘/过孔间的跨网短路（`<= 0.001 mm`）与最小铜距（`< 0.0889 mm` FAIL / `0.0889–0.127 mm` WARN）；**仍未覆盖铺铜边界对异网间距（`pour_to_other_net_clearance`）、阻焊桥（`solder_mask_bridge`）与丝印压焊盘（`silkscreen_over_pad`）**（JSON 返回 `requires_native_drc: true`），投板前必须同时运行嘉立创 EDA 原生 DRC。
 
 ### Q2：Windows 终端运行报错乱码或 `UnicodeEncodeError: 'gbk' codec can't encode...`
 

@@ -317,6 +317,53 @@ def _build_agent_actions(
                             f"核对单端网络（见 untrusted_data.nets；标识 {safe_t}）是否存在原理图错标/漏接；若确为悬空脚，可改名为 NC_*",
                             untrusted_data={"nets": [raw_target]},
                         )
+                elif cid == "DFM-05":
+                    ev = f.get("evidence") or {}
+                    item_a = ev.get("item_a") or {}
+                    item_b = ev.get("item_b") or {}
+                    net_a = str(item_a.get("net") or "")
+                    net_b = str(item_b.get("net") or "")
+                    id_a = str(item_a.get("id") or "")
+                    id_b = str(item_b.get("id") or "")
+                    layer_rep = ev.get("layer_id", f.get("layer_id", "?"))
+                    ud_clr = {
+                        "nets": [n for n in (net_a, net_b) if n],
+                        "items": [it for it in (id_a, id_b) if it],
+                        "layer_id": layer_rep,
+                        "clearance_mm": ev.get("clearance_mm"),
+                    }
+                    safe_pair = f"{_safe_label(net_a, 24)} <-> {_safe_label(net_b, 24)}"
+                    if sev == "fail":
+                        is_short = code == "CROSS_NET_SHORT"
+                        add(
+                            "DFM-CLR",
+                            "fix_cross_net_short" if is_short else "increase_cross_net_clearance",
+                            code,
+                            "P0_BLOCKER",
+                            "pcb_dfm",
+                            "net",
+                            [n for n in (net_a, net_b) if n] or [raw_target],
+                            raw_msg,
+                            (
+                                f"在层 L{layer_rep} 分离异网铜图元（见 untrusted_data；网络 {safe_pair}），消除跨网短路后重跑 jlc-fabgate audit"
+                                if is_short
+                                else f"在层 L{layer_rep} 拉大异网铜距（见 untrusted_data；网络 {safe_pair}）至 ≥ 0.0889 mm（推荐 ≥ 0.127 mm / 5 mil）后复检"
+                            ),
+                            untrusted_data=ud_clr,
+                        )
+                    elif sev == "warn":
+                        add(
+                            "DFM-CLR",
+                            "review_cross_net_clearance",
+                            code,
+                            "P2_DFM_WARN",
+                            "pcb_dfm",
+                            "net",
+                            [n for n in (net_a, net_b) if n] or [raw_target],
+                            raw_msg,
+                            f"在层 L{layer_rep} 复核紧凑异网间距（见 untrusted_data；网络 {safe_pair}），必要时加宽至 ≥ 0.127 mm（5 mil）以避免制程加价或桥连风险",
+                            untrusted_data=ud_clr,
+                        )
 
     # 2. Fab gates (2026 coupon / Economic SMT / surcharges)
     if fab_gates:
@@ -918,7 +965,7 @@ def render_audit_markdown(result: dict[str, Any]) -> str:
     dfm = result.get("pcb_dfm")
     if dfm:
         ds = dfm["summary"]
-        lines.append("## 三、PCB 物理级 DFM 几何检查（DFM-01–DFM-04）")
+        lines.append("## 三、PCB 物理级 DFM 几何检查（DFM-01–DFM-05）")
         lines.append(
             f"- **总体状态**：`{dfm['status']}`（PASS `{ds['pass_count']}` / WARN `{ds['warn_count']}` / FAIL `{ds['fail_count']}`） · "
             f"核查焊盘 `{ds['checked_pads']}` 个、过孔 `{ds['checked_vias']}` 个、"
@@ -1016,7 +1063,7 @@ def render_audit_markdown(result: dict[str, Any]) -> str:
     lines.append("## 六、AI Agent 结构化修复指令（agent_actions）")
     lines.append(f"> {DATA_TRUST_NOTICE}")
     if not actions:
-        lines.append("- 无待处理项（仍未覆盖跨网短路；投板前必须执行嘉立创 EDA 原生 DRC 与人工复核，通过后再导出 Gerber/BOM）。")
+        lines.append("- 无待处理项（仍未覆盖铺铜边界对异网间距、阻焊桥与丝印压焊盘；投板前必须执行嘉立创 EDA 原生 DRC 与人工复核，通过后再导出 Gerber/BOM）。")
     else:
         p_counts = {p: sum(1 for a in actions if a["priority"] == p) for p in ("P0_BLOCKER", "P1_COST", "P2_DFM_WARN", "P3_MANUAL_VERIFY")}
         lines.append(

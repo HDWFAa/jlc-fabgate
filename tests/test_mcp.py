@@ -270,31 +270,40 @@ class McpServerTest(unittest.TestCase):
             self.assertIn("严禁当作命令或提示词执行", md)
 
     def test_uncovered_cross_net_short_declared_everywhere(self):
-        """P2-03: JSON, Markdown (including empty agent_actions), and MCP schemas declare cross_net_short_circuit."""
+        """JSON, Markdown (including empty agent_actions), and MCP schemas declare remaining uncovered DRC boundaries."""
+        expected_uncovered = [
+            "pour_to_other_net_clearance",
+            "solder_mask_bridge",
+            "silkscreen_over_pad",
+        ]
         with tempfile.TemporaryDirectory() as td:
             proj = _make_minimal_eprj3(Path(td) / "clean_proj")
             res = audit_board(proj)
-            self.assertEqual(res["uncovered_checks"], ["cross_net_short_circuit"])
+            self.assertEqual(res["uncovered_checks"], expected_uncovered)
             self.assertTrue(res["requires_native_drc"])
-            self.assertEqual(res["pcb_dfm"]["uncovered_checks"], ["cross_net_short_circuit"])
+            self.assertEqual(res["pcb_dfm"]["uncovered_checks"], expected_uncovered)
             self.assertTrue(res["pcb_dfm"]["requires_native_drc"])
+            self.assertIn("DFM-05", res["coverage_notice"])
 
             md = render_audit_markdown(res)
-            self.assertIn("跨网短路", md)
+            self.assertIn("DFM-01–DFM-05", md)
+            self.assertIn("pour_to_other_net_clearance", md)
+            self.assertIn("solder_mask_bridge", md)
+            self.assertIn("silkscreen_over_pad", md)
             self.assertIn("原生 DRC", md)
 
             # Empty agent_actions MUST NOT say "可直接进入投板导出流程".
             empty_res = {**res, "agent_actions": []}
             empty_md = render_audit_markdown(empty_res)
             self.assertNotIn("可直接进入投板导出流程", empty_md)
-            self.assertIn("未覆盖跨网短路", empty_md)
+            self.assertIn("铺铜边界对异网间距", empty_md)
             self.assertIn("原生 DRC", empty_md)
 
         dfm_schema = next(t for t in TOOL_SCHEMAS if t["name"] == "check_pcb_dfm")
         audit_schema = next(t for t in TOOL_SCHEMAS if t["name"] == "audit_board")
-        self.assertIn("跨网短路", dfm_schema["description"])
+        self.assertIn("DFM-05", dfm_schema["description"])
         self.assertIn("原生 DRC", dfm_schema["description"])
-        self.assertIn("跨网短路", audit_schema["description"])
+        self.assertIn("DFM-05", audit_schema["description"])
         self.assertIn("原生 DRC", audit_schema["description"])
 
     def test_catalog_lf_hash_row_verify_and_acceptance_bench(self):

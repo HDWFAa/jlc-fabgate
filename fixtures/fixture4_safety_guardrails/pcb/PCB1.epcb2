@@ -26,16 +26,16 @@
 {"type": "ATTR", "ticket": 12, "id": "pin_4_name"}||{"parentId": "pin_4", "key": "Pin Name", "value": "TAB"}|
 {"type": "DOCHEAD", "ticket": 1}||{"docType": "FOOTPRINT", "uuid": "fp-0402", "client": "fg"}|
 {"type": "META", "ticket": 1, "id": "META"}||{"title": "R0402"}|
-{"type": "PAD", "ticket": 1, "id": "p1"}||{"layerId": 1, "num": "1", "centerX": -20.0, "centerY": 0, "hole": null, "defaultPad": {"padType": "RECT", "width": 20, "height": 20}}|
-{"type": "PAD", "ticket": 2, "id": "p2"}||{"layerId": 1, "num": "2", "centerX": 20.0, "centerY": 0, "hole": null, "defaultPad": {"padType": "RECT", "width": 20, "height": 20}}|
+{"type": "PAD", "ticket": 1, "id": "p1"}||{"layerId": 1, "num": "1", "centerX": -20.0, "centerY": 0, "hole": null, "defaultPad": {"padType": "RECT", "width": 20.0, "height": 20.0}}|
+{"type": "PAD", "ticket": 2, "id": "p2"}||{"layerId": 1, "num": "2", "centerX": 20.0, "centerY": 0, "hole": null, "defaultPad": {"padType": "RECT", "width": 20.0, "height": 20.0}}|
 {"type": "DOCHEAD", "ticket": 1}||{"docType": "FOOTPRINT", "uuid": "fp-0603", "client": "fg"}|
 {"type": "META", "ticket": 1, "id": "META"}||{"title": "C0603"}|
-{"type": "PAD", "ticket": 1, "id": "p1"}||{"layerId": 1, "num": "1", "centerX": -20.0, "centerY": 0, "hole": null, "defaultPad": {"padType": "RECT", "width": 20, "height": 20}}|
-{"type": "PAD", "ticket": 2, "id": "p2"}||{"layerId": 1, "num": "2", "centerX": 20.0, "centerY": 0, "hole": null, "defaultPad": {"padType": "RECT", "width": 20, "height": 20}}|
+{"type": "PAD", "ticket": 1, "id": "p1"}||{"layerId": 1, "num": "1", "centerX": -20.0, "centerY": 0, "hole": null, "defaultPad": {"padType": "RECT", "width": 20.0, "height": 20.0}}|
+{"type": "PAD", "ticket": 2, "id": "p2"}||{"layerId": 1, "num": "2", "centerX": 20.0, "centerY": 0, "hole": null, "defaultPad": {"padType": "RECT", "width": 20.0, "height": 20.0}}|
 {"type": "DOCHEAD", "ticket": 1}||{"docType": "FOOTPRINT", "uuid": "fp-tant", "client": "fg"}|
 {"type": "META", "ticket": 1, "id": "META"}||{"title": "CASE-B-3528"}|
-{"type": "PAD", "ticket": 1, "id": "p1"}||{"layerId": 1, "num": "1", "centerX": -20.0, "centerY": 0, "hole": null, "defaultPad": {"padType": "RECT", "width": 20, "height": 20}}|
-{"type": "PAD", "ticket": 2, "id": "p2"}||{"layerId": 1, "num": "2", "centerX": 20.0, "centerY": 0, "hole": null, "defaultPad": {"padType": "RECT", "width": 20, "height": 20}}|
+{"type": "PAD", "ticket": 1, "id": "p1"}||{"layerId": 1, "num": "1", "centerX": -20.0, "centerY": 0, "hole": null, "defaultPad": {"padType": "RECT", "width": 20.0, "height": 20.0}}|
+{"type": "PAD", "ticket": 2, "id": "p2"}||{"layerId": 1, "num": "2", "centerX": 20.0, "centerY": 0, "hole": null, "defaultPad": {"padType": "RECT", "width": 20.0, "height": 20.0}}|
 {"type": "DOCHEAD", "ticket": 1}||{"docType": "FOOTPRINT", "uuid": "fp-sot223", "client": "fg"}|
 {"type": "META", "ticket": 1, "id": "META"}||{"title": "SOT-223"}|
 {"type": "PAD", "ticket": 1, "id": "p1"}||{"layerId": 1, "num": "1", "centerX": -90, "centerY": -120, "hole": null, "defaultPad": {"padType": "RECT", "width": 45, "height": 80}}|
@@ -118,7 +118,8 @@
 {"type": "LINE", "ticket": 30, "id": "f4_3v3_1"}||{"layerId": 1, "startX": 950, "startY": 480, "endX": 1230, "endY": 480, "width": 16, "netName": "3V3_LDO"}|
 {"type": "LINE", "ticket": 30, "id": "f4_3v3_2"}||{"layerId": 1, "startX": 1230, "startY": 480, "endX": 1230, "endY": 500, "width": 16, "netName": "3V3_LDO"}|
 {"type": "LINE", "ticket": 30, "id": "f4_3v3_3"}||{"layerId": 1, "startX": 1230, "startY": 500, "endX": 1230, "endY": 900, "width": 16, "netName": "3V3_LDO"}|
-{"type": "LINE", "ticket": 30, "id": "f4_3v3_4"}||{"layerId": 1, "startX": 1230, "startY": 900, "endX": 930, "endY": 900, "width": 16, "netName": "3V3_LDO"}|
+{"type": "LINE", "ticket": 30, "id": "f4_3v3_4"}||{"layerId": 1, "startX": 1230, "startY": 800, "endX": 930, "endY": 800, "width": 16, "netName": "3V3_LDO"}|
+{"type": "LINE", "ticket": 30, "id": "f4_3v3_5"}||{"layerId": 1, "startX": 930, "startY": 800, "endX": 930, "endY": 900, "width": 16, "netName": "3V3_LDO"}|
 {"type": "LINE", "ticket": 30, "id": "f4_gnd_1"}||{"layerId": 1, "startX": 540, "startY": 380, "endX": 860, "endY": 380, "width": 16, "netName": "GND"}|
 {"type": "LINE", "ticket": 30, "id": "f4_gnd_2"}||{"layerId": 1, "startX": 860, "startY": 380, "endX": 860, "endY": 320, "width": 16, "netName": "GND"}|
 {"type": "LINE", "ticket": 30, "id": "f4_gnd_2b"}||{"layerId": 1, "startX": 860, "startY": 320, "endX": 1270, "endY": 320, "width": 16, "netName": "GND"}|

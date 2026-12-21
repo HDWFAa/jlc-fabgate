@@ -32,6 +32,9 @@ VALID_CANVAS_UNITS = {"mil", "mm", "inch"}
 COPPER_LAYER_TYPES = {"TOP", "BOTTOM", "SIGNAL", "PLANE", "INNER"}
 LAYER_PHYS_UNIT_TO_MM = {"mm": 1.0, "mil": MIL_TO_MM, "0.1mm": 0.1, "inch": 25.4}
 THROUGH_VIA_TYPES = {"", "NORMAL", "THROUGH", "SUTURE"}
+POUR_ARC_MAX_SAG_MM = 0.005
+POUR_ARC_MAX_SEGMENTS = 128
+POUR_CLOSURE_TOL_MIL = 1e-3
 NON_BOM_KEYWORDS = ("QRCODE", "QR_CODE", "二维码", "LOGO", "FIDUCIAL", "MARK", "FRAME", "TITLEBLOCK", "图框")
 THT_PACKAGE_HINTS = ("插件", "直插", "HDR", "PZ2.54", "PH2.0", "XH2.54", "DIP", "THT", "THROUGH", "AXIAL", "RADIAL", "TO-220", "TO-92")
 BGA_HINTS = ("BGA", "WLCSP", "FBGA", "LFBGA", "TFBGA", "VFBGA", "UFBGA", "CSP")
@@ -127,6 +130,7 @@ def _is_simple_closed_polygon(pts: list[tuple[float, float]]) -> bool:
     area2 = sum(pts[k][0] * pts[(k + 1) % n][1] - pts[(k + 1) % n][0] * pts[k][1] for k in range(n))
     if abs(area2) <= 1e-6:
         return False
+    segs: list[tuple[float, float, float, float, float, float, float, float, int]] = []
     for i in range(n):
         p1, p2 = pts[i], pts[(i + 1) % n]
         if math.hypot(p2[0] - p1[0], p2[1] - p1[1]) <= 1e-9:
@@ -141,11 +145,32 @@ def _is_simple_closed_polygon(pts: list[tuple[float, float]]) -> bool:
             dot = v1x * v2x + v1y * v2y
             if abs(cross) <= 1e-9 * len1 * len2 and dot > 0.0:
                 return False
-        for j in range(i + 1, n):
-            if j == i + 1 or (i == 0 and j == n - 1):
+        segs.append(
+            (
+                min(p1[0], p2[0]),
+                min(p1[1], p2[1]),
+                max(p1[0], p2[0]),
+                max(p1[1], p2[1]),
+                p1[0],
+                p1[1],
+                p2[0],
+                p2[1],
+                i,
+            )
+        )
+    # X-sorted sweep-line keeps self-intersection checking near O(N log N) on large curved pours.
+    segs.sort(key=lambda s: s[0])
+    for a_pos in range(n):
+        ax0, ay0, ax1, ay1, x1, y1, x2, y2, i = segs[a_pos]
+        for b_pos in range(a_pos + 1, n):
+            bx0, by0, bx1, by1, qx1, qy1, qx2, qy2, j = segs[b_pos]
+            if bx0 > ax1 + 1e-9:
+                break
+            if by1 + 1e-9 < ay0 or ay1 + 1e-9 < by0:
                 continue
-            q1, q2 = pts[j], pts[(j + 1) % n]
-            if _segments_intersect_2d(p1[0], p1[1], p2[0], p2[1], q1[0], q1[1], q2[0], q2[1]):
+            if abs(i - j) <= 1 or (i == 0 and j == n - 1) or (j == 0 and i == n - 1):
+                continue
+            if _segments_intersect_2d(x1, y1, x2, y2, qx1, qy1, qx2, qy2):
                 return False
     return True
 
@@ -798,6 +823,360 @@ def _bbox_from_points_mm(pts_mil: list[tuple[float, float]]) -> dict[str, float 
     }
 
 
+def _sample_arc_adaptive_mil(
+    sx: float,
+    sy: float,
+    ex: float,
+    ey: float,
+    angle_deg: float,
+    max_sag_mm: float = POUR_ARC_MAX_SAG_MM,
+    max_segs: int = POUR_ARC_MAX_SEGMENTS,
+) -> list[tuple[float, float]] | None:
+    """Discretize an EasyEDA Y-up circular arc (`angle_deg > 0` CCW) with bounded chord-height error.
+
+    Returns interior sampled vertices plus exact `(ex, ey)`, or `None` for invalid/ambiguous arcs.
+    """
+    if not all(math.isfinite(v) for v in (sx, sy, ex, ey, angle_deg)):
+        return None
+    if abs(angle_deg) >= 359.999:
+        return None
+    dx, dy = ex - sx, ey - sy
+    chord = math.hypot(dx, dy)
+    if chord < 1e-9:
+        return None if abs(angle_deg) > 1e-3 else [(ex, ey)]
+    if abs(angle_deg) < 1e-6:
+        return [(ex, ey)]
+    rad = math.radians(angle_deg)
+    half = rad / 2.0
+    sin_half = math.sin(half)
+    if abs(sin_half) < 1e-9:
+        return [(ex, ey)]
+    radius = abs(chord / (2.0 * sin_half))
+    max_sag_mil = max_sag_mm / MIL_TO_MM
+    if radius <= max_sag_mil:
+        segs = max(2, math.ceil(abs(rad) / (math.pi / 4.0)))
+    else:
+        cos_val = max(-1.0, min(1.0, 1.0 - max_sag_mil / radius))
+        dtheta = 2.0 * math.acos(cos_val)
+        segs = max(1, math.ceil(abs(rad) / max(dtheta, 1e-6)))
+    segs = min(segs, max_segs)
+    midx, midy = (sx + ex) / 2.0, (sy + ey) / 2.0
+    d_center = chord / (2.0 * math.tan(half))
+    nx, ny = -dy / chord, dx / chord
+    cx = midx + nx * d_center
+    cy = midy + ny * d_center
+    start_ang = math.atan2(sy - cy, sx - cx)
+    out: list[tuple[float, float]] = []
+    for k in range(1, segs):
+        a = start_ang + rad * (k / segs)
+        out.append((cx + radius * math.cos(a), cy + radius * math.sin(a)))
+    out.append((ex, ey))
+    return out
+
+
+def _arc_step_count(radius_mil: float, sweep_rad: float, max_sag_mm: float = POUR_ARC_MAX_SAG_MM, max_segs: int = POUR_ARC_MAX_SEGMENTS) -> int:
+    if radius_mil <= 1e-9 or abs(sweep_rad) <= 1e-9:
+        return 1
+    max_sag_mil = max_sag_mm / MIL_TO_MM
+    if radius_mil <= max_sag_mil:
+        segs = max(2, math.ceil(abs(sweep_rad) / (math.pi / 4.0)))
+    else:
+        cos_val = max(-1.0, min(1.0, 1.0 - max_sag_mil / radius_mil))
+        dtheta = 2.0 * math.acos(cos_val)
+        segs = max(1, math.ceil(abs(sweep_rad) / max(dtheta, 1e-6)))
+    return min(segs, max_segs)
+
+
+def _split_flat_subpaths(sub: list[Any]) -> list[list[Any]] | None:
+    """Split a flat vertex stream containing delimited `M ... Z M ... Z` subpaths."""
+    if not sub or not isinstance(sub, list):
+        return None
+    head = sub[0]
+    if isinstance(head, str) and head.upper() in ("R", "CIRCLE"):
+        return [sub]
+    m_positions = [idx for idx, tok in enumerate(sub) if isinstance(tok, str) and tok.upper() == "M"]
+    if len(m_positions) <= 1:
+        return [sub]
+    if m_positions[0] != 0:
+        return None
+    parts: list[list[Any]] = []
+    for pos_i, start in enumerate(m_positions):
+        end = m_positions[pos_i + 1] if pos_i + 1 < len(m_positions) else len(sub)
+        chunk = sub[start:end]
+        if len(chunk) < 4:
+            return None
+        if pos_i + 1 < len(m_positions):
+            last_tok = chunk[-1]
+            if not (isinstance(last_tok, str) and last_tok.upper() in ("Z", "CLOSE")):
+                return None
+        parts.append(chunk)
+    return parts
+
+
+def _signed_area_2x(pts: list[tuple[float, float]]) -> float:
+    n = len(pts)
+    return sum(pts[k][0] * pts[(k + 1) % n][1] - pts[(k + 1) % n][0] * pts[k][1] for k in range(n))
+
+
+def _point_in_ring_even_odd_mil(px: float, py: float, pts: list[tuple[float, float]]) -> bool:
+    inside = False
+    n = len(pts)
+    for i in range(n):
+        x1, y1 = pts[i]
+        x2, y2 = pts[(i + 1) % n]
+        if (y1 > py) != (y2 > py):
+            x_int = x1 + (py - y1) * (x2 - x1) / (y2 - y1)
+            if px < x_int:
+                inside = not inside
+    return inside
+
+
+def _classify_region_ring_roles(rings_mil: list[list[tuple[float, float]]]) -> tuple[list[str], int, int]:
+    """Classify each ring in a fill region as `'outer'` (even depth) or `'hole'` (odd depth)."""
+    k = len(rings_mil)
+    if k == 1:
+        return ["outer"], 1, 0
+    meta = []
+    for idx, pts in enumerate(rings_mil):
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        area_abs = abs(_signed_area_2x(pts))
+        meta.append((area_abs, idx, (min(xs), min(ys), max(xs), max(ys)), pts))
+    meta.sort(key=lambda item: item[0], reverse=True)
+    roles = ["outer"] * k
+    islands = 0
+    holes = 0
+    for pos, (area_abs, idx, bb, pts) in enumerate(meta):
+        sx, sy = pts[0]
+        depth = 0
+        for p_pos in range(pos):
+            p_area, _, p_bb, p_pts = meta[p_pos]
+            if p_area <= area_abs:
+                continue
+            if not (p_bb[0] <= sx <= p_bb[2] and p_bb[1] <= sy <= p_bb[3]):
+                continue
+            if _point_in_ring_even_odd_mil(sx, sy, p_pts):
+                depth += 1
+        if depth % 2 == 0:
+            roles[idx] = "outer"
+            islands += 1
+        else:
+            roles[idx] = "hole"
+            holes += 1
+    return roles, islands, holes
+
+
+def _parse_pour_fill_ring_mil(path: list[Any]) -> tuple[list[tuple[float, float]] | None, str | None]:
+    """Parse one `POURED.pourFill` ring (already scaled 10x to mil) with adaptive arc discretization."""
+    if not path or not isinstance(path, list):
+        return None, "malformed_pour_subpath"
+    head = path[0]
+    if head == "R":
+        if len(path) not in (5, 6, 7) or not all(_is_finite_num(v) for v in path[1:]):
+            return None, "unsupported_poured_fill_path"
+        x, y, w, h = float(path[1]), float(path[2]), float(path[3]), float(path[4])
+        if w <= 0.0 or h <= 0.0:
+            return None, "unsupported_poured_fill_path"
+        rot = float(path[5]) if len(path) >= 6 else 0.0
+        radius = float(path[6]) if len(path) >= 7 else 0.0
+        if radius < 0.0:
+            return None, "unsupported_poured_fill_path"
+        eff_r = min(abs(radius), abs(w) / 2.0, abs(h) / 2.0)
+        corner_steps = _arc_step_count(eff_r, math.pi / 2.0) if eff_r > 1e-6 else 1
+        pts = _sample_rounded_rect_points(x, y, w, h, rot, radius, corner_steps=corner_steps)
+        if len(pts) >= 2 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) <= 1e-6:
+            pts.pop()
+        if not _is_simple_closed_polygon(pts):
+            return None, "self_intersecting_or_degenerate_pour_ring"
+        return pts, None
+    if head == "CIRCLE":
+        if len(path) != 4 or not all(_is_finite_num(v) for v in path[1:4]):
+            return None, "unsupported_poured_fill_path"
+        cx, cy, r = float(path[1]), float(path[2]), float(path[3])
+        if r <= 1e-6:
+            return None, "unsupported_poured_fill_path"
+        steps = max(12, _arc_step_count(r, 2.0 * math.pi, max_segs=POUR_ARC_MAX_SEGMENTS * 2))
+        pts = [
+            (cx + r * math.cos(2.0 * math.pi * k / steps), cy + r * math.sin(2.0 * math.pi * k / steps))
+            for k in range(steps)
+        ]
+        if not _is_simple_closed_polygon(pts):
+            return None, "self_intersecting_or_degenerate_pour_ring"
+        return pts, None
+
+    raw_pts: list[tuple[float, float]] = []
+    first_pt: tuple[float, float] | None = None
+    last_pt: tuple[float, float] | None = None
+    i = 0
+    n = len(path)
+    mode = "L"
+    saw_move = False
+    saw_close = False
+    expect_coord = False
+    while i < n:
+        tok = path[i]
+        if isinstance(tok, str):
+            up = tok.upper()
+            if up == "M":
+                if saw_move or raw_pts or saw_close:
+                    return None, "unsupported_poured_fill_path"
+                saw_move = True
+                expect_coord = True
+                mode = "L"
+                i += 1
+                continue
+            if up in ("Z", "CLOSE"):
+                if saw_close or not raw_pts or expect_coord:
+                    return None, "unsupported_poured_fill_path"
+                saw_close = True
+                i += 1
+                continue
+            if up == "L":
+                if saw_close or not raw_pts or expect_coord:
+                    return None, "unsupported_poured_fill_path"
+                mode = "L"
+                expect_coord = True
+                i += 1
+                continue
+            if up in ("ARC", "CARC"):
+                if saw_close or not raw_pts or expect_coord:
+                    return None, "invalid_pour_arc"
+                mode = up
+                expect_coord = True
+                i += 1
+                continue
+            return None, "unsupported_pour_opcode"
+        if saw_close:
+            return None, "unsupported_poured_fill_path"
+        if mode in ("ARC", "CARC"):
+            if i + 2 >= n or not all(_is_finite_num(path[j]) for j in (i, i + 1, i + 2)) or last_pt is None:
+                return None, "invalid_pour_arc"
+            angle_deg, ex, ey = float(path[i]), float(path[i + 1]), float(path[i + 2])
+            arc_pts = _sample_arc_adaptive_mil(last_pt[0], last_pt[1], ex, ey, angle_deg)
+            if arc_pts is None:
+                return None, "invalid_pour_arc"
+            raw_pts.extend(arc_pts)
+            last_pt = (ex, ey)
+            expect_coord = False
+            mode = "L"
+            i += 3
+            continue
+        if i + 1 >= n or not _is_finite_num(path[i]) or not _is_finite_num(path[i + 1]):
+            return None, "unsupported_poured_fill_path"
+        pt = (float(path[i]), float(path[i + 1]))
+        if first_pt is None:
+            first_pt = pt
+        last_pt = pt
+        raw_pts.append(pt)
+        expect_coord = False
+        i += 2
+
+    if expect_coord or first_pt is None or last_pt is None:
+        return None, "unsupported_poured_fill_path"
+    is_closed = saw_close or (math.hypot(first_pt[0] - last_pt[0], first_pt[1] - last_pt[1]) <= POUR_CLOSURE_TOL_MIL)
+    if not is_closed:
+        return None, "unclosed_pour_ring"
+
+    pts: list[tuple[float, float]] = []
+    for pt in raw_pts:
+        if not pts or math.hypot(pt[0] - pts[-1][0], pt[1] - pts[-1][1]) > 1e-6:
+            pts.append(pt)
+    if len(pts) >= 2 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) <= 1e-6:
+        pts.pop()
+    if not _is_simple_closed_polygon(pts):
+        return None, "self_intersecting_or_degenerate_pour_ring"
+    return pts, None
+
+
+def _parse_pour_stroke_segments_mil(path: list[Any]) -> tuple[list[tuple[float, float, float, float]] | None, bool]:
+    """Parse one `POURED.pourFill` stroke-only (`fill: false`) path already scaled 10x to mil.
+
+    Supports open/closed `M`/`L`/`ARC`/`CARC`/`Z` strokes (e.g. thermal relief spokes and border wrap).
+    Returns `(segments_mil, has_arc)`, or `(None, has_arc)` on malformed/unsupported tokens.
+    """
+    if not path or not isinstance(path, list):
+        return None, False
+    segs: list[tuple[float, float, float, float]] = []
+    first_pt: tuple[float, float] | None = None
+    last_pt: tuple[float, float] | None = None
+    i = 0
+    n = len(path)
+    mode = "L"
+    saw_move = False
+    saw_close = False
+    expect_coord = False
+    has_arc = False
+    while i < n:
+        tok = path[i]
+        if isinstance(tok, str):
+            up = tok.upper()
+            if up == "M":
+                if saw_move or last_pt is not None or saw_close:
+                    return None, has_arc
+                saw_move = True
+                expect_coord = True
+                mode = "L"
+                i += 1
+                continue
+            if up == "L":
+                if saw_close or last_pt is None or expect_coord:
+                    return None, has_arc
+                mode = "L"
+                expect_coord = True
+                i += 1
+                continue
+            if up in ("ARC", "CARC"):
+                if saw_close or last_pt is None or expect_coord:
+                    return None, has_arc
+                has_arc = True
+                mode = up
+                expect_coord = True
+                i += 1
+                continue
+            if up in ("Z", "CLOSE"):
+                if saw_close or first_pt is None or last_pt is None or expect_coord:
+                    return None, has_arc
+                if math.hypot(first_pt[0] - last_pt[0], first_pt[1] - last_pt[1]) > 1e-6:
+                    segs.append((last_pt[0], last_pt[1], first_pt[0], first_pt[1]))
+                last_pt = first_pt
+                saw_close = True
+                i += 1
+                continue
+            return None, has_arc
+        if saw_close:
+            return None, has_arc
+        if mode in ("ARC", "CARC"):
+            if i + 2 >= n or not all(_is_finite_num(path[j]) for j in (i, i + 1, i + 2)) or last_pt is None:
+                return None, has_arc
+            angle_deg, ex, ey = float(path[i]), float(path[i + 1]), float(path[i + 2])
+            arc_pts = _sample_arc_adaptive_mil(last_pt[0], last_pt[1], ex, ey, angle_deg)
+            if arc_pts is None:
+                return None, has_arc
+            prev = last_pt
+            for nxt in arc_pts:
+                if math.hypot(nxt[0] - prev[0], nxt[1] - prev[1]) > 1e-6:
+                    segs.append((prev[0], prev[1], nxt[0], nxt[1]))
+                prev = nxt
+            last_pt = (ex, ey)
+            expect_coord = False
+            mode = "L"
+            i += 3
+            continue
+        if i + 1 >= n or not _is_finite_num(path[i]) or not _is_finite_num(path[i + 1]):
+            return None, has_arc
+        pt = (float(path[i]), float(path[i + 1]))
+        if first_pt is None:
+            first_pt = pt
+        elif last_pt is not None and math.hypot(pt[0] - last_pt[0], pt[1] - last_pt[1]) > 1e-6:
+            segs.append((last_pt[0], last_pt[1], pt[0], pt[1]))
+        last_pt = pt
+        expect_coord = False
+        i += 2
+    if expect_coord or first_pt is None:
+        return None, has_arc
+    return segs, has_arc
+
+
 def _extract_poured_fill_geometry_mm(
     layer_id: int,
     pour_id: str,
@@ -806,13 +1185,17 @@ def _extract_poured_fill_geometry_mm(
 ) -> dict[str, Any]:
     """Extract real etched copper fill geometry from `POURED.pourFill` (linked by parent `POUR` ID).
 
-    Per `easyeda-viewer` (`src/core/render/pcb.ts` L796-816, L1595-1615 and `geom.ts` L41-46):
+    Per `easyeda-viewer` (`src/core/render/pcb.ts` L796-816, L1595-1623 and `geom.ts` L26-46, L155-163):
     - `POUR.path` is only the design boundary rectangle/polygon; actual poured copper with cutouts
       and island removal lives in `POURED.pourFill`.
     - `pourFill` coordinates are in 0.1x PCB doc units and MUST be multiplied by 10 before mil->mm.
     - Stroke-only entries (`fill: false`) are border-wrap strokes (包边), not solid filled polygons.
-    - Any fill containing curves (ARC/CARC/C/Q), multiple subpaths (holes/islands), or invalid tokens
-      returns `geometry_status="unknown"` without ever falling back to `POUR.path`.
+    - `ARC` / `CARC` (`angleDeg, endX, endY`, CCW positive in Y-up doc coords) are discretized with
+      bounded chord-height error (`<= 0.005 mm`, capped per arc to prevent pathological DoS).
+    - Multiple `fill != false` items become independent regions; nested subpaths (`outer` + anti-pad
+      `holes` + islands-in-holes) are preserved under the even-odd fill rule without falling back
+      to `POUR.path`. Unclosed, self-intersecting, empty, or unknown-opcode fills fail closed with
+      `geometry_status="unknown"`.
     """
     pour_fill = poured_data.get("pourFill")
     if not isinstance(pour_fill, list):
@@ -822,100 +1205,206 @@ def _extract_poured_fill_geometry_mm(
             "source": "poured_fill",
             "geometry_status": "unknown",
             "reason": "invalid_pour_fill",
+            "fill_rule": "even_odd",
+            "regions_mm": [],
             "polygons_mm": [],
+            "island_count": 0,
+            "hole_count": 0,
             "subpath_count": 0,
             "has_arc": False,
             **_bbox_from_points_mm([]),
         }
 
-    fill_subpaths: list[list[Any]] = []
+    fill_subpaths_total = 0
     has_bad_subpath = False
+    bad_reason: str | None = None
     has_arc = False
-    has_other_curve = False
+    all_pts_mil: list[tuple[float, float]] = []
+    regions_mm: list[dict[str, Any]] = []
+    stroke_segments_mm: list[dict[str, Any]] = []
+    single_ring_polys_mm: list[list[list[float]]] = []
+    total_islands = 0
+    total_holes = 0
+
+    non_solid = _is_non_solid_pour_type(pour_data)
+
     for pf in pour_fill:
         if not isinstance(pf, dict):
             has_bad_subpath = True
+            bad_reason = bad_reason or "malformed_pour_subpath"
             continue
         if pf.get("fill") is False:
+            # Per easyeda-viewer `pcb.ts` L1607-1623, `fill: false, strokeWidth > 0` entries in a live
+            # `POURED` record are thermal relief spokes / border-wrap copper (strokeWidth is 0.1x mil).
+            raw_sw = pf.get("strokeWidth")
+            if _is_finite_num(raw_sw) and float(raw_sw) > 0.0 and not non_solid:
+                sw_mm = float(raw_sw) * 10.0 * MIL_TO_MM
+                raw_spath = pf.get("path")
+                if not isinstance(raw_spath, list) or not raw_spath:
+                    has_bad_subpath = True
+                    bad_reason = bad_reason or "malformed_pour_subpath"
+                    continue
+                s_subs = raw_spath if isinstance(raw_spath[0], list) else [raw_spath]
+                for s_sub in s_subs:
+                    s_scaled = _scale_path_item(s_sub, 10.0) if isinstance(s_sub, list) and s_sub else None
+                    if s_scaled is None:
+                        has_bad_subpath = True
+                        bad_reason = bad_reason or "malformed_pour_subpath"
+                        continue
+                    s_segs, s_arc = _parse_pour_stroke_segments_mil(s_scaled)
+                    if s_arc:
+                        has_arc = True
+                    if s_segs is None:
+                        has_bad_subpath = True
+                        bad_reason = bad_reason or "unsupported_pour_stroke_path"
+                        continue
+                    for sx1, sy1, sx2, sy2 in s_segs:
+                        stroke_segments_mm.append(
+                            {
+                                "layer_id": layer_id,
+                                "x1_mm": round(sx1 * MIL_TO_MM, 5),
+                                "y1_mm": round(sy1 * MIL_TO_MM, 5),
+                                "x2_mm": round(sx2 * MIL_TO_MM, 5),
+                                "y2_mm": round(sy2 * MIL_TO_MM, 5),
+                                "width_mm": round(sw_mm, 5),
+                                "kind": "pour_spoke",
+                            }
+                        )
             continue
         raw_path = pf.get("path")
         if not isinstance(raw_path, list) or not raw_path:
             has_bad_subpath = True
+            bad_reason = bad_reason or "malformed_pour_subpath"
             continue
         subs = raw_path if isinstance(raw_path[0], list) else [raw_path]
+        region_rings_mil: list[list[tuple[float, float]]] = []
         for sub in subs:
             if not isinstance(sub, list) or not sub:
                 has_bad_subpath = True
+                bad_reason = bad_reason or "malformed_pour_subpath"
                 continue
             scaled = _scale_path_item(sub, 10.0)
             if scaled is None:
                 has_bad_subpath = True
+                bad_reason = bad_reason or "malformed_pour_subpath"
                 continue
             for tok in scaled:
-                if isinstance(tok, str):
-                    up = tok.upper()
-                    if up in ("ARC", "CARC"):
-                        has_arc = True
-                    elif up in ("C", "Q"):
-                        has_other_curve = True
-            fill_subpaths.append(scaled)
+                if isinstance(tok, str) and tok.upper() in ("ARC", "CARC"):
+                    has_arc = True
+            split_subs = _split_flat_subpaths(scaled)
+            if split_subs is None:
+                has_bad_subpath = True
+                bad_reason = bad_reason or "unsupported_poured_fill_path"
+                continue
+            for piece in split_subs:
+                fill_subpaths_total += 1
+                all_pts_mil.extend(_points_from_single_path(piece))
+                if non_solid:
+                    continue
+                ring_mil, err = _parse_pour_fill_ring_mil(piece)
+                if ring_mil is None:
+                    has_bad_subpath = True
+                    bad_reason = bad_reason or err or "unsupported_poured_fill_path"
+                    continue
+                region_rings_mil.append(ring_mil)
 
-    all_pts: list[tuple[float, float]] = []
-    for sub in fill_subpaths:
-        all_pts.extend(_points_from_single_path(sub))
-    bbox = _bbox_from_points_mm(all_pts)
+        if not non_solid and region_rings_mil:
+            roles, r_islands, r_holes = _classify_region_ring_roles(region_rings_mil)
+            total_islands += r_islands
+            total_holes += r_holes
+            rings_mm: list[list[list[float]]] = []
+            r_minx = float("inf")
+            r_miny = float("inf")
+            r_maxx = float("-inf")
+            r_maxy = float("-inf")
+            for ring_mil in region_rings_mil:
+                ring_mm = [[round(x * MIL_TO_MM, 5), round(y * MIL_TO_MM, 5)] for x, y in ring_mil]
+                rings_mm.append(ring_mm)
+                for px, py in ring_mm:
+                    if px < r_minx:
+                        r_minx = px
+                    if py < r_miny:
+                        r_miny = py
+                    if px > r_maxx:
+                        r_maxx = px
+                    if py > r_maxy:
+                        r_maxy = py
+            regions_mm.append(
+                {
+                    "fill_rule": "even_odd",
+                    "rings_mm": rings_mm,
+                    "ring_roles": roles,
+                    "island_count": r_islands,
+                    "hole_count": r_holes,
+                    "min_x_mm": r_minx,
+                    "min_y_mm": r_miny,
+                    "max_x_mm": r_maxx,
+                    "max_y_mm": r_maxy,
+                }
+            )
+            if len(rings_mm) == 1:
+                single_ring_polys_mm.append(rings_mm[0])
+
+    bbox = _bbox_from_points_mm(all_pts_mil)
     meta = {
         "layer_id": layer_id,
         "pour_id": pour_id,
         "source": "poured_fill",
-        "subpath_count": len(fill_subpaths),
+        "fill_rule": "even_odd",
+        "subpath_count": fill_subpaths_total,
         "has_arc": has_arc,
     }
 
-    if _is_non_solid_pour_type(pour_data):
-        return {**meta, "geometry_status": "unknown", "reason": "non_solid_pour_type", "polygons_mm": [], **bbox}
-    if not fill_subpaths:
-        reason = "malformed_pour_subpath" if has_bad_subpath else "empty_or_stroke_only_pour_fill"
-        return {**meta, "geometry_status": "unknown", "reason": reason, "polygons_mm": [], **bbox}
-    if has_bad_subpath:
-        return {**meta, "geometry_status": "unknown", "reason": "malformed_pour_subpath", "polygons_mm": [], **bbox}
-    if has_arc or has_other_curve:
-        return {**meta, "geometry_status": "unknown", "reason": "poured_fill_has_curves", "polygons_mm": [], **bbox}
-    if len(fill_subpaths) != 1:
+    if non_solid:
         return {
             **meta,
             "geometry_status": "unknown",
-            "reason": "poured_fill_multi_subpath_or_holes",
+            "reason": "non_solid_pour_type",
+            "regions_mm": [],
             "polygons_mm": [],
+            "island_count": 0,
+            "hole_count": 0,
             **bbox,
         }
-
-    str_ops = [tok.upper() for tok in fill_subpaths[0] if isinstance(tok, str)]
-    if str_ops.count("M") > 1 or any(op in ("Z", "CLOSE") for op in str_ops[:-1]):
+    if fill_subpaths_total == 0:
+        reason = bad_reason if has_bad_subpath else "empty_or_stroke_only_pour_fill"
         return {
             **meta,
             "geometry_status": "unknown",
-            "reason": "poured_fill_multi_subpath_or_holes",
+            "reason": reason or "empty_or_stroke_only_pour_fill",
+            "regions_mm": [],
             "polygons_mm": [],
+            "island_count": 0,
+            "hole_count": 0,
+            **bbox,
+        }
+    if has_bad_subpath or not regions_mm:
+        return {
+            **meta,
+            "geometry_status": "unknown",
+            "reason": bad_reason or "malformed_pour_subpath",
+            "regions_mm": [],
+            "polygons_mm": [],
+            "island_count": 0,
+            "hole_count": 0,
             **bbox,
         }
 
-    poly_mil = _polygon_from_single_path_mil(fill_subpaths[0])
-    if poly_mil is None:
-        return {**meta, "geometry_status": "unknown", "reason": "unsupported_poured_fill_path", "polygons_mm": [], **bbox}
-
-    poly_mm = [[round(x * MIL_TO_MM, 5), round(y * MIL_TO_MM, 5)] for x, y in poly_mil]
-    xs = [p[0] for p in poly_mm]
-    ys = [p[1] for p in poly_mm]
     return {
         **meta,
         "geometry_status": "polygon",
         "reason": None,
-        "polygons_mm": [poly_mm],
-        "min_x_mm": min(xs),
-        "min_y_mm": min(ys),
-        "max_x_mm": max(xs),
-        "max_y_mm": max(ys),
+        "regions_mm": regions_mm,
+        "stroke_segments_mm": stroke_segments_mm,
+        # Populate legacy `polygons_mm` only when every region is a simple hole-free single ring
+        # so naive legacy consumers never mistake an anti-pad hole ring for solid copper.
+        "polygons_mm": single_ring_polys_mm if total_holes == 0 else [],
+        "island_count": total_islands,
+        "hole_count": total_holes,
+        "min_x_mm": min(r["min_x_mm"] for r in regions_mm),
+        "min_y_mm": min(r["min_y_mm"] for r in regions_mm),
+        "max_x_mm": max(r["max_x_mm"] for r in regions_mm),
+        "max_y_mm": max(r["max_y_mm"] for r in regions_mm),
     }
 
 
@@ -1028,6 +1517,8 @@ def _transform_pad_geometry(
     pad: dict[str, Any],
     net_name: str,
     fitted: bool = True,
+    fp_origin_x: float = 0.0,
+    fp_origin_y: float = 0.0,
 ) -> dict[str, Any] | None:
     """Compute world-space pad center, rotated dimensions, and AABB in mm.
 
@@ -1044,8 +1535,10 @@ def _transform_pad_geometry(
     if not isinstance(comp_x, (int, float)) or not isinstance(comp_y, (int, float)):
         return None
     comp_angle = float(comp_data.get("angle") or 0.0)
-    lx = float(pad.get("centerX") or 0.0)
-    ly = float(pad.get("centerY") or 0.0)
+    # Subtract the embedded footprint CANVAS origin before mirroring/rotating, matching
+    # `easyeda-viewer/src/core/render/pcb.ts` L1069 (`P(centerX, centerY, fxf)`).
+    lx = float(pad.get("centerX") or 0.0) - fp_origin_x
+    ly = float(pad.get("centerY") or 0.0) - fp_origin_y
 
     pad_layer = pad.get("layerId")
     pad_layer_int: int | None = None
@@ -1590,7 +2083,7 @@ def _resolve_footprint_info(
         info = footprint_data.get(cand)
         if info is not None:
             return info
-    return {"title": "", "meta": {}, "pads": []}
+    return {"title": "", "meta": {}, "pads": [], "origin_x": 0.0, "origin_y": 0.0}
 
 
 def _find_project_root_and_index(path: Path) -> tuple[Path, Path]:
@@ -1809,11 +2302,16 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
         elif dt == "FOOTPRINT":
             fp_active = resolve_v4_records(seg["records"])
             fp_meta = next((r["data"] for r in fp_active if r["type"] == "META" and isinstance(r["data"], dict)), {})
+            fp_canvas = next((r["data"] for r in fp_active if r["type"] == "CANVAS" and isinstance(r["data"], dict)), {})
+            raw_ox = fp_canvas.get("originX")
+            raw_oy = fp_canvas.get("originY")
             fp_pads = [r["data"] for r in fp_active if r["type"] == "PAD" and isinstance(r["data"], dict)]
             footprint_data[seg["uuid"]] = {
                 "title": str(fp_meta.get("title") or ""),
                 "meta": fp_meta,
                 "pads": fp_pads,
+                "origin_x": float(raw_ox) if _is_finite_num(raw_ox) else 0.0,
+                "origin_y": float(raw_oy) if _is_finite_num(raw_oy) else 0.0,
             }
         elif dt == "SYMBOL":
             symbol_segs[seg["uuid"]] = seg
@@ -1971,9 +2469,11 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
                         for k in range(len(arc_pts) - 1)
                     ]
                 bucket = tracks_by_net.setdefault(net_name, [])
-                for x1, y1, x2, y2, kind in raw_t:
+                track_id = str(rec["id"])
+                for seg_idx, (x1, y1, x2, y2, kind) in enumerate(raw_t):
                     bucket.append(
                         {
+                            "id": track_id if len(raw_t) == 1 else f"{track_id}#{seg_idx}",
                             "layer_id": lid,
                             "layer_type": ltype,
                             "x1_mm": round(x1 * MIL_TO_MM, 5),
@@ -2171,6 +2671,8 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
                     pad,
                     comp_pad_nets.get(pnum, ""),
                     fitted=fitted,
+                    fp_origin_x=float(fp_info.get("origin_x") or 0.0),
+                    fp_origin_y=float(fp_info.get("origin_y") or 0.0),
                 )
                 if pg is not None:
                     pad_geometries.append(pg)

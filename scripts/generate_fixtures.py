@@ -17,13 +17,13 @@ def _rec(outer: dict[str, Any], inner: Any) -> str:
     return f"{json.dumps(outer, ensure_ascii=False)}||{json.dumps(inner, ensure_ascii=False)}|"
 
 
-def _fp_two_pad_smd(uuid: str, title: str, pitch_mil: float = 40.0) -> list[str]:
+def _fp_two_pad_smd(uuid: str, title: str, pitch_mil: float = 40.0, pad_w: float = 20.0, pad_h: float = 20.0) -> list[str]:
     half = pitch_mil / 2.0
     return [
         _rec({"type": "DOCHEAD", "ticket": 1}, {"docType": "FOOTPRINT", "uuid": uuid, "client": "fg"}),
         _rec({"type": "META", "ticket": 1, "id": "META"}, {"title": title}),
-        _rec({"type": "PAD", "ticket": 1, "id": "p1"}, {"layerId": 1, "num": "1", "centerX": -half, "centerY": 0, "hole": None, "defaultPad": {"padType": "RECT", "width": 20, "height": 20}}),
-        _rec({"type": "PAD", "ticket": 2, "id": "p2"}, {"layerId": 1, "num": "2", "centerX": half, "centerY": 0, "hole": None, "defaultPad": {"padType": "RECT", "width": 20, "height": 20}}),
+        _rec({"type": "PAD", "ticket": 1, "id": "p1"}, {"layerId": 1, "num": "1", "centerX": -half, "centerY": 0, "hole": None, "defaultPad": {"padType": "RECT", "width": pad_w, "height": pad_h}}),
+        _rec({"type": "PAD", "ticket": 2, "id": "p2"}, {"layerId": 1, "num": "2", "centerX": half, "centerY": 0, "hole": None, "defaultPad": {"padType": "RECT", "width": pad_w, "height": pad_h}}),
     ]
 
 
@@ -263,7 +263,7 @@ def generate_all() -> None:
 
     # Fixture 3: 2026 fab gate traps (69.99 x 50 mm, double-sided, 0201, BGA <= 0.25mm pad & 0.40mm pitch)
     f3 = (
-        _fp_two_pad_smd("fp-0201", "R0201", pitch_mil=20.0)
+        _fp_two_pad_smd("fp-0201", "R0201", pitch_mil=20.0, pad_w=10.0, pad_h=10.0)
         + _fp_two_pad_smd("fp-0402", "R0402")
         + _fp_bga("fp-bga", "BGA-9-P0.40", pitch_mm=0.40, pad_mm=0.25)
         + _device("dev-r0201", "RC0201FR-0710KL", "C25744", "0201")
@@ -273,16 +273,18 @@ def generate_all() -> None:
         + _comp("c1", "R_TINY", "dev-r0201", "fp-0201", 1, {"1": "3V3", "2": "GND"}, x=400, y=600)
         + _comp("c2", "R_BOT", "dev-r0402", "fp-0402", 2, {"1": "3V3", "2": "GND"}, x=600, y=600)
         + _comp("c3", "U_BGA", "dev-bga", "fp-bga", 1, {"A1": "3V3", "A2": "GND"}, x=1000, y=600)
-        # Connect 3V3 via y=540 bus (avoiding GND pads) and drop GND vias into Inner1 (Layer 15) pour.
+        # Connect 3V3 via y=540 bus (avoiding GND pads with >= 5 mil clearance) and drop GND vias into Inner1 (Layer 15) pour.
         + [
-            _track("f3_3v3_u1", 1, 390, 600, 390, 540, 12, "3V3"),
-            _track("f3_3v3_bus", 1, 390, 540, 1000, 540, 12, "3V3"),
-            _track("f3_3v3_u2", 1, 1000, 540, 1000, 600, 12, "3V3"),
+            _track("f3_3v3_u1", 1, 390, 600, 390, 540, 8, "3V3"),
+            _track("f3_3v3_bus", 1, 390, 540, 1000, 540, 8, "3V3"),
+            _track("f3_3v3_u2", 1, 1000, 540, 1000, 600, 6, "3V3"),
             _via("f3_3v3_v1", 580, 540, "3V3"),
-            _track("f3_3v3_bot", 2, 580, 540, 580, 600, 12, "3V3"),
-            _via("f3_gnd_v1", 410, 600, "GND"),
+            _track("f3_3v3_bot", 2, 580, 540, 580, 600, 10, "3V3"),
+            _track("f3_gnd_s1", 1, 410, 600, 440, 600, 6, "GND"),
+            _via("f3_gnd_v1", 440, 600, "GND"),
             _via("f3_gnd_v2", 620, 600, "GND"),
-            _via("f3_gnd_v3", 1015.75, 600, "GND"),
+            _track("f3_gnd_s3", 1, 1015.75, 600, 1060, 600, 6, "GND"),
+            _via("f3_gnd_v3", 1060, 600, "GND"),
         ]
     )
     _write_project(FIXTURES / "fixture3_fab_gate_traps", "fab_traps", {"PCB1": f3}, {"b1": "TrapBoard"})
@@ -320,7 +322,9 @@ def generate_all() -> None:
             _track("f4_3v3_1", 1, 950, 480, 1230, 480, 16, "3V3_LDO"),
             _track("f4_3v3_2", 1, 1230, 480, 1230, 500, 16, "3V3_LDO"),
             _track("f4_3v3_3", 1, 1230, 500, 1230, 900, 16, "3V3_LDO"),
-            _track("f4_3v3_4", 1, 1230, 900, 930, 900, 16, "3V3_LDO"),
+            # Route around R2.2 (970, 900, GPIO_BTN) via y=800 to avoid shorting GPIO_BTN.
+            _track("f4_3v3_4", 1, 1230, 800, 930, 800, 16, "3V3_LDO"),
+            _track("f4_3v3_5", 1, 930, 800, 930, 900, 16, "3V3_LDO"),
             # GND: U1.3 (540,380) -> U2.1 (860,380) -> (860,320) -> (1270,320) -> C_OUT.2 (1270,500); R1.2 (470,900) -> C_HV.2 (470,1200)
             _track("f4_gnd_1", 1, 540, 380, 860, 380, 16, "GND"),
             _track("f4_gnd_2", 1, 860, 380, 860, 320, 16, "GND"),
@@ -407,8 +411,10 @@ def generate_all() -> None:
             # GND connected cleanly (12 mil)
             _track("f6_gnd_1", 1, 520, j1_cy_mil, 1320, j1_cy_mil, 12.0, "GND"),
             _track("f6_gnd_2", 1, 1320, j1_cy_mil, 1320, 600, 12.0, "GND"),
-            # SIG_BROKEN connects U1.1 (480, 600) to R1.1 (880, 600), leaving R2.1 (1280, 600) disconnected!
-            _track("f6_sig_1", 1, 480, 600, 880, 600, 10.0, "SIG_BROKEN"),
+            # SIG_BROKEN connects U1.1 (480, 600) to R1.1 (880, 600) via y=700 (avoiding U1.2 NET_FLOAT at 520, 600), leaving R2.1 disconnected!
+            _track("f6_sig_1a", 1, 480, 600, 480, 700, 10.0, "SIG_BROKEN"),
+            _track("f6_sig_1b", 1, 480, 700, 880, 700, 10.0, "SIG_BROKEN"),
+            _track("f6_sig_1c", 1, 880, 700, 880, 600, 10.0, "SIG_BROKEN"),
         ]
     )
     _write_project(

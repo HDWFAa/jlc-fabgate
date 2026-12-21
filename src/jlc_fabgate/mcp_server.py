@@ -77,9 +77,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "check_pcb_dfm",
         "description": (
-            "执行 PCB 物理级 DFM 几何与电气连通性 4 大确定性检查：板边安全距与器件越界（DFM-01）、板框闭合性（DFM-02）、"
-            "电源线宽 IPC-2221 载流温升（DFM-03）与未布线/悬空/断路核查（DFM-04）。"
-            "【边界警告】未覆盖跨网短路（同层异网铜距/走线重叠），投板前必须执行嘉立创 EDA 原生 DRC！"
+            "执行 PCB 物理级 DFM 几何与电气连通性 5 大确定性检查：板边安全距与器件越界（DFM-01）、板框闭合性（DFM-02）、"
+            "电源线宽 IPC-2221 载流温升（DFM-03）、未布线/悬空/断路核查（DFM-04，支持含弧与带洞实铜铺铜）与"
+            "同层异网短路及最小铜距检查（DFM-05，覆盖走线/焊盘/过孔）。"
+            "【边界警告】仍未覆盖铺铜边界对异网间距、阻焊桥与丝印压焊盘检查，投板前必须执行嘉立创 EDA 原生 DRC！"
             "注意：isError=false 仍可能对应业务层 _meta.exit_code=2（DFM FAIL 或待确认）。"
         ),
         "inputSchema": {
@@ -131,9 +132,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "audit_board",
         "description": (
-            "一键串联只读解析、2026 工艺门禁、PCB 物理级 DFM 检查、阻容安全护栏与 BOM 精算账本，"
+            "一键串联只读解析、2026 工艺门禁、PCB 物理级 DFM 检查（DFM-01–DFM-05）、阻容安全护栏与 BOM 精算账本，"
             "输出结构化 JSON（含 agent_actions 修复指令与不可信数据标识）或中文 Markdown 投板报告及源工程 SHA-256 零变动校验。"
-            "【边界警告】未覆盖跨网短路（同层异网铜距/走线重叠），投板前必须执行嘉立创 EDA 原生 DRC！"
+            "【边界警告】仍未覆盖铺铜边界对异网间距、阻焊桥与丝印压焊盘检查，投板前必须执行嘉立创 EDA 原生 DRC！"
             "注意：协议层 isError=false 仅表示工具正常返回，仍须检查业务层 exit_code（0=通过，2=待确认/DFM FAIL）。"
         ),
         "inputSchema": {
