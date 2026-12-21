@@ -6,8 +6,13 @@ import math
 import sqlite3
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 DEFAULT_CATALOG_PATH = Path(__file__).resolve().parents[2] / "data" / "catalog_snapshot.sqlite"
+
+FRESHNESS_FRESH = "fresh_<=6mo"
+FRESHNESS_STALE = "stale_or_unknown_crawl"
+FRESHNESS_UNKNOWN_CRAWL = "unknown_crawl_date"
 
 DIELECTRIC_RANK: dict[str, int] = {
     "C0G": 4,
@@ -20,11 +25,62 @@ DIELECTRIC_RANK: dict[str, int] = {
 }
 
 
+def _has_valid_http_url(raw: Any) -> bool:
+    if not isinstance(raw, str):
+        return False
+    url = raw.strip()
+    if not url or any(ch.isspace() for ch in url):
+        return False
+    parsed = urlparse(url)
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
 def is_part_verified(part: dict[str, Any] | None) -> bool:
-    """Return True only when a catalog entry has explicit CN verified evidence status."""
+    """Return True only when a catalog entry has CN verified status AND a valid http(s):// source_url."""
     if not part:
         return False
-    return str(part.get("cn_verified_status") or "").strip().lower() == "verified"
+    if str(part.get("cn_verified_status") or "").strip().lower() != "verified":
+        return False
+    return _has_valid_http_url(part.get("source_url"))
+
+
+def is_part_fresh_verified(part: dict[str, Any] | None) -> bool:
+    """Return True only when a part is CN verified with a valid URL AND freshness == 'fresh_<=6mo'."""
+    if not is_part_verified(part):
+        return False
+    return str(part.get("freshness") or "").strip() == FRESHNESS_FRESH  # type: ignore[union-attr]
+
+
+def freshness_rank(part: dict[str, Any] | None) -> int:
+    """Deterministic evidence ranking for candidate sorting (lower is better).
+
+    0 = verified + valid URL + fresh_<=6mo
+    1 = verified + valid URL + stale_or_unknown_crawl
+    2 = verified + valid URL + unknown_crawl_date / missing freshness
+    3 = unverified / pending_login / pending_source / untagged
+    """
+    if not is_part_verified(part):
+        return 3
+    fr = str(part.get("freshness") or "").strip()  # type: ignore[union-attr]
+    if fr == FRESHNESS_FRESH:
+        return 0
+    if fr == FRESHNESS_STALE:
+        return 1
+    return 2
+
+
+def describe_freshness_note(part: dict[str, Any] | None) -> str | None:
+    """Return an honest Chinese warning when a verified record has stale or missing crawl date."""
+    if not part:
+        return None
+    fr = str(part.get("freshness") or "").strip()
+    crawl = str(part.get("page_crawl_date") or "").strip()
+    if fr == FRESHNESS_STALE:
+        date_txt = f"抓取日 {crawl}" if crawl else "抓取日期未知/陈旧"
+        return f"来源页{date_txt}（freshness={FRESHNESS_STALE}，距今可能超 6 个月），下单前请在立创商城页二次确认库别与参数"
+    if fr == FRESHNESS_UNKNOWN_CRAWL:
+        return f"来源页缺少抓取日期（freshness={FRESHNESS_UNKNOWN_CRAWL}），下单前请在立创商城页二次确认库别与参数"
+    return None
 
 
 def _close_value(a: float | None, b: float | None) -> bool:
@@ -127,10 +183,11 @@ class OfflineCatalog:
                 cand["library"] = eff_lib
             matches.append(cand)
 
-        # Deterministic ranking: prefer verified evidence first, then tighter tolerance, higher voltage, lower LCSC.
+        # Deterministic ranking: prefer fresh_<=6mo verified first, then stale/unknown verified,
+        # then unverified; tie-break by tighter tolerance, higher voltage, lower LCSC.
         matches.sort(
             key=lambda c: (
-                0 if is_part_verified(c) else 1,
+                freshness_rank(c),
                 c.get("tolerance_pct") if c.get("tolerance_pct") is not None else 999.0,
                 -(c.get("voltage_v") or 0.0),
                 c["lcsc"],

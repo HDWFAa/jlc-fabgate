@@ -283,10 +283,10 @@ class CatalogSnapshotTest(unittest.TestCase):
                 self.assertEqual(tant["cap_type"], "TANTALUM")
                 self.assertEqual(cat.find_basic_rc_candidates(tant), [])
 
-            # v4.1 C.json verified CN library corrections & C9002 upgrade note
-            self.assertEqual(int(meta["part_count"]), 488)
+            # v4.2 Muse v2 domestic catalog expansion (488 -> 1,424, zero conflicts)
+            self.assertEqual(int(meta["part_count"]), 1424)
             self.assertEqual(int(meta["basic_count"]), 353)
-            self.assertEqual(int(meta["extended_count"]), 135)
+            self.assertEqual(int(meta["extended_count"]), 1071)
             self.assertEqual(cat.get_part("C82942")["library"], "extended")
             self.assertEqual(cat.get_part("C7171")["library"], "basic")
             self.assertEqual(cat.get_part("C7171")["mpn"], "TAJA106K016RNJ")
@@ -403,9 +403,12 @@ class CatalogSnapshotTest(unittest.TestCase):
     def test_p1_09_snapshot_preserves_evidence_columns(self):
         with OfflineCatalog() as cat:
             meta = cat.metadata()
-            self.assertEqual(int(meta["verified_count"]), 149)
+            self.assertEqual(int(meta["verified_count"]), 1211)
             self.assertEqual(int(meta["pending_login_count"]), 9)
             self.assertEqual(int(meta["pending_source_count"]), 2)
+            self.assertEqual(int(meta["fresh_verified_count"]), 499)
+            self.assertEqual(int(meta["stale_crawl_count"]), 485)
+            self.assertEqual(int(meta["unknown_crawl_count"]), 210)
             p_login = cat.get_part("C106258")
             self.assertEqual(p_login["cn_verified_status"], "pending_login")
             self.assertTrue(p_login["verified_date"])
@@ -415,6 +418,10 @@ class CatalogSnapshotTest(unittest.TestCase):
             p_ver = cat.get_part("C60490")
             self.assertEqual(p_ver["cn_verified_status"], "verified")
             self.assertTrue(str(p_ver["source_url"]).startswith("https://"))
+            p_fresh = cat.get_part("C5137636")
+            self.assertEqual(p_fresh["freshness"], "fresh_<=6mo")
+            self.assertEqual(p_fresh["page_crawl_date"], "2026-07-03")
+            self.assertEqual(p_fresh["dielectric"], "X7R")
 
 
 if __name__ == "__main__":

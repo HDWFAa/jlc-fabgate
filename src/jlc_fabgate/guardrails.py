@@ -14,7 +14,7 @@ import math
 import re
 from typing import Any
 
-from .catalog import is_part_verified
+from .catalog import describe_freshness_note, is_part_fresh_verified, is_part_verified
 from .validation import validate_order_config
 
 SENSITIVE_PIN_TOKENS = {
@@ -482,6 +482,8 @@ def check_safety_guardrails(
         parameter_matched_candidate: dict[str, Any] | None = None
         orig_is_overridden = bool(lcsc and lcsc in overrides)
         orig_verified = orig_is_overridden or (cat_entry is not None and is_part_verified(cat_entry))
+        orig_fresh_verified = orig_is_overridden or (cat_entry is not None and is_part_fresh_verified(cat_entry))
+        orig_freshness_note = None if orig_is_overridden else describe_freshness_note(cat_entry)
         cand_verified = False
 
         if library == "extended":
@@ -511,6 +513,8 @@ def check_safety_guardrails(
                     top = cands[0]
                     top_lcsc = str(top["lcsc"]).strip().upper()
                     cand_verified = is_part_verified(top)
+                    cand_fresh_verified = is_part_fresh_verified(top)
+                    cand_freshness_note = describe_freshness_note(top)
                     parameter_matched_candidate = {
                         "lcsc": top_lcsc,
                         "mpn": top["mpn"],
@@ -519,6 +523,10 @@ def check_safety_guardrails(
                         "cn_verified_status": top.get("cn_verified_status"),
                         "verified_date": top.get("verified_date"),
                         "source_url": top.get("source_url"),
+                        "freshness": top.get("freshness"),
+                        "page_crawl_date": top.get("page_crawl_date"),
+                        "fresh_verified": cand_fresh_verified,
+                        **({"freshness_note": cand_freshness_note} if cand_freshness_note else {}),
                     }
                     best_candidate = parameter_matched_candidate
                     if not cand_verified:
@@ -532,6 +540,19 @@ def check_safety_guardrails(
                                 "cn_verified_status": top.get("cn_verified_status"),
                                 "source_url": top.get("source_url"),
                             },
+                        )
+                    elif cand_freshness_note and state == "CANDIDATE":
+                        reasons.append(
+                            {
+                                "state": "INFO",
+                                "code": "FRESHNESS_CONFIRM_ON_SZLCSC",
+                                "message": f"候选料 {top_lcsc}：{cand_freshness_note}",
+                                "evidence": {
+                                    "lcsc": top_lcsc,
+                                    "freshness": top.get("freshness"),
+                                    "page_crawl_date": top.get("page_crawl_date"),
+                                },
+                            }
                         )
                 else:
                     # Check if a smaller-package Basic exists — explicitly block downsizing on HV rails or generally!
@@ -564,6 +585,19 @@ def check_safety_guardrails(
             elif not reasons:
                 state = "ALREADY_BASIC"
 
+        if orig_freshness_note and orig_verified and state == "CANDIDATE" and not orig_fresh_verified:
+            reasons.append(
+                {
+                    "state": "INFO",
+                    "code": "FRESHNESS_CONFIRM_ON_SZLCSC",
+                    "message": f"原扩展料 {lcsc}：{orig_freshness_note}",
+                    "evidence": {
+                        "lcsc": lcsc,
+                        "freshness": cat_entry.get("freshness") if cat_entry else None,
+                        "page_crawl_date": cat_entry.get("page_crawl_date") if cat_entry else None,
+                    },
+                }
+            )
         can_auto_recommend = (
             state == "CANDIDATE" and best_candidate is not None and orig_verified and cand_verified
         )
@@ -577,6 +611,9 @@ def check_safety_guardrails(
             "cn_verified_status": cat_entry.get("cn_verified_status") if cat_entry else None,
             "verified_date": cat_entry.get("verified_date") if cat_entry else None,
             "source_url": cat_entry.get("source_url") if cat_entry else None,
+            "freshness": cat_entry.get("freshness") if cat_entry else None,
+            "page_crawl_date": cat_entry.get("page_crawl_date") if cat_entry else None,
+            "fresh_verified": orig_fresh_verified,
             "pin_coverage_status": pin_coverage_status,
             "rail_voltage_v": max_rail_v,
             "rail_voltage_status": rail_voltage_status,
@@ -604,18 +641,31 @@ def check_safety_guardrails(
         cand_refs = [g["designator"] for g in group if g["state"] == "CANDIDATE"]
 
         if len(cand_refs) == len(group) and group[0].get("recommended_replacement"):
+            rep = group[0]["recommended_replacement"]
+            fresh_notes: list[str] = []
+            if group[0].get("freshness") in ("stale_or_unknown_crawl", "unknown_crawl_date"):
+                fresh_notes.append(f"原扩展料 {lcsc} 抓取状态={group[0].get('freshness')}")
+            if rep.get("freshness") in ("stale_or_unknown_crawl", "unknown_crawl_date"):
+                fresh_notes.append(f"候选料 {rep['lcsc']} 抓取状态={rep.get('freshness')}")
+            freshness_warning = (
+                f"提示：{'；'.join(fresh_notes)}，下单前请在立创商城页二次确认库别与参数"
+                if fresh_notes
+                else None
+            )
+            base_reason = (
+                f"全板 {len(refs)} 处位号（{', '.join(refs)}）均通过安全护栏且原/目标料证据已核实；"
+                "实际节省金额须由费用引擎按真实产线、券数 K 及替换前后整板料号重算"
+            )
             part_eliminations.append(
                 {
                     "lcsc": lcsc,
                     "designators": refs,
                     "status": "full_elimination_safe",
                     "saving_fen": None,
-                    "replacement": group[0]["recommended_replacement"],
+                    "replacement": rep,
                     "parameter_matched_candidate": group[0].get("parameter_matched_candidate"),
-                    "reason": (
-                        f"全板 {len(refs)} 处位号（{', '.join(refs)}）均通过安全护栏且原/目标料证据已核实；"
-                        "实际节省金额须由费用引擎按真实产线、券数 K 及替换前后整板料号重算"
-                    ),
+                    **({"freshness_warning": freshness_warning} if freshness_warning else {}),
+                    "reason": f"{base_reason}（{freshness_warning}）" if freshness_warning else base_reason,
                 }
             )
         elif blocked_refs:

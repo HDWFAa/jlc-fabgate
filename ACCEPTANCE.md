@@ -4,18 +4,18 @@
 >
 > - **软件版本**：`v1.1.0`（`src/jlc_fabgate/__init__.py`、`pyproject.toml`）
 > - **规则版本**：`2026-cn-v4.1`（`data/rules_2026_cn.json`，核验日 `2026-12-20`）
-> - **当前远端基线**：[`4005cf0`](https://github.com/HDWFAa/jlc-fabgate/commit/4005cf0)（已完成第 1–3 阶段整改与复审最终 6 项收口，本地基线提交准备就绪；独立全量单测 **`103/103`** 通过）
+> - **当前本地基线**：在远端 [`541feea`](https://github.com/HDWFAa/jlc-fabgate/commit/541feea) 基础上完成 **Muse v2 纯国内离线库扩充（`488 → 1,424` 颗，零冲突）与 2026 公开实单合入**；独立全量单测 **`106/106`** 通过。
 
 ## 五段加权量化目标（总权重 100%）
 
 > [!NOTE]
-> **独立单测统计口径**：G1（`28`）、G2（`24`）、G4（`28`）共用 `tests/test_fixtures_e2e.py`（`9` 项），因此**各门禁 `tests_run` 不可直接相加**；去重后的独立单测总数为 **`103`**（见 `run_acceptance.py` 的 `test_summary.unique_tests_total`）。
+> **独立单测统计口径**：G1（`28`）、G2（`24`）、G4（`28`）共用 `tests/test_fixtures_e2e.py`（`9` 项），因此**各门禁 `tests_run` 不可直接相加**；去重后的独立单测总数为 **`106`**（见 `run_acceptance.py` 的 `test_summary.unique_tests_total`）。
 
 | 编号与目标 | 权重 | 量化验收断言（独立模块机检） | 验证入口 | 当前状态（`run_acceptance.py`） |
 | --- | --- | --- | --- | --- |
 | **G1：`.eprj3` 真实工程只读解析** | **20%** | 解析 ≥ 3 块真实 `.eprj3` 工程（通过环境变量注入本地路径复核 `NE555 呼吸灯 (CLI)`、`prompt-badge-4layer`、`RA6E2-eprj3` `PCB1`），**三板统一尺寸误差 ≤ `0.03 mm`**，逐板校验 `project_name`/`pcb_title`/`pcb_file`/有效铜层身份、空 `Footprint` 属性回退 `DEVICE.attributes.Footprint`、坏行精确定位与源工程 SHA-256 零变动 | `python -B -X utf8 -m unittest tests/test_parser.py tests/test_fixtures_e2e.py -v`（**`28/28`**） | **`pass`（三板全接入）/ `partial`（缺省路径）**（三板均 `readonly_sha256_verified = true`、`identity_ok = true`；`--simulate-missing-board` 如实报 `partial`） |
 | **G2：2026 国内站工艺与免费打样券门禁** | **20%** | 落实 `2026-cn-v4.1`：单/四/六层仅绿油、单面板禁沉金免费、**2026-08 取消喷锡券并由 OSP 替代**、**`allowed_free_surface_finish` 白名单拦截**（未知值如 `OSPP` 标 `SURFACE_FINISH_UNKNOWN` 退出码 `2`；已知不支持值如 `IMMERSION_SILVER` 拒券）、6 层沉金免晒图与 1–4 层沉金免考试提示、`9.99/10/69.99/70/100/100.01 mm` 边界、10 层+ `<3.5 mil` `+30%`、超 60 cm / `<15 mm` / 飞针 ≥8000 / 锣槽 / 潮敏等经济型踢出与隐性加价 | `python -B -X utf8 -m unittest tests/test_fab_gates.py tests/test_fixtures_e2e.py -v`（**`24/24`**） | **`partial`**（机检通过；尚未在线核验官网现行免费券/SMT 最新政策条款与图片表规则） |
-| **G3：488 料国内校准离线库核价与实单对账** | **20%** | 内置 `488` 颗料离线 SQLite 快照（`353` 基础 / `135` 扩展，`151,552 B` / `148.0 KB < 500 KB`，**`catalog_seed_cn.json` 锁定 LF 行尾**，`.gitattributes` 防 CRLF 漂移，`source_sha256 = 52f47f924b5fc8ca8a2170bd6afa9aef3f5c83abd1dc4f4afded64afa85eb5d8`）；`run_acceptance.py` 以 `file:...?mode=ro` 只读打开、缺库直接 fail、逐条比对 `parts` 表零差异，并累计统计全部 500 批 `total_hits = 5000 / 5000`；23 组替换对零降级 + 176,850 组整数分算术全通过 + 双面标准型起步 ¥400 + 差价费预警与非负校验 | `python -B -X utf8 -m unittest tests/test_cost.py tests/test_catalog_swaps.py -v`（**`23/23`**）及 `python -B -X utf8 scripts/build_catalog_snapshot.py --check` | **`partial`**（机检通过；官网登录态实单报价截图含差价费明细、9 颗 `pending_login` 与 2 颗 `pending_source` `C6637747`/`C82868` 待人工核验；10 料逐条查询本次三板模式中位数 `0.303 ms` / P95 `0.532 ms` / 最大 `1.19 ms`（`499/500 < 1 ms`），高负载下 P95 波动可达 **`1.8–3.9 ms`**，**不承诺稳定 P95 `< 1 ms`**） |
+| **G3：1,424 料国内校准离线库核价与实单对账** | **20%** | 内置 `1,424` 颗料离线 SQLite 快照（`353` 基础 / `1,071` 扩展，`417,792 B` / `408.0 KB < 500 KB`，URL 追踪参数已规范化去参；**`catalog_seed_cn.json` 锁定 LF 行尾**，`source_sha256 = 48b8fceda3bcfe07325e6280b042a3c94081987233a4974d07c0292f31be61b3`）；`freshness` 分层：`verified = 1,211`（`fresh_<=6mo = 499` / `stale_or_unknown_crawl = 485` / `unknown_crawl_date = 210` / `freshness_untagged = 230` 含旧未标注 `202`、待核实 `11` 及未补抓取日期旧 verified `17`），`pending_login = 9` 与 `pending_source = 2`（`C6637747`/`C82868`）及 `C60490` 原状态严守不覆盖；`run_acceptance.py` 以 `file:...?mode=ro` 只读校验全表零差异并累计 500 批 `total_hits = 5000 / 5000`；23 组替换对零降级 + 176,850 组整数分算术全通过 + 合入 2026 官方 `wiki.lckfb.com` 公开实单参考（`lckfb-tspi3-20260209-1170`、`lckfb-fdb-1000`） | `python -B -X utf8 -m unittest tests/test_cost.py tests/test_catalog_swaps.py -v`（**`26/26`**）及 `python -B -X utf8 scripts/build_catalog_snapshot.py --check` | **`partial`**（机检通过；仍缺本人登录 `jlc-smt.com` 同板经济型 vs 标准型对照截图含差价费明细、9 颗 `pending_login` 与 2 颗 `pending_source` 核验；`stale_or_unknown_crawl`/`unknown_crawl_date` 自动推荐排在 `fresh_<=6mo` 之后并附二次确认提示；10 料逐条查询本次三板模式中位数 `0.574 ms` / P95 `1.058 ms` / 最大 `3.942 ms`（`463/500 < 1 ms`），**不承诺稳定 P95 `< 1 ms`**） |
 | **G4：PCB 物理级 DFM 几何门禁** | **20%** | `check_pcb_dfm` 校验板边安全距（0.30/0.50 mm 与越界；圆形 `circle`、矩形 `rect`、跑道形 `oval`（含 `OVAL` 与宽≠高 `ELLIPSE`，对齐 EasyEDA Pro 渲染语义）均采用 `exact` 解析几何距离计算，仅未知异形焊盘回退 `rotated_rect_bbox_conservative` 外包保守近似；底层统一 `R(θ)·M_y` 且隔离钻孔偏移；DNP 物理焊盘计入 DFM-01/DFM-04）、板框闭合性（0.05 mm 容差）、IPC-2221 电源载流温升（外层 `1 oz` / 内层 `0.5 oz`，`POWER_TRACE_OVERCURRENT` 分别输出最低载流段与最窄线宽段坐标）、按层 Union-Find 连通性（`GEOM_TOUCH_TOL_MM = 0.001 mm`；拒绝嵌套、扁平 `M…Z M…Z` 多子路径及含曲线铺铜 `poured_fill_has_curves` 报 `POUR_GEOMETRY_UNKNOWN` 退出码 `2`）；JSON/Markdown/MCP/SKILL 全部显式声明 `uncovered_checks: ["cross_net_short_circuit"]` 与 `requires_native_drc: true` | `python -B -X utf8 -m unittest tests/test_dfm.py tests/test_fixtures_e2e.py -v`（**`28/28`**） | **`partial`（三种验收模式均退出码 `0`）**（`prompt-badge-4layer`/`RA6E2` 仅触发 `POUR_GEOMETRY_UNKNOWN`，标为 `fail_closed_known_pour_limit` 并写入 `missing_evidence`；出现任何其他 `DFM FAIL` 或 `NE555` 任意 `FAIL` 仍严格判 `fail`/退出码 `1`；跨网短路未纳入检查范围） |
 | **G5：安全护栏、CLI/MCP 鲁棒性与 AI 生态闭环** | **20%** | 阻容安全护栏精确归因（TI `LM1117` SNOS412Q `0.3–22 Ω` vs `AMS1117` `22 µF solid tantalum`；ST `CD00221665` 晶振公式；Type-C `CC1/CC2` 二手引用说明）；CLI 与 MCP 共用 `validation.py` 严格校验（`pcb_quantity` 拒 null/浮点/布尔、`surface_finish=1`/`rail_currents_a=1`/`std_diff_fee_fen=-100`、`rail_voltages` 与 `rail_currents_a` 统一拒 `null` 退出码 `3` 或 `isError=true`），MCP 非对象 JSON 返回 `-32600` 不崩溃，显式区分 `isError` 与 `_meta.exit_code`；`agent_actions` 使用稳定动作 ID、结构化字段与独立 `untrusted_data`，防换行/Markdown 标题注入并无双重转义 | `python -B -X utf8 -m unittest tests/test_guardrails.py tests/test_mcp.py -v`（**`18/18`**） | **`partial`**（机检通过；150 秒 1080p 演示视频、AI 客户端连续修板录屏与立创开源平台提交待人工补录） |
 
@@ -23,13 +23,13 @@
 > **检查边界、退出码与 `partial` 输出说明**
 > - **跨网短路未纳入检查边界**：`DFM-01`–`DFM-04` **未覆盖同层异网铜距/走线重叠（跨网短路）**。运行时 JSON 已返回 `uncovered_checks: ["cross_net_short_circuit"]` 与 `requires_native_drc: true`；即使退出码为 `0` 也**不能**替代嘉立创 EDA 原生 DRC 与人工复核。
 > - **CLI / MCP 一致性口径与退出码语义**：仅在**相同 `.eprj3` 工程参数（`project` + `--board` + `--order` + `--override`）及显式 JSON 输出（`--format json` / `format="json"`）**下保证 1-to-1 结构化一致；`bom-cost --counts` 与 `--bom` 为仅 CLI 独有的 v0.1.0 离线纯算术模式（不走工程准入与 DFM 分支）。退出码：`0`=确定性通过（允许 DFM WARN / P3 提示）、`2`=存在待确认/未知项或 DFM `FAIL` 阻断、`3`=输入路径/参数/`order_config` 错误或源码行损坏。MCP 协议层 `isError=false` 仍可能对应业务层 `_meta.exit_code=2`。
-> - **性能披露**：Windows 不同负载下，预热 10 批后 500 批 10 料逐条查询 P95 实测可达 **`0.5–3.9 ms`**（本次收口实测：默认模式中位数 `0.55 ms` / P95 `0.975 ms` / 最大 `1.547 ms`；模拟缺板中位数 `0.295 ms` / P95 `0.566 ms` / 最大 `0.738 ms`；三板全接入中位数 `0.303 ms` / P95 `0.532 ms` / 最大 `1.19 ms`；高负载下曾达 `1.8–3.9 ms`），如实披露，**不承诺稳定 P95 `< 1 ms`**。
+> - **性能披露**：Windows 不同负载下，预热 10 批后 500 批 10 料逐条查询 P95 实测可达 **`0.5–3.9 ms`**（Muse v2 1,424 料复测：默认模式中位数 `0.316 ms` / P95 `0.589 ms` / 最大 `11.611 ms`；模拟缺板中位数 `0.296 ms` / P95 `0.499 ms` / 最大 `0.906 ms`；三板全接入中位数 `0.574 ms` / P95 `1.058 ms` / 最大 `3.942 ms`；均 `5000/5000` 命中），如实披露，**不承诺稳定 P95 `< 1 ms`**。
 
 > [!NOTE]
 > **已保留的严格解析/硬化改动与三板验收口径**：
 > - 工作区已保留全部硬化改动并完成最终 6 项收口（含 `P1-NEW-01` `std_diff_fee_*` 非负与 `rail_*` 对称校验、`P2-NEW-01` `POWER_TRACE_OVERCURRENT` 双坐标、`P2-NEW-02` 宽≠高 `ELLIPSE` 映射跑道形 `oval`、`P2-NEW-03` `bom_cost.summary` 非经济型/待确认分支清理、`P2-NEW-04` 文档与示例快照同步，以及 `run_acceptance.py` `G4` 区分已知曲线铺铜 fail-closed 与真阻断），合计 **`103/103`** 独立单测通过。
 > - `parser.py` / `dfm.py` 的 fail-closed 行为**未作任何放宽**：`prompt-badge-4layer`（`5V`/`GND`）与 `RA6E2`（`+5V`/`3V3`/`GND`）仍返回 `DFM FAIL (POUR_GEOMETRY_UNKNOWN)` 与 CLI 退出码 `2`。
-> - `scripts/run_acceptance.py` 三种模式（默认 / `--simulate-missing-board` / 三板全接入）均返回退出码 `0`、`all_automated_checks_passed = true`、`full_acceptance_status = "partial"`；三板全接入模式中 `G1 = pass`、`G2/G3/G4/G5 = partial`（`G4` 明确列出 `prompt-badge-4layer, RA6E2-eprj3` 的曲线铺铜 `POUR_GEOMETRY_UNKNOWN` 与未覆盖跨网短路 `cross_net_short_circuit`）。只要任一板卡出现非 `POUR_GEOMETRY_UNKNOWN` 的 `DFM FAIL`（或 `NE555` 出现任何 `FAIL`），仍严格判 `dfm_failed`、`G4 = fail`、退出码 `1`。
+> - `scripts/run_acceptance.py` 三种模式（默认 / `--simulate-missing-board` / 三板全接入）均返回退出码 `0`、`all_automated_checks_passed = true`、`full_acceptance_status = "partial"`；三板全接入模式中 `G1 = pass`、`G2/G3/G4/G5 = partial`（`G4` 明确列出 `prompt-badge-4layer, RA6E2-eprj3` 的曲线铺铜 `POUR_GEOMETRY_UNKNOWN` 与未覆盖跨网短路 `cross_net_short_circuit`）。合计 **`106/106`** 独立单测通过。
 
 ## 三块真实 `.eprj3` 工程本地只读复测汇总（统一误差门槛 `≤ 0.03 mm`）
 
@@ -45,7 +45,8 @@
 | --- | --- | --- |
 | v3.0 / v4.0–v4.1 基线（Stage 0–12）及 Codex 审计（`af89f79`、`4f1f2e7`） | **已完成** | 规则 `2026-cn-v4.1`、488 料国内站校准快照、铺铜几何容差 `GEOM_TOUCH_TOL_MM = 0.001 mm`、扁平多子路径拒绝、双面起步 ¥400、表面处理白名单 |
 | **3 阶段整改 — 第 1–2 阶段**（解析器/DFM/规则/计费/护栏/离线库，`4005cf0`） | **已完成** | 对照 `easyeda-viewer` 修复底层镜像 `R(θ)·M_y` 并移除误叠加钻孔偏移（`prompt-badge-4layer` 最小板边 `1.165 → 0.965 mm`、`RA6E2` 断路 `8 → 0`）；DNP 物理铜焊盘计入 DFM-01/DFM-04；空 `ATTR Footprint` 回退 `DEVICE.attributes.Footprint`（`RA6E2` 悬空 `26 → 0`） |
-| **3 阶段整改 — 第 3/3 阶段及最终收口（本次本地基线提交）** | **已完成（人工/边界项维持 `partial`；三板 `G4` 维持 fail-closed）** | **P1-06/P1-NEW-01**：共享 `validation.py` 严格校验 `order_config`（拒绝 `surface_finish=1`/`rail_currents_a=1`/`pcb_quantity=null|5.9|true`、`std_diff_fee_*` 禁止负数、`rail_voltages` 与 `rail_currents_a` 统一拒绝 `null`），`cost.py` 增加防御性非负检查，CLI 统一退出码 `3`，MCP 非对象 JSON 返回 `-32600`。**P1-07**：`agent_actions` 确定性哈希 `action_id`、结构化字段与独立 `untrusted_data`，防 Markdown 注入无双重转义。**P2-03**：`dfm`/`audit` JSON/Markdown/MCP/`SKILL.md` 声明 `cross_net_short_circuit` 与 `requires_native_drc: true`。**P2-04/G4 收口**：`run_acceptance.py` 统一尺寸误差 `0.03 mm`、校验 `selected_board`、去重 `unique_tests_total`（`103`），并在三板全接入中区分 `fail_closed_known_pour_limit` 与真 `dfm_failed`（`G4` 维持 `partial`）。**P2-05**：`.gitattributes` 锁定 LF、`catalog_seed_cn.json` 规范为 LF（`52f47f924b5f...`）、`mode=ro` 只读校验全表与 500 批 `5000/5000` 命中。**P2-NEW-01–04**：修复 `POWER_TRACE_OVERCURRENT` 双坐标、宽≠高 `ELLIPSE` 映射跑道形 `oval`、非经济型/待确认分支清理 `bom_cost.summary` 误导字段、同步全部文档与示例快照 |
+| **3 阶段整改 — 第 3/3 阶段及最终收口（`541feea`）** | **已完成（人工/边界项维持 `partial`）** | 完成 `P1-06`/`P1-NEW-01`/`P1-07`/`P2-03`–`P2-05`/`P2-NEW-01`–`04` 全部整改与 G4 已知曲线铺铜 fail-closed 分类（`103/103`） |
+| **Muse v2 国内库扩充与 2026 公开实单合入（本次提交）** | **已完成（G3 维持 `partial`）** | 零冲突合入 `catalog_1000.json` 纯国内 `szlcsc.com` 1,197 条记录（`488 → 1,424`：`353` 基础 / `1,071` 扩展，净增 `936` 颗，补齐 `126` 颗旧料来源），新增 `freshness` / `page_crawl_date` 三档分层列与规范化去参 URL（快照 `408.0 KB < 500 KB`，`source_sha256 = 48b8fceda3bc...`）；确定性解析 204 颗新电阻（`204` 阻值 / `199` 功率）与 178 颗新电容（`178` 容值 / `159` 介质 / `178` 化学类型）；合入 2026 官方 `wiki.lckfb.com` 公开实单参考（`lckfb-tspi3-20260209-1170`、`lckfb-fdb-1000`）；`NE555` 已核验料从 `3/10` 升至 `8/10`（护栏 `needs_review` 从 `3 → 1`）；独立单测升至 **`106/106`** |
 | **P0 待人工补录**：国内站实单对照报价截图（闭环 G3） | **待人工补录（`partial`）** | 需登录嘉立创国内站，截取单面 20–40 种物料、扩展 >65%、`qty=5` 的经济型 vs 标准型明细（重点含**差价费**），回填 `fixtures/real_order_reconciliation.example.json` |
 | **P1 待人工补录**：官网图片表规则 + 9 颗 `pending_login` + 2 颗 `pending_source` 复核 | **待人工补录（`partial`）** | 核对 `server_guide_30669/53841` 图片表；登录 `jlc-smt.com` 复核 9 颗 `pending_login`（`C106258`、`C135339`、`C20353637`、`C20617584`、`C25111`、`C25776`、`C32713270`、`C412944`、`C882568`），补录 `C6637747`/`C82868` 官方 `szlcsc.com` URL |
 | **P2 待人工提交/补录**：立创开源平台投稿 + 150 秒演示视频（闭环 G5） | **待人工补录（`partial`）** | 投稿 `oshwhub.com/activities/ai-hardware-tool-ecosystem` 并录屏回填 `README.md` |
@@ -56,7 +57,7 @@
 # 1. 只读校验已提交快照与种子 LF SHA-256 及逐条记录一致（不修改文件）
 python -B -X utf8 scripts/build_catalog_snapshot.py --check
 
-# 2. 全量独立单元测试（103 项）
+# 2. 全量独立单元测试（106 项）
 $env:PYTHONDONTWRITEBYTECODE = "1"
 python -B -X utf8 -m unittest discover -s tests -v
 

@@ -150,6 +150,7 @@ def _catalog_stats_and_benchmark(
         row = conn.execute(
             "SELECT part_count, basic_count, extended_count, built_at, source_sha256 FROM catalog_meta LIMIT 1"
         ).fetchone()
+        meta_kv = {str(k): str(v) for k, v in conn.execute("SELECT key, value FROM metadata").fetchall()}
     finally:
         conn.close()
 
@@ -159,6 +160,12 @@ def _catalog_stats_and_benchmark(
         "part_count": int(row[0]) if row else 0,
         "basic_count": int(row[1]) if row else 0,
         "extended_count": int(row[2]) if row else 0,
+        "verified_count": int(meta_kv.get("verified_count", 0)),
+        "legacy_untagged_count": int(meta_kv.get("legacy_untagged_count", 0)),
+        "fresh_verified_count": int(meta_kv.get("fresh_verified_count", 0)),
+        "stale_crawl_count": int(meta_kv.get("stale_crawl_count", 0)),
+        "unknown_crawl_count": int(meta_kv.get("unknown_crawl_count", 0)),
+        "freshness_untagged_count": int(meta_kv.get("freshness_untagged_count", 0)),
         "built_at": str(row[3]) if row else "",
         "source_sha256": str(row[4]) if row else "",
         "expected_seed_lf_sha256": seed_sha256,
@@ -477,7 +484,7 @@ def main(argv: list[str] | None = None) -> int:
         g3_tests["passed"]
         and cat["db_exists"] is True
         and cat["integrity_check"] == "ok"
-        and cat["part_count"] >= 488
+        and cat["part_count"] >= 1424
         and cat["part_count"] == cat["seed_part_count"]
         and cat["seed_sha256_matches"] is True
         and cat["db_seed_exact_match"] is True
@@ -494,6 +501,11 @@ def main(argv: list[str] | None = None) -> int:
         g3_missing.append(f"{cat['pending_login_count']} 颗料号标记为 pending_login，待登录 jlc-smt.com 复核")
     if cat["pending_source_count"] > 0:
         g3_missing.append(f"{cat['pending_source_count']} 颗料号缺少 source_url（{', '.join(cat['pending_source_parts'])}），待补录来源")
+    if cat.get("stale_crawl_count", 0) > 0 or cat.get("unknown_crawl_count", 0) > 0:
+        g3_missing.append(
+            f"Muse v2 分层披露：fresh_<=6mo 已核验 {cat.get('fresh_verified_count', 0)} 颗；"
+            f"stale_or_unknown_crawl {cat.get('stale_crawl_count', 0)} 颗与 unknown_crawl_date {cat.get('unknown_crawl_count', 0)} 颗建议下单前在立创页二次确认"
+        )
     bench = cat["lookup_10_parts_bench"]
     if bench["p95_ms"] is not None and bench["p95_ms"] >= 1.0:
         g3_missing.append(

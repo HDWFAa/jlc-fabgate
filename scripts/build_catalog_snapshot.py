@@ -43,6 +43,8 @@ PART_COLUMNS = (
     "cn_verified_status",
     "verified_date",
     "source_url",
+    "freshness",
+    "page_crawl_date",
 )
 
 
@@ -83,6 +85,8 @@ def normalize_seed_part(p: dict[str, Any]) -> tuple[Any, ...]:
         _norm_optional_text(p.get("cn_verified_status")),
         _norm_optional_text(verified_date),
         _norm_optional_text(p.get("source_url")),
+        _norm_optional_text(p.get("freshness")),
+        _norm_optional_text(p.get("page_crawl_date")),
     )
 
 
@@ -127,7 +131,9 @@ def create_schema(conn: sqlite3.Connection) -> None:
             description TEXT,
             cn_verified_status TEXT,
             verified_date TEXT,
-            source_url TEXT
+            source_url TEXT,
+            freshness TEXT,
+            page_crawl_date TEXT
         );
 
         CREATE INDEX idx_parts_match ON parts (category, package, library);
@@ -172,6 +178,31 @@ def _status_counts(parts: list[dict[str, Any]]) -> dict[str, str]:
     }
 
 
+def _freshness_counts(parts: list[dict[str, Any]]) -> dict[str, str]:
+    fresh_verified = 0
+    stale_crawl = 0
+    unknown_crawl = 0
+    freshness_untagged = 0
+    for p in parts:
+        st = (_norm_optional_text(p.get("cn_verified_status")) or "").lower()
+        fr = _norm_optional_text(p.get("freshness"))
+        if fr == "fresh_<=6mo":
+            if st == "verified":
+                fresh_verified += 1
+        elif fr == "stale_or_unknown_crawl":
+            stale_crawl += 1
+        elif fr == "unknown_crawl_date":
+            unknown_crawl += 1
+        else:
+            freshness_untagged += 1
+    return {
+        "fresh_verified_count": str(fresh_verified),
+        "stale_crawl_count": str(stale_crawl),
+        "unknown_crawl_count": str(unknown_crawl),
+        "freshness_untagged_count": str(freshness_untagged),
+    }
+
+
 def build_from_seed(seed_path: Path, out_path: Path, built_at: str | None = None) -> dict[str, str]:
     lf_bytes, _ = read_seed_normalized_lf(seed_path)
     source_sha256 = hashlib.sha256(lf_bytes).hexdigest()
@@ -209,6 +240,7 @@ def build_from_seed(seed_path: Path, out_path: Path, built_at: str | None = None
                 "basic_count": str(sum(1 for p in parts if str(p["library"]).lower() == "basic")),
                 "extended_count": str(sum(1 for p in parts if str(p["library"]).lower() == "extended")),
                 **_status_counts(parts),
+                **_freshness_counts(parts),
                 "disclaimer": str(seed.get("disclaimer", "")),
             }
             conn.executemany("INSERT INTO metadata (key, value) VALUES (?, ?)", list(meta.items()))
@@ -303,6 +335,10 @@ def verify_snapshot_matches_seed(
                 errors.append(f"part_count 不匹配：db={db_part_count} vs seed={len(expected_by_lcsc)}")
             if db_basic != expected_basic or db_ext != expected_ext:
                 errors.append(f"basic/extended 计数不匹配：db=({db_basic},{db_ext}) vs seed=({expected_basic},{expected_ext})")
+            expected_fresh = _freshness_counts(seed_parts)
+            for fkey, fval in expected_fresh.items():
+                if meta_rows.get(fkey) != fval:
+                    errors.append(f"metadata.{fkey} 不匹配：meta={meta_rows.get(fkey)} vs seed={fval}")
 
         col_sql = ", ".join(PART_COLUMNS)
         db_rows = conn.execute(f"SELECT {col_sql} FROM parts").fetchall()

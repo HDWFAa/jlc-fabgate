@@ -581,9 +581,11 @@ def _reconcile_guardrails_with_cost(guardrails: dict[str, Any], bom_cost: dict[s
         elif bs.get("eco_subtotal_fen") is None:
             pe["cost_reconciliation_note"] = "BOM 存在未知料号或未知券数 K，不可计价（None）"
         elif pe.get("status") == "full_elimination_safe" and pe["saving_fen"] is not None:
+            fresh_warn = pe.get("freshness_warning")
             pe["reason"] = (
                 f"全板 {len(pe['designators'])} 处位号（{', '.join(pe['designators'])}）均通过安全护栏且已核实；"
                 f"按当前产线与券数 K 精算可省 {money(pe['saving_fen'])}"
+                + (f"（{fresh_warn}）" if fresh_warn else "")
             )
     guardrails["summary"]["total_verified_saving_fen"] = bs.get("total_safe_saving_fen")
     guardrails["summary"]["savings_reconciled_by_cost_engine"] = True

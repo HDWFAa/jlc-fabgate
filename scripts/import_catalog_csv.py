@@ -40,6 +40,7 @@ from build_catalog_snapshot import (
     DEFAULT_OUT,
     DEFAULT_SEED,
     PART_COLUMNS,
+    _freshness_counts,
     _status_counts,
     _verify_sqlite_integrity_and_count,
     create_schema,
@@ -560,6 +561,7 @@ def write_sqlite_snapshot(
                 "basic_count": str(sum(1 for p in parts if str(p["library"]).lower() == "basic")),
                 "extended_count": str(sum(1 for p in parts if str(p["library"]).lower() == "extended")),
                 **_status_counts(parts),
+                **_freshness_counts(parts),
                 "disclaimer": disclaimer,
             }
             conn.executemany("INSERT INTO metadata (key, value) VALUES (?, ?)", list(meta.items()))

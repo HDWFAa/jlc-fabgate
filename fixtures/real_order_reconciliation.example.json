@@ -27,5 +27,66 @@
     "coupon_discount_fen": null,
     "pcb_fee_fen": null,
     "total_fen": 95464
-  }
+  },
+  "reconciliation_gap_note": "仍缺本人登录 jlc-smt.com 截取的同板经济型 vs 标准型对照截图（含差价费明细），G3 维持 partial。",
+  "public_reference_orders": [
+    {
+      "order_id": "lckfb-tspi3-20260209-1170",
+      "date": "2026-02-09",
+      "evidence_level": "public_case",
+      "source_platform": "立创开发板技术文档中心 wiki.lckfb.com",
+      "source_url": "https://wiki.lckfb.com/zh-hans/tspi-3-rk3576/cost-explanation/bom-20260209.html",
+      "project_name": "立创·泰山派3M RK3576（2026-02-09 批次，备 1200 套 / 可售 1170 套）",
+      "qty": 1170,
+      "smt_type": "standard_double_sided_reference",
+      "breakdown_fen": {
+        "pcb_fee_fen": 1864611,
+        "engineering_fee_fen": 30000,
+        "stencil_fee_fen": 10000,
+        "feeder_fee_fen": 80000,
+        "solder_joint_fee_fen": 2410551,
+        "components_fee_fen": null,
+        "diff_fee_fen": null,
+        "smt_processing_total_fen": 3826671
+      },
+      "extra_items_from_note_fen": {
+        "pcb_engineering_fee_fen": 100000,
+        "tht_solder_joint_fee_fen": 409500,
+        "test_fixture_fee_fen": 100000,
+        "xray_fee_fen": 234000
+      },
+      "note": "官方公开拆解（标准工艺无特殊通道）；双面标准型 SMT 起步费验证为工程费 ¥300.00 + 钢网费 ¥100.00 = ¥400.00、换料费 ¥800.00、测试架/治具 ¥1,000.00、X-RAY ¥2,340.00；无经济型同板对照及差价费明细，不用于闭环 G3。"
+    },
+    {
+      "order_id": "lckfb-fdb-1000",
+      "date": "2025-12-25后（页面未标注发布日期，文内以25年12月25日价格为据）",
+      "evidence_level": "public_case",
+      "source_platform": "立创开发板技术文档中心 wiki.lckfb.com",
+      "source_url": "https://wiki.lckfb.com/zh-hans/fdb/cost.html",
+      "project_name": "立创·天空星筑基学习板（1000 套批量）",
+      "qty": 1000,
+      "smt_type": "unknown",
+      "breakdown_fen": {
+        "pcb_fee_fen": 955454,
+        "engineering_fee_fen": 5000,
+        "stencil_fee_fen": 5000,
+        "feeder_fee_fen": null,
+        "solder_joint_fee_fen": 708000,
+        "components_fee_fen": 7677556,
+        "coupon_discount_fen": -61984,
+        "diff_fee_fen": null,
+        "total_fen": null
+      },
+      "extra_items_from_note_fen": {
+        "smt_combined_eng_feeder_packaging_fen": 101398,
+        "tht_solder_joint_fee_fen": 2869755,
+        "xray_fee_fen": 150000,
+        "baking_clean_fee_fen": 109600,
+        "dfm_fee_fen": 300,
+        "smt_processing_excl_parts_fen": 3946053,
+        "smt_total_with_mall_parts_fen": 11623609
+      },
+      "note": "官方公开批量拆解；engineering_fee_fen 为 PCB 工程费 ¥50.00，SMT 工程/换料/包装合并 ¥1,013.98 无法拆分故 feeder_fee_fen 留空；私有库物料 ¥56,572.79 未计入 components_fee_fen；PCB 总计 ¥9,554.54 含减免 -¥619.84；缺经济型 vs 标准型同板对照与差价费明细，不用于闭环 G3。"
+    }
+  ]
 }

@@ -210,6 +210,24 @@ class BomLedgerBehaviorTest(unittest.TestCase):
             + bd["solder_joint_fee_fen"] + bd["other_fee_fen"] + bd["diff_fee_fen"],
             bd["total_fen"],
         )
+        # 2026 public official wiki.lckfb.com reference orders included in integer fen without closing G3
+        pub_orders = {o["order_id"]: o for o in sample["public_reference_orders"]}
+        self.assertIn("lckfb-tspi3-20260209-1170", pub_orders)
+        self.assertIn("lckfb-fdb-1000", pub_orders)
+        tspi = pub_orders["lckfb-tspi3-20260209-1170"]
+        self.assertEqual(tspi["date"], "2026-02-09")
+        self.assertEqual(tspi["evidence_level"], "public_case")
+        self.assertEqual(tspi["breakdown_fen"]["engineering_fee_fen"], 30000)
+        self.assertEqual(tspi["breakdown_fen"]["stencil_fee_fen"], 10000)
+        self.assertEqual(tspi["breakdown_fen"]["feeder_fee_fen"], 80000)
+        self.assertEqual(tspi["extra_items_from_note_fen"]["test_fixture_fee_fen"], 100000)
+        self.assertEqual(tspi["extra_items_from_note_fen"]["xray_fee_fen"], 234000)
+        self.assertIsNone(tspi["breakdown_fen"]["diff_fee_fen"])
+        self.assertTrue(tspi["source_url"].startswith("https://wiki.lckfb.com/"))
+        fdb = pub_orders["lckfb-fdb-1000"]
+        self.assertEqual(fdb["evidence_level"], "public_case")
+        self.assertTrue(fdb["source_url"].startswith("https://wiki.lckfb.com/"))
+        self.assertIn("partial", sample["reconciliation_gap_note"])
 
     def test_diff_fee_exit_policy_matrix(self):
         # 1) Unknown diff fee + eco cheaper on paper (threshold <= 0) -> status=ok, verified_x_fen=None, eco_default_pending_quote

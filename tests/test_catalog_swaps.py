@@ -75,21 +75,38 @@ class CatalogSwapsTest(unittest.TestCase):
     def test_pending_login_provenance_preserved_in_seed(self):
         seed = json.loads((ROOT / "data" / "catalog_seed_cn.json").read_text(encoding="utf-8"))
         by_lcsc = {p["lcsc"].upper(): p for p in seed["parts"]}
-        self.assertEqual(len(seed["parts"]), 488)
+        self.assertEqual(len(seed["parts"]), 1424)
         for lcsc in PENDING_LOGIN_PARTS:
             self.assertIn(lcsc, by_lcsc)
             self.assertEqual(by_lcsc[lcsc].get("cn_verified_status"), "pending_login")
 
-        # No record may claim "verified" with an empty source_url; C82868/C6637747 are pending_source.
+        # No record may claim "verified" with an empty source_url; C82868/C6637747 stay pending_source;
+        # C60490 retains its original verified URL untouched.
         for lcsc in ("C82868", "C6637747"):
             self.assertEqual(by_lcsc[lcsc].get("cn_verified_status"), "pending_source")
             self.assertEqual(by_lcsc[lcsc].get("source_url"), "")
+        self.assertEqual(by_lcsc["C60490"].get("cn_verified_status"), "verified")
+        self.assertEqual(by_lcsc["C60490"].get("source_url"), "https://item.szlcsc.com/61542.html")
         verified_missing_url = [
             p["lcsc"]
             for p in seed["parts"]
             if p.get("cn_verified_status") == "verified" and not str(p.get("source_url") or "").strip()
         ]
         self.assertEqual(verified_missing_url, [])
+
+        # All populated URLs must be canonical domestic szlcsc.com https links with no tracking params.
+        from urllib.parse import parse_qsl, urlparse
+
+        for p in seed["parts"]:
+            u = str(p.get("source_url") or "").strip()
+            if not u:
+                continue
+            parsed = urlparse(u)
+            self.assertEqual(parsed.scheme, "https", p["lcsc"])
+            host = (parsed.hostname or "").lower()
+            self.assertTrue(host == "szlcsc.com" or host.endswith(".szlcsc.com"), (p["lcsc"], u))
+            qkeys = {k.lower() for k, _ in parse_qsl(parsed.query)}
+            self.assertTrue(qkeys.isdisjoint({"spm", "lcsc_vid", "jlc_vid", "fromzone"}), (p["lcsc"], u))
 
     def test_p1_08_csv_importer_strict_encoding_quarantine_validation_and_atomic_write(self):
         import sqlite3
@@ -210,6 +227,375 @@ class CatalogSwapsTest(unittest.TestCase):
         for label, s_in, c_in, d_in in bad_cases:
             with self.subTest(case=label), self.assertRaises(ValueError):
                 merge_muse_catalog(s_in, c_in, d_in)
+
+    def test_muse_v2_rc_parameter_parsers_strict_and_zero_guess(self):
+        scripts_dir = str(ROOT / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from merge_muse_catalog import (
+            canonicalize_szlcsc_url,
+            normalize_crawl_date,
+            parse_cap_type,
+            parse_capacitance_farads,
+            parse_dielectric,
+            parse_power_mw,
+            parse_resistance_ohms,
+            parse_tolerance_pct,
+            parse_voltage_v,
+        )
+
+        # Resistance
+        self.assertAlmostEqual(parse_resistance_ohms("1kΩ"), 1000.0)
+        self.assertAlmostEqual(parse_resistance_ohms("4.7kΩ"), 4700.0)
+        self.assertAlmostEqual(parse_resistance_ohms("4k7"), 4700.0)
+        self.assertEqual(parse_resistance_ohms("0R"), 0.0)
+        self.assertEqual(parse_resistance_ohms("0Ω"), 0.0)
+        self.assertAlmostEqual(parse_resistance_ohms("10mΩ"), 0.01)
+        self.assertAlmostEqual(parse_resistance_ohms("1MΩ"), 1e6)
+        for amb in ("", None, "1k~10kΩ", "100Ω@100MHz", "-10kΩ", "100", "approx 1kΩ"):
+            self.assertIsNone(parse_resistance_ohms(amb), repr(amb))
+
+        # Capacitance
+        self.assertAlmostEqual(parse_capacitance_farads("100nF"), 100e-9)
+        self.assertAlmostEqual(parse_capacitance_farads("22uF"), 22e-6)
+        self.assertAlmostEqual(parse_capacitance_farads("4.7µF"), 4.7e-6)
+        self.assertAlmostEqual(parse_capacitance_farads("10pF"), 10e-12)
+        for amb in ("", None, "0pF", "-10uF", "10nF~22nF", "100"):
+            self.assertIsNone(parse_capacitance_farads(amb), repr(amb))
+
+        # Tolerance & voltage
+        self.assertEqual(parse_tolerance_pct("±1%"), 1.0)
+        self.assertEqual(parse_tolerance_pct("±5%"), 5.0)
+        for amb in ("", None, "-20%~+80%", "±0.5pF", "1%"):
+            self.assertIsNone(parse_tolerance_pct(amb), repr(amb))
+        self.assertEqual(parse_voltage_v("50V"), 50.0)
+        self.assertEqual(parse_voltage_v("6.3V"), 6.3)
+        self.assertEqual(parse_voltage_v("1kV"), 1000.0)
+        for amb in ("", None, "16V/25V", "-10V", "50"):
+            self.assertIsNone(parse_voltage_v(amb), repr(amb))
+
+        # Power (handles Chinese prefix, fractions, decimal W, avoids model tokens)
+        self.assertEqual(parse_power_mw("功率100mW"), 100.0)
+        self.assertEqual(parse_power_mw("1/8W"), 125.0)
+        self.assertEqual(parse_power_mw("1/10W"), 100.0)
+        self.assertEqual(parse_power_mw("0.25W"), 250.0)
+        self.assertEqual(parse_power_mw("功率1W"), 1000.0)
+        self.assertIsNone(parse_power_mw("0402WGF1002TCE"))
+        self.assertIsNone(parse_power_mw("WR06X1000FTR"))
+        self.assertIsNone(parse_power_mw("100mW 或 250mW"))
+        self.assertIsNone(parse_power_mw("无功率说明"))
+
+        # Dielectric & cap chemistry
+        self.assertEqual(parse_dielectric("温度系数X7R"), "X7R")
+        self.assertEqual(parse_dielectric("贴片电容(MLCC) 10nF ±5% 50V C0G"), "C0G")
+        self.assertEqual(parse_dielectric("温度系数NP0"), "NP0")
+        self.assertIsNone(parse_dielectric("X5R/X7R"))
+        self.assertIsNone(parse_dielectric("贴片电容(MLCC) 2.2nF ±10% 250V"))
+        self.assertEqual(parse_cap_type("贴片电容(MLCC) 温度系数X7R"), "MLCC")
+        self.assertEqual(parse_cap_type("钽电容 环氧树脂模压封装"), "TANTALUM")
+        self.assertEqual(parse_cap_type("铝电解电容 100uF 25V"), "ELECTROLYTIC")
+        self.assertIsNone(parse_cap_type("MLCC 或 钽电容"))
+
+        # Crawl date normalization & URL canonicalization
+        self.assertEqual(normalize_crawl_date("2026-07-03"), "2026-07-03")
+        self.assertIsNone(normalize_crawl_date("unknown"))
+        self.assertIsNone(normalize_crawl_date("2026-13-45"))
+        self.assertEqual(
+            canonicalize_szlcsc_url("https://item.szlcsc.com/123.html?spm=abc&lcsc_vid=xyz&fromZone=s_s", "C1"),
+            "https://item.szlcsc.com/123.html",
+        )
+        self.assertEqual(
+            canonicalize_szlcsc_url("https://list.szlcsc.com/brand/99.html?spm=abc&lcsc_vid=xyz&page=2", "C1"),
+            "https://list.szlcsc.com/brand/99.html?page=2",
+        )
+        self.assertEqual(
+            canonicalize_szlcsc_url("https://so.szlcsc.com/global.html?k=1N4007 编带&spm=abc&c=SS", "C1"),
+            "https://so.szlcsc.com/global.html?k=1N4007+%E7%BC%96%E5%B8%A6&c=SS",
+        )
+        with self.assertRaises(ValueError):
+            canonicalize_szlcsc_url("https://jlcpcb.com/partdetail/C123", "C123")
+        with self.assertRaises(ValueError):
+            canonicalize_szlcsc_url("https://www.lcsc.com/product-detail/C123.html", "C123")
+
+    def test_muse_v2_protects_pending_rejects_conflicts_and_allows_unparsed_rc(self):
+        scripts_dir = str(ROOT / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from merge_muse_catalog import merge_muse_v2_catalog
+
+        base_seed = {
+            "parts": [
+                {
+                    "lcsc": "C100",
+                    "mpn": "PENDING_LOGIN_PART",
+                    "category": "capacitor",
+                    "package": "0402",
+                    "library": "basic",
+                    "cn_verified_status": "pending_login",
+                    "source_url": "https://item.szlcsc.com/100.html",
+                },
+                {
+                    "lcsc": "C200",
+                    "mpn": "PENDING_SRC_PART",
+                    "category": "resistor",
+                    "package": "0402",
+                    "library": "extended",
+                    "cn_verified_status": "pending_source",
+                    "source_url": "",
+                },
+                {
+                    "lcsc": "C300",
+                    "mpn": "VERIFIED_PART",
+                    "category": "resistor",
+                    "package": "0402",
+                    "library": "extended",
+                    "cn_verified_status": "verified",
+                    "source_url": "https://item.szlcsc.com/300.html",
+                },
+                {
+                    "lcsc": "C400",
+                    "mpn": "UNTAGGED_PART",
+                    "category": "resistor",
+                    "package": "0603",
+                    "library": "basic",
+                },
+            ]
+        }
+        v2_input = {
+            "records": [
+                {
+                    "lcsc": "C100",
+                    "mpn": "PENDING_LOGIN_PART",
+                    "category": "capacitor",
+                    "package": "0402",
+                    "library": "basic",
+                    "source_url": "https://list.szlcsc.com/brand/1.html?spm=t",
+                    "freshness": "fresh_<=6mo",
+                    "page_crawl_date": "2026-10-01",
+                },
+                {
+                    "lcsc": "C200",
+                    "mpn": "PENDING_SRC_PART",
+                    "category": "resistor",
+                    "package": "0402",
+                    "library": "extended",
+                    "source_url": "",
+                    "freshness": "unknown_crawl_date",
+                    "page_crawl_date": None,
+                },
+                {
+                    "lcsc": "C300",
+                    "mpn": "VERIFIED_PART",
+                    "category": "resistor",
+                    "package": "0402",
+                    "library": "extended",
+                    "source_url": "",
+                    "freshness": "unknown_crawl_date",
+                    "page_crawl_date": None,
+                },
+                {
+                    "lcsc": "C400",
+                    "mpn": "UNTAGGED_PART",
+                    "category": "resistor",
+                    "package": "0603",
+                    "library": "basic",
+                    "source_url": "https://item.szlcsc.com/400.html?lcsc_vid=xyz",
+                    "freshness": "fresh_<=6mo",
+                    "page_crawl_date": "2026-09-15",
+                },
+                {
+                    # Ambiguous new resistor: allowed for library lookup with value_ohms=None.
+                    "lcsc": "C500",
+                    "mpn": "AMB_RES",
+                    "category": "resistor",
+                    "package": "0603",
+                    "library": "extended",
+                    "value_text": "1k~10kΩ",
+                    "tolerance_text": "±1%",
+                    "description": "特殊可调电阻",
+                    "source_url": "https://item.szlcsc.com/500.html?spm=x",
+                    "freshness": "stale_or_unknown_crawl",
+                    "page_crawl_date": "unknown",
+                },
+            ]
+        }
+        out, stats = merge_muse_v2_catalog(base_seed, v2_input)
+        by_id = {p["lcsc"]: p for p in out["parts"]}
+        # Sorted numerically ascending by LCSC.
+        self.assertEqual([p["lcsc"] for p in out["parts"]], ["C100", "C200", "C300", "C400", "C500"])
+        self.assertEqual(by_id["C100"]["cn_verified_status"], "pending_login")
+        self.assertEqual(by_id["C100"]["source_url"], "https://item.szlcsc.com/100.html")
+        self.assertEqual(by_id["C200"]["cn_verified_status"], "pending_source")
+        self.assertEqual(by_id["C200"]["source_url"], "")
+        self.assertEqual(by_id["C300"]["cn_verified_status"], "verified")
+        self.assertEqual(by_id["C300"]["source_url"], "https://item.szlcsc.com/300.html")
+        self.assertEqual(by_id["C400"]["cn_verified_status"], "verified")
+        self.assertEqual(by_id["C400"]["source_url"], "https://item.szlcsc.com/400.html")
+        self.assertEqual(by_id["C400"]["freshness"], "fresh_<=6mo")
+        self.assertIsNone(by_id["C500"]["value_ohms"])
+        self.assertIsNone(by_id["C500"]["power_mw"])
+        self.assertIsNone(by_id["C500"]["page_crawl_date"])
+        self.assertEqual(stats["v2_library_conflicts"], 0)
+        self.assertEqual(stats["v2_upgraded_untagged"], 1)
+
+        # Library conflict MUST raise ValueError.
+        conflict_v2 = {"records": [{**v2_input["records"][3], "library": "extended"}]}
+        with self.assertRaises(ValueError):
+            merge_muse_v2_catalog(base_seed, conflict_v2)
+
+        # Foreign domain MUST raise ValueError.
+        foreign_v2 = {"records": [{**v2_input["records"][4], "lcsc": "C600", "source_url": "https://jlcpcb.com/x"}]}
+        with self.assertRaises(ValueError):
+            merge_muse_v2_catalog(base_seed, foreign_v2)
+
+    def test_freshness_ranking_skips_null_params_and_snapshot_parity(self):
+        import sqlite3
+        import tempfile
+        import time
+
+        scripts_dir = str(ROOT / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from build_catalog_snapshot import build_from_seed, verify_snapshot_matches_seed
+        from jlc_fabgate.catalog import is_part_fresh_verified, is_part_verified
+        from jlc_fabgate.guardrails import check_safety_guardrails
+
+        # 1) Committed 1,424-part snapshot passes strict read-only verification and 500x10 lookup.
+        rep = verify_snapshot_matches_seed(
+            ROOT / "data" / "catalog_seed_cn.json",
+            ROOT / "data" / "catalog_snapshot.sqlite",
+            require_lf_on_disk=True,
+        )
+        self.assertTrue(rep["ok"], rep)
+        self.assertFalse(rep["seed_has_crlf"])
+        self.assertEqual(rep["mismatch_count"], 0)
+        self.assertEqual(rep["db_part_count"], 1424)
+
+        ne555_ids = ["C14663", "C21190", "C2146", "C22775", "C2286", "C25804", "C31850", "C57112", "C72475", "C7593"]
+        with OfflineCatalog() as cat:
+            hits = 0
+            for _ in range(500):
+                hits += sum(1 for k in ne555_ids if cat.get_part(k) is not None)
+            self.assertEqual(hits, 5000)
+
+        # 2) Candidate ranking puts fresh_<=6mo ahead of stale/unknown, skips value_ohms=None,
+        #    and is_part_verified rejects missing source_url.
+        self.assertFalse(is_part_verified({"cn_verified_status": "verified", "source_url": ""}))
+        self.assertTrue(
+            is_part_fresh_verified(
+                {"cn_verified_status": "verified", "source_url": "https://item.szlcsc.com/1.html", "freshness": "fresh_<=6mo"}
+            )
+        )
+        self.assertFalse(
+            is_part_fresh_verified(
+                {"cn_verified_status": "verified", "source_url": "https://item.szlcsc.com/1.html", "freshness": "stale_or_unknown_crawl"}
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            seed_p = tmp / "seed.json"
+            db_p = tmp / "snap.sqlite"
+            synth = {
+                "schema_version": "1.3",
+                "parts": [
+                    {
+                        "lcsc": "C10",
+                        "mpn": "ORIG_EXT",
+                        "category": "resistor",
+                        "package": "0603",
+                        "value_ohms": 1000.0,
+                        "tolerance_pct": 1.0,
+                        "voltage_v": 50.0,
+                        "power_mw": 100.0,
+                        "library": "extended",
+                        "cn_verified_status": "verified",
+                        "source_url": "https://item.szlcsc.com/10.html",
+                        "freshness": "fresh_<=6mo",
+                        "page_crawl_date": "2026-10-01",
+                    },
+                    {
+                        "lcsc": "C20",
+                        "mpn": "STALE_BASIC",
+                        "category": "resistor",
+                        "package": "0603",
+                        "value_ohms": 1000.0,
+                        "tolerance_pct": 1.0,
+                        "voltage_v": 75.0,
+                        "power_mw": 100.0,
+                        "library": "basic",
+                        "cn_verified_status": "verified",
+                        "source_url": "https://item.szlcsc.com/20.html",
+                        "freshness": "stale_or_unknown_crawl",
+                        "page_crawl_date": "2026-01-01",
+                    },
+                    {
+                        "lcsc": "C30",
+                        "mpn": "FRESH_BASIC",
+                        "category": "resistor",
+                        "package": "0603",
+                        "value_ohms": 1000.0,
+                        "tolerance_pct": 1.0,
+                        "voltage_v": 50.0,
+                        "power_mw": 100.0,
+                        "library": "basic",
+                        "cn_verified_status": "verified",
+                        "source_url": "https://item.szlcsc.com/30.html",
+                        "freshness": "fresh_<=6mo",
+                        "page_crawl_date": "2026-10-02",
+                    },
+                    {
+                        "lcsc": "C40",
+                        "mpn": "NULL_PARAM_BASIC",
+                        "category": "resistor",
+                        "package": "0603",
+                        "value_ohms": None,
+                        "tolerance_pct": 1.0,
+                        "voltage_v": 100.0,
+                        "power_mw": 250.0,
+                        "library": "basic",
+                        "cn_verified_status": "verified",
+                        "source_url": "https://item.szlcsc.com/40.html",
+                        "freshness": "fresh_<=6mo",
+                        "page_crawl_date": "2026-10-03",
+                    },
+                ],
+            }
+            seed_p.write_text(json.dumps(synth, ensure_ascii=False), encoding="utf-8", newline="\n")
+            build_from_seed(seed_p, db_p)
+            with OfflineCatalog(db_p) as cat:
+                cands = cat.find_basic_rc_candidates(cat.get_part("C10"))
+                self.assertEqual([c["lcsc"] for c in cands], ["C30", "C20"])
+                self.assertNotIn("C40", [c["lcsc"] for c in cands])
+
+                # Guardrails emits FRESHNESS_CONFIRM_ON_SZLCSC info note when matched candidate is stale.
+                # Force stale candidate by overriding C30 -> extended.
+                gr = check_safety_guardrails(
+                    {
+                        "components": [
+                            {
+                                "designator": "R1",
+                                "lcsc": "C10",
+                                "package": "0603",
+                                "assembly_role": "SMD",
+                                "fitted": True,
+                                "pins": [
+                                    {"pin_number": "1", "pin_name": "1", "net": "SIG_A"},
+                                    {"pin_number": "2", "pin_name": "2", "net": "GND"},
+                                ],
+                            }
+                        ],
+                        "netlist": {
+                            "SIG_A": [{"designator": "R1", "device_name": "R", "pin_number": "1", "pin_name": "1"}],
+                            "GND": [{"designator": "R1", "device_name": "R", "pin_number": "2", "pin_name": "2"}],
+                        },
+                    },
+                    cat,
+                    overrides={"C30": "extended"},
+                )
+                self.assertEqual(gr["items"][0]["recommended_replacement"]["lcsc"], "C20")
+                self.assertIn("FRESHNESS_CONFIRM_ON_SZLCSC", {r["code"] for r in gr["items"][0]["reasons"]})
+                self.assertIn("freshness_warning", gr["part_eliminations"][0])
 
 
 if __name__ == "__main__":
