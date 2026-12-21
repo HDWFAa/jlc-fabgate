@@ -438,7 +438,8 @@ def check_safety_guardrails(
                 if m_net:
                     tok_net = m_net.group(1).upper()
                     cc_hint = (
-                        "（USB Type-C CC1/CC2 下拉 Rd 为每脚独立 5.1 kΩ ±10% 用于电流检测；二手引用 Type-C R2.0 Table 4-25）"
+                        "（USB Type-C CC1/CC2 下拉 Rd 规格容差为每脚独立 5.1 kΩ ±10% 用于电流检测；"
+                        "二手引用 Type-C R2.0 Table 4-25；注：EM-01 内部裕量预警使用更严的 ±5% 区间）"
                         if tok_net in ("CC1", "CC2")
                         else ""
                     )
@@ -455,7 +456,8 @@ def check_safety_guardrails(
                     tok = _pin_name_is_sensitive(str(peer.get("pin_name") or ""))
                     if tok:
                         cc_pin_hint = (
-                            "（USB Type-C CC1/CC2 下拉 Rd 为每脚独立 5.1 kΩ ±10% 用于电流检测；二手引用 Type-C R2.0 Table 4-25）"
+                            "（USB Type-C CC1/CC2 下拉 Rd 规格容差为每脚独立 5.1 kΩ ±10% 用于电流检测；"
+                            "二手引用 Type-C R2.0 Table 4-25；注：EM-01 内部裕量预警使用更严的 ±5% 区间）"
                             if tok in ("CC1", "CC2")
                             else ""
                         )
@@ -512,9 +514,10 @@ def check_safety_guardrails(
                 if cands:
                     top = cands[0]
                     top_lcsc = str(top["lcsc"]).strip().upper()
-                    cand_verified = is_part_verified(top)
-                    cand_fresh_verified = is_part_fresh_verified(top)
-                    cand_freshness_note = describe_freshness_note(top)
+                    cand_is_overridden = top_lcsc in overrides
+                    cand_verified = cand_is_overridden or is_part_verified(top)
+                    cand_fresh_verified = cand_is_overridden or is_part_fresh_verified(top)
+                    cand_freshness_note = None if cand_is_overridden else describe_freshness_note(top)
                     parameter_matched_candidate = {
                         "lcsc": top_lcsc,
                         "mpn": top["mpn"],
@@ -642,32 +645,58 @@ def check_safety_guardrails(
 
         if len(cand_refs) == len(group) and group[0].get("recommended_replacement"):
             rep = group[0]["recommended_replacement"]
+            orig_fresh_confirmed = bool(group[0].get("fresh_verified"))
+            cand_fresh_confirmed = bool(rep.get("fresh_verified"))
+            freshness_confirmed = orig_fresh_confirmed and cand_fresh_confirmed
             fresh_notes: list[str] = []
-            if group[0].get("freshness") in ("stale_or_unknown_crawl", "unknown_crawl_date"):
-                fresh_notes.append(f"原扩展料 {lcsc} 抓取状态={group[0].get('freshness')}")
-            if rep.get("freshness") in ("stale_or_unknown_crawl", "unknown_crawl_date"):
-                fresh_notes.append(f"候选料 {rep['lcsc']} 抓取状态={rep.get('freshness')}")
+            if not orig_fresh_confirmed:
+                orig_fr = group[0].get("freshness") or "missing_freshness"
+                fresh_notes.append(f"原扩展料 {lcsc} 抓取状态={orig_fr}")
+            if not cand_fresh_confirmed:
+                rep_fr = rep.get("freshness") or "missing_freshness"
+                fresh_notes.append(f"候选料 {rep['lcsc']} 抓取状态={rep_fr}")
             freshness_warning = (
-                f"提示：{'；'.join(fresh_notes)}，下单前请在立创商城页二次确认库别与参数"
+                f"提示：{'；'.join(fresh_notes)}，下单前请在立创商城页二次确认库别与参数（仅计入 conditional_saving_fen，不计入 total_verified_saving_fen）"
                 if fresh_notes
                 else None
             )
-            base_reason = (
-                f"全板 {len(refs)} 处位号（{', '.join(refs)}）均通过安全护栏且原/目标料证据已核实；"
-                "实际节省金额须由费用引擎按真实产线、券数 K 及替换前后整板料号重算"
-            )
-            part_eliminations.append(
-                {
-                    "lcsc": lcsc,
-                    "designators": refs,
-                    "status": "full_elimination_safe",
-                    "saving_fen": None,
-                    "replacement": rep,
-                    "parameter_matched_candidate": group[0].get("parameter_matched_candidate"),
-                    **({"freshness_warning": freshness_warning} if freshness_warning else {}),
-                    "reason": f"{base_reason}（{freshness_warning}）" if freshness_warning else base_reason,
-                }
-            )
+            if freshness_confirmed:
+                base_reason = (
+                    f"全板 {len(refs)} 处位号（{', '.join(refs)}）均通过安全护栏且原/目标料鲜度已核实；"
+                    "实际节省金额须由费用引擎按真实产线、券数 K 及替换前后整板料号重算"
+                )
+                part_eliminations.append(
+                    {
+                        "lcsc": lcsc,
+                        "designators": refs,
+                        "status": "full_elimination_safe",
+                        "freshness_confirmed": True,
+                        "saving_fen": None,
+                        "conditional_saving_fen": 0,
+                        "replacement": rep,
+                        "parameter_matched_candidate": group[0].get("parameter_matched_candidate"),
+                        "reason": base_reason,
+                    }
+                )
+            else:
+                base_reason = (
+                    f"全板 {len(refs)} 处位号（{', '.join(refs)}）均通过安全护栏且参数匹配，"
+                    "但原/目标料抓取鲜度未通过核实（或未通过 --override 确认），仅保留推荐候选并计入有条件估算节省"
+                )
+                part_eliminations.append(
+                    {
+                        "lcsc": lcsc,
+                        "designators": refs,
+                        "status": "conditional_freshness_review",
+                        "freshness_confirmed": False,
+                        "saving_fen": None,
+                        "conditional_saving_fen": None,
+                        "replacement": rep,
+                        "parameter_matched_candidate": group[0].get("parameter_matched_candidate"),
+                        "freshness_warning": freshness_warning,
+                        "reason": f"{base_reason}（{freshness_warning}）",
+                    }
+                )
         elif blocked_refs:
             locked = blocked_refs + review_refs
             for g in group:
@@ -737,8 +766,10 @@ def check_safety_guardrails(
     review_count = sum(1 for i in items if i["state"] == "NEEDS_REVIEW")
     candidate_count = sum(1 for i in items if i["state"] == "CANDIDATE" and i["whole_part_override"] is None)
     full_elims = sum(1 for p in part_eliminations if p["status"] == "full_elimination_safe")
+    cond_elims = sum(1 for p in part_eliminations if p["status"] == "conditional_freshness_review")
     review_groups = sum(1 for p in part_eliminations if p["status"] == "needs_review_pending")
     total_verified_saving_fen: int | None = 0 if (full_elims == 0 and review_groups == 0) else None
+    conditional_saving_fen: int | None = 0 if cond_elims == 0 else None
 
     return {
         "netlist_available": netlist_available,
@@ -748,11 +779,13 @@ def check_safety_guardrails(
             "needs_review_count": review_count,
             "safe_candidate_count": candidate_count,
             "full_eliminations": full_elims,
+            "conditional_eliminations": cond_elims,
             "needs_review_groups": review_groups,
             "partial_zero_saving_groups": sum(
                 1 for p in part_eliminations if p["status"] == "partial_blocked_zero_saving"
             ),
             "total_verified_saving_fen": total_verified_saving_fen,
+            "conditional_saving_fen": conditional_saving_fen,
             "savings_reconciled_by_cost_engine": False,
         },
         "items": items,

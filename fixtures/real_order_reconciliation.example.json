@@ -38,7 +38,9 @@
       "source_url": "https://wiki.lckfb.com/zh-hans/tspi-3-rk3576/cost-explanation/bom-20260209.html",
       "project_name": "立创·泰山派3M RK3576（2026-02-09 批次，备 1200 套 / 可售 1170 套）",
       "qty": 1170,
-      "smt_type": "standard_double_sided_reference",
+      "smt_type": "inferred",
+      "smt_type_inferred": "standard_double_sided",
+      "smt_type_evidence": "inferred_from_amount_only",
       "breakdown_fen": {
         "pcb_fee_fen": 1864611,
         "engineering_fee_fen": 30000,
@@ -53,13 +55,22 @@
         "pcb_engineering_fee_fen": 100000,
         "tht_solder_joint_fee_fen": 409500,
         "test_fixture_fee_fen": 100000,
-        "xray_fee_fen": 234000
+        "xray_fee_fen": 234000,
+        "baking_fee_fen": 24000,
+        "nitrogen_fee_fen": 83400,
+        "other_fee_fen": 441090,
+        "packaging_fee_fen": 1830,
+        "tht_engineering_fee_fen": 2000,
+        "dfm_fee_fen": 300,
+        "listed_7_smt_items_sum_fen": 3274051,
+        "remaining_6_smt_items_sum_fen": 552620
       },
-      "note": "官方公开拆解（标准工艺无特殊通道）；双面标准型 SMT 起步费验证为工程费 ¥300.00 + 钢网费 ¥100.00 = ¥400.00、换料费 ¥800.00、测试架/治具 ¥1,000.00、X-RAY ¥2,340.00；无经济型同板对照及差价费明细，不用于闭环 G3。"
+      "note": "官方公开拆解（标准工艺无特殊通道）；原文未直接标注双面标准型，仅依据工程费 ¥300.00 + 钢网费 ¥100.00 = ¥400.00 金额反推（inferred）为双面标准型 SMT 起步费。7 项主 SMT 明细（30000+10000+80000+2410551+409500+100000+234000 = 3,274,051 分）加其余 6 项明细（烘烤 24000 + 氮气 83400 + 其他 441090 + 包装 1830 + 插装工程 2000 + DFM 300 = 552,620 分）合计 3,826,671 分与 smt_processing_total_fen 严格闭合；pcb_engineering_fee_fen 属 PCB 费内项。无经济型同板对照及差价费明细，不用于闭环 G3。"
     },
     {
       "order_id": "lckfb-fdb-1000",
-      "date": "2025-12-25后（页面未标注发布日期，文内以25年12月25日价格为据）",
+      "date": "2025-12-25 后定价依据（页面未标注发布日期，不断言为 2026 年实单）",
+      "pricing_basis_note": "2025-12-25 后定价依据（不断言 2026 实单）",
       "evidence_level": "public_case",
       "source_platform": "立创开发板技术文档中心 wiki.lckfb.com",
       "source_url": "https://wiki.lckfb.com/zh-hans/fdb/cost.html",
@@ -83,10 +94,13 @@
         "xray_fee_fen": 150000,
         "baking_clean_fee_fen": 109600,
         "dfm_fee_fen": 300,
+        "smt_items_sum_fen": 3944053,
         "smt_processing_excl_parts_fen": 3946053,
+        "source_unexplained_delta_fen": 2000,
         "smt_total_with_mall_parts_fen": 11623609
       },
-      "note": "官方公开批量拆解；engineering_fee_fen 为 PCB 工程费 ¥50.00，SMT 工程/换料/包装合并 ¥1,013.98 无法拆分故 feeder_fee_fen 留空；私有库物料 ¥56,572.79 未计入 components_fee_fen；PCB 总计 ¥9,554.54 含减免 -¥619.84；缺经济型 vs 标准型同板对照与差价费明细，不用于闭环 G3。"
+      "source_unexplained_delta_note": "原公开表七项 SMT 明细相加（708000+2869755+5000+150000+101398+109600+300）= 3,944,053 分，与公开 SMT 加工总计 3,946,053 分存在 2,000 分原文未分解差额；绝不擅自补项凑平账。",
+      "note": "官方公开批量拆解（仅标注 2025-12-25 后定价依据，不断言 2026 年实单）；engineering_fee_fen 为 PCB 工程费 ¥50.00，SMT 工程/换料/包装合并 ¥1,013.98 无法拆分故 feeder_fee_fen 留空；私有库物料 ¥56,572.79 未计入 components_fee_fen；PCB 总计 ¥9,554.54 已含减免 -¥619.84；七项 SMT 明细之和 3,944,053 分与公开总计 3,946,053 分差 2,000 分（原文未分解差额，已显式披露）；公开总额 3,946,053 + 商城元件 7,677,556 = 11,623,609 分。缺经济型 vs 标准型同板对照与差价费明细，不用于闭环 G3。"
     }
   ]
 }

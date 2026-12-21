@@ -46,8 +46,20 @@ class FixturesEndToEndTest(unittest.TestCase):
         self.assertEqual(bs["smd_unique_parts"], 3)
         self.assertEqual(bs["tht_component_count"], 1)
         self.assertEqual(bs["eco_subtotal_fen"], 9000)  # 5000 + 2 * 2000
-        self.assertEqual(bs["total_safe_saving_fen"], 4000)  # both resistors safely replaced!
-        self.assertEqual(bs["eco_after_safe_swap_fen"], 5000)
+        # C01: C60490/C60491 missing freshness & C25744/C11702 unknown_crawl_date -> conditional only!
+        self.assertEqual(bs["eliminable_extended_parts"], 0)
+        self.assertEqual(bs["total_safe_saving_fen"], 0)
+        self.assertEqual(bs["eco_after_safe_swap_fen"], 9000)
+        self.assertEqual(bs["conditional_eliminable_parts"], 2)
+        self.assertEqual(bs["conditional_saving_fen"], 4000)
+        self.assertEqual(bs["eco_after_conditional_swap_fen"], 5000)
+        self.assertEqual(data["guardrails"]["summary"]["total_verified_saving_fen"], 0)
+        self.assertEqual(data["guardrails"]["summary"]["conditional_saving_fen"], 4000)
+        self.assertFalse(any(a["rule_code"] == "FULL_ELIMINATION_SAFE" for a in data["agent_actions"]))
+        self.assertEqual(
+            sum(1 for a in data["agent_actions"] if a["rule_code"] == "CONDITIONAL_FRESHNESS_REVIEW"),
+            2,
+        )
 
     def test_fixture2_multiboard_4layer_and_qr_exclusion(self):
         proj = FIXTURES / "fixture2_complex_4layer_multiboard"
@@ -87,8 +99,10 @@ class FixturesEndToEndTest(unittest.TestCase):
         self.assertEqual(items["C_OUT"]["state"], "BLOCKED")
         self.assertIn("LDO_1117_LOW_ESR_OSCILLATION", {r["code"] for r in items["C_OUT"]["reasons"]})
         self.assertIn("HV_RAIL_CLASS2_MLCC_DC_BIAS", {r["code"] for r in items["C_HV"]["reasons"]})
-        # Only R3 (C60491) is safely eliminable -> exact 2000 fen saved!
-        self.assertEqual(data["guardrails"]["summary"]["total_verified_saving_fen"], 2000)
+        # C01: R3 (C60491 -> C11702) lacks confirmed fresh crawl date -> conditional saving 2000, verified 0!
+        self.assertEqual(data["guardrails"]["summary"]["total_verified_saving_fen"], 0)
+        self.assertEqual(data["guardrails"]["summary"]["conditional_saving_fen"], 2000)
+        self.assertEqual(data["bom_cost"]["summary"]["conditional_saving_fen"], 2000)
 
     def test_fixture5_corrupt_and_unknown_injection(self):
         # 5a: Corrupt truncated JSON -> exit code 3 with exact line number
@@ -151,20 +165,44 @@ class FixturesEndToEndTest(unittest.TestCase):
 
         proj = FIXTURES / "fixture1_small_2layer"
 
-        # K=1: 7500 -> 5000 (saving 2500, NOT hardcoded 4000!)
+        # K=1 without freshness override: verified 0, conditional saving 2500 (7500 -> 5000)!
         r_k1 = audit_board(proj, order_config={"full_reel_coupon_k": 1})
         self.assertEqual(r_k1["bom_cost"]["summary"]["eco_subtotal_fen"], 7500)
-        self.assertEqual(r_k1["bom_cost"]["summary"]["eco_after_safe_swap_fen"], 5000)
-        self.assertEqual(r_k1["bom_cost"]["summary"]["total_safe_saving_fen"], 2500)
-        self.assertEqual(r_k1["guardrails"]["summary"]["total_verified_saving_fen"], 2500)
+        self.assertEqual(r_k1["bom_cost"]["summary"]["eco_after_safe_swap_fen"], 7500)
+        self.assertEqual(r_k1["bom_cost"]["summary"]["total_safe_saving_fen"], 0)
+        self.assertEqual(r_k1["bom_cost"]["summary"]["eco_after_conditional_swap_fen"], 5000)
+        self.assertEqual(r_k1["bom_cost"]["summary"]["conditional_saving_fen"], 2500)
+        self.assertEqual(r_k1["guardrails"]["summary"]["total_verified_saving_fen"], 0)
+        self.assertEqual(r_k1["guardrails"]["summary"]["conditional_saving_fen"], 2500)
         self.assertTrue(all(pe["saving_fen"] is None for pe in r_k1["guardrails"]["part_eliminations"]))
+        self.assertTrue(all(pe["conditional_saving_fen"] is None for pe in r_k1["guardrails"]["part_eliminations"]))
 
-        # K=2: 6000 -> 5000 (saving 1000, NOT hardcoded 4000!)
+        # K=2 without freshness override: verified 0, conditional saving 1000 (6000 -> 5000)!
         r_k2 = audit_board(proj, order_config={"full_reel_coupon_k": 2})
         self.assertEqual(r_k2["bom_cost"]["summary"]["eco_subtotal_fen"], 6000)
-        self.assertEqual(r_k2["bom_cost"]["summary"]["eco_after_safe_swap_fen"], 5000)
-        self.assertEqual(r_k2["bom_cost"]["summary"]["total_safe_saving_fen"], 1000)
-        self.assertEqual(r_k2["guardrails"]["summary"]["total_verified_saving_fen"], 1000)
+        self.assertEqual(r_k2["bom_cost"]["summary"]["eco_after_safe_swap_fen"], 6000)
+        self.assertEqual(r_k2["bom_cost"]["summary"]["total_safe_saving_fen"], 0)
+        self.assertEqual(r_k2["bom_cost"]["summary"]["eco_after_conditional_swap_fen"], 5000)
+        self.assertEqual(r_k2["bom_cost"]["summary"]["conditional_saving_fen"], 1000)
+        self.assertEqual(r_k2["guardrails"]["summary"]["total_verified_saving_fen"], 0)
+        self.assertEqual(r_k2["guardrails"]["summary"]["conditional_saving_fen"], 1000)
+
+        # K=1 WITH explicit --override confirming all 4 parts -> counted in total_verified_saving_fen (2500)!
+        with tempfile.TemporaryDirectory() as td:
+            ov_ok = Path(td) / "ov_ok.json"
+            ov_ok.write_text(
+                json.dumps({"C60490": "extended", "C60491": "extended", "C25744": "basic", "C11702": "basic"}),
+                encoding="utf-8",
+            )
+            r_k1_ov = audit_board(proj, order_config={"full_reel_coupon_k": 1}, override_path=ov_ok)
+        self.assertEqual(r_k1_ov["bom_cost"]["summary"]["total_safe_saving_fen"], 2500)
+        self.assertEqual(r_k1_ov["bom_cost"]["summary"]["eco_after_safe_swap_fen"], 5000)
+        self.assertEqual(r_k1_ov["bom_cost"]["summary"]["conditional_saving_fen"], 0)
+        self.assertEqual(r_k1_ov["guardrails"]["summary"]["total_verified_saving_fen"], 2500)
+        self.assertEqual(
+            sum(1 for a in r_k1_ov["agent_actions"] if a["rule_code"] == "FULL_ELIMINATION_SAFE"),
+            2,
+        )
 
         # K=null: both subtotals and savings MUST be None and exit 2!
         r_kn = audit_board(proj, order_config={"full_reel_coupon_k": None})
@@ -172,6 +210,7 @@ class FixturesEndToEndTest(unittest.TestCase):
         self.assertIsNone(r_kn["bom_cost"]["summary"]["eco_subtotal_fen"])
         self.assertIsNone(r_kn["bom_cost"]["summary"]["eco_after_safe_swap_fen"])
         self.assertIsNone(r_kn["bom_cost"]["summary"]["total_safe_saving_fen"])
+        self.assertIsNone(r_kn["bom_cost"]["summary"]["conditional_saving_fen"])
         self.assertIsNone(r_kn["guardrails"]["summary"]["total_verified_saving_fen"])
         self.assertFalse(any(a["action_type"] == "replace_extended_part_whole_group" for a in r_kn["agent_actions"]))
 

@@ -56,6 +56,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "properties": {
                 "project_path": {"type": "string", "description": ".eprj3 工程目录路径或索引文件路径"},
                 "board_id": {"type": "string", "description": "可选：多板工程目标板卡 ID / PCB 标题 / UUID"},
+                "format": {"type": "string", "enum": ["json"], "default": "json", "description": "输出格式（固定为 json）"},
             },
             "required": ["project_path"],
         },
@@ -72,6 +73,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "project_path": {"type": "string", "description": ".eprj3 工程目录路径"},
                 "board_id": {"type": "string", "description": "可选：多板工程目标板卡"},
                 "order_config": {"type": "object", "description": "可选：下单工艺条件（soldermask_color, surface_finish, pcb_quantity 须为正整数, customer_panelize, factory_internal_panel, impedance_control, enig_area_pct 等）"},
+                "format": {"type": "string", "enum": ["json"], "default": "json", "description": "输出格式（固定为 json）"},
             },
             "required": ["project_path"],
         },
@@ -91,6 +93,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "project_path": {"type": "string", "description": ".eprj3 工程目录路径"},
                 "board_id": {"type": "string", "description": "可选：多板工程目标板卡"},
                 "order_config": {"type": "object", "description": "可选：可传入 rail_currents_a（对象）、outer_copper_oz、inner_copper_oz"},
+                "format": {"type": "string", "enum": ["json"], "default": "json", "description": "输出格式（固定为 json）"},
             },
             "required": ["project_path"],
         },
@@ -108,6 +111,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "board_id": {"type": "string", "description": "可选：多板工程目标板卡"},
                 "order_config": {"type": "object", "description": "可选：订单配置与实单报价参数"},
                 "override_path": {"type": "string", "description": "可选：用户自定义国内库分类校准 CSV/JSON 路径"},
+                "format": {"type": "string", "enum": ["json"], "default": "json", "description": "输出格式（固定为 json）"},
             },
             "required": ["project_path"],
         },
@@ -127,6 +131,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "board_id": {"type": "string", "description": "可选：多板工程目标板卡"},
                 "order_config": {"type": "object", "description": "可选：可传入 rail_voltages（对象）显式声明轨压"},
                 "override_path": {"type": "string", "description": "可选：自定义国内库校准 CSV/JSON 路径"},
+                "format": {"type": "string", "enum": ["json"], "default": "json", "description": "输出格式（固定为 json）"},
             },
             "required": ["project_path"],
         },
@@ -181,6 +186,17 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
 ]
 
 
+_TOOL_ALLOWED_FORMATS: dict[str, tuple[tuple[str, ...], str]] = {
+    "inspect_eprj3": (("json",), "json"),
+    "check_fab_gates": (("json",), "json"),
+    "check_pcb_dfm": (("json",), "json"),
+    "analyze_bom_cost": (("json",), "json"),
+    "check_safety_guardrails": (("json",), "json"),
+    "audit_board": (("json", "md"), "json"),
+    "diff_gate_reports": (("json", "md"), "json"),
+}
+
+
 def _dispatch_with_exit_code(name: str, arguments: Any) -> tuple[Any, bool, int]:
     """Invoke one of the 7 deterministic tools and return (payload, is_error, business_exit_code)."""
     if arguments is None:
@@ -190,15 +206,17 @@ def _dispatch_with_exit_code(name: str, arguments: Any) -> tuple[Any, bool, int]
     else:
         raise ValueError(f"arguments 必须是 JSON 对象，当前类型：{type(arguments).__name__}")
 
-    if name not in {t["name"] for t in TOOL_SCHEMAS}:
+    if name not in _TOOL_ALLOWED_FORMATS:
         return {"error": f"未知工具：{name}", "exit_code": EXIT_ERROR}, True, EXIT_ERROR
+
+    allowed_fmts, default_fmt = _TOOL_ALLOWED_FORMATS[name]
+    fmt = validate_format(args.get("format"), allowed_fmts, default_fmt)
 
     if name == "diff_gate_reports":
         if "before_report" not in args:
             raise ValueError("缺少必填参数：before_report")
         if "after_report" not in args:
             raise ValueError("缺少必填参数：after_report")
-        fmt = validate_format(args.get("format"), ("json", "md"), "json")
         before = load_gate_report_input(args["before_report"], label="before_report")
         after = load_gate_report_input(args["after_report"], label="after_report")
         res = _diff_gate_reports(before, after)
@@ -289,7 +307,6 @@ def _dispatch_with_exit_code(name: str, arguments: Any) -> tuple[Any, bool, int]
         return res, False, code
 
     # audit_board
-    fmt = validate_format(args.get("format"), ("json", "md"), "json")
     res = _audit_board(
         project_path,
         order_config=order,

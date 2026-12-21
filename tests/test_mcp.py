@@ -399,6 +399,70 @@ class McpServerTest(unittest.TestCase):
         self.assertFalse(empty_fail["is_known_pour_limit"])
         self.assertFalse(empty_fail["dfm_ok"])
 
+    def test_i01_uniform_format_contract_across_all_7_cli_and_mcp_tools(self):
+        """I01: all 7 CLI subcommands & 7 MCP tools accept explicit json format and reject xml with exit 3 / isError=true."""
+        f1 = FIXTURES / "fixture1_small_2layer"
+        order_p = FIXTURES / "order_eco.json"
+        order_obj = json.loads(order_p.read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as td:
+            rep = audit_board(f1, order_config=order_obj)
+            rep_p = Path(td) / "rep.json"
+            rep_p.write_text(json.dumps(rep, ensure_ascii=False), encoding="utf-8")
+
+            cli_cases = [
+                ("inspect", [str(f1)]),
+                ("fab-gates", [str(f1), "--order", str(order_p)]),
+                ("dfm", [str(f1), "--order", str(order_p)]),
+                ("bom-cost", [str(f1), "--order", str(order_p)]),
+                ("guardrails", [str(f1), "--order", str(order_p)]),
+                ("audit", [str(f1), "--order", str(order_p)]),
+                ("diff", [str(rep_p), str(rep_p)]),
+            ]
+            for subcmd, base_args in cli_cases:
+                with self.subTest(cli=subcmd):
+                    ok_proc = self._run_cli(subcmd, *base_args, "--format", "json")
+                    self.assertEqual(ok_proc.returncode, 0, f"{subcmd} --format json failed: {ok_proc.stderr}")
+                    parsed = json.loads(ok_proc.stdout)
+                    self.assertIsInstance(parsed, dict)
+
+                    bad_proc = self._run_cli(subcmd, *base_args, "--format", "xml")
+                    self.assertEqual(bad_proc.returncode, 3, f"{subcmd} --format xml should exit 3: {bad_proc.stderr}")
+                    self.assertNotIn("Traceback", bad_proc.stderr)
+
+            mcp_cases = [
+                ("inspect_eprj3", {"project_path": str(f1)}),
+                ("check_fab_gates", {"project_path": str(f1), "order_config": order_obj}),
+                ("check_pcb_dfm", {"project_path": str(f1), "order_config": order_obj}),
+                ("analyze_bom_cost", {"project_path": str(f1), "order_config": order_obj}),
+                ("check_safety_guardrails", {"project_path": str(f1), "order_config": order_obj}),
+                ("audit_board", {"project_path": str(f1), "order_config": order_obj}),
+                ("diff_gate_reports", {"before_report": str(rep_p), "after_report": str(rep_p)}),
+            ]
+            for idx, (tool_name, base_args) in enumerate(mcp_cases, start=1):
+                with self.subTest(mcp=tool_name):
+                    ok_resp = handle_jsonrpc_message(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": idx * 10,
+                            "method": "tools/call",
+                            "params": {"name": tool_name, "arguments": {**base_args, "format": "json"}},
+                        }
+                    )
+                    self.assertFalse(ok_resp["result"]["isError"], ok_resp)
+                    self.assertEqual(ok_resp["result"]["_meta"]["exit_code"], 0, tool_name)
+                    self.assertIsInstance(json.loads(ok_resp["result"]["content"][0]["text"]), dict)
+
+                    bad_resp = handle_jsonrpc_message(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": idx * 10 + 1,
+                            "method": "tools/call",
+                            "params": {"name": tool_name, "arguments": {**base_args, "format": "xml"}},
+                        }
+                    )
+                    self.assertTrue(bad_resp["result"]["isError"], f"{tool_name} format=xml must set isError=true")
+                    self.assertEqual(bad_resp["result"]["_meta"]["exit_code"], 3, tool_name)
+
 
 if __name__ == "__main__":
     unittest.main()

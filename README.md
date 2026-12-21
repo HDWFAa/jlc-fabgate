@@ -86,7 +86,7 @@ MCP Server 与 CLI 共用 `validation.py` 严格校验与纯标准库核心引�
 
 ## 七大核心 MCP 工具与 CLI 接口（1-to-1 对齐）
 
-> **一致性口径**：针对**相同 `.eprj3` 工程参数（`project` + `--board` + `--order` + `--override`）或相同两份报告输入及显式 JSON 输出**保证 CLI 与 MCP 严格一致。`bom-cost --counts` / `--bom` 为**仅 CLI 独有**的 v0.1.0 离线纯算术兼容模式；`emit-lceda-script` 为**仅 CLI 独有**的 100% 只读安全修复建议导出命令（绝不写入源 `.eprj3` 目录内）。
+> **一致性口径**：全部 7 个核心工具均支持显式 `--format json` / `format="json"`（固定 JSON 工具传非法格式统一退出码 `3` / MCP `isError=true`），针对**相同 `.eprj3` 工程参数（`project` + `--board` + `--order` + `--override`）或相同两份报告输入及显式 JSON 输出**保证 CLI 与 MCP 严格一致。`bom-cost --counts` / `--bom` 为**仅 CLI 独有**的 v0.1.0 离线纯算术兼容模式；`emit-lceda-script` 为**仅 CLI 独有**的 100% 只读安全修复建议导出命令（绝不写入源 `.eprj3` 目录内）。
 
 | 序号 | MCP 工具名 | CLI 子命令 | 职责与确定性约束 |
 | --- | --- | --- | --- |
@@ -94,7 +94,7 @@ MCP Server 与 CLI 共用 `validation.py` 严格校验与纯标准库核心引�
 | 2 | `check_fab_gates` | `jlc-fabgate fab-gates` | 分开报告产线可行性、2026 免费打样券、经济型 SMT 准入、`<70×70` 拼板耦合与隐性加价 |
 | 3 | `check_pcb_dfm` | `jlc-fabgate dfm` | PCB 物理级 DFM 5 大检查（DFM-01–DFM-05，含含弧/带洞 `POURED.pourFill` 与跨网最小铜距）；显式返回剩余 `uncovered_checks` 与 `requires_native_drc: true` |
 | 4 | `analyze_bom_cost` | `jlc-fabgate bom-cost` | 1,424 料离线 SQLite 快照匹配、SMD/THT/DNP/非BOM 拆分、整数分精算、双面 ¥400 构成与差价费预警（未知返回 `null` 绝不补零） |
-| 5 | `check_safety_guardrails` | `jlc-fabgate guardrails` | 敏感引脚硬锁、1117 低 ESR 拦截、高压轨 MLCC 偏置预警与同料号全消除净收益复核 |
+| 5 | `check_safety_guardrails` | `jlc-fabgate guardrails` | 敏感引脚硬锁、1117 低 ESR 拦截、高压轨 MLCC 偏置预警与同料号全消除净收益复核（鲜度未核实候选单独计入 `conditional_saving_fen`，不混入 `total_verified_saving_fen`） |
 | 6 | `audit_board` | `jlc-fabgate audit` | 一键串联全部检查，输出 Markdown/JSON 报告、确定性防注入 **`agent_actions`**、**`eval_metrics`（上下文压缩比）**、**`electrical_margins`（Top 5 只读建议）**、`uncovered_checks`、`data_trust_notice` 与 SHA-256 零变动校验（`0` / `2` / `3`） |
 | 7 | `diff_gate_reports` | `jlc-fabgate diff` | 对比修板前后两份 `audit_board` 报告（对象或本地 JSON 路径），输出 `verdict`（`improved_to_pass` / `improved_still_blocked` / `unchanged` / `regressed`）、`exit_code` 跃迁、`agent_actions` 差集、`DFM-01`–`DFM-05` 状态变化与整数分费用差值（非法输入退出码 `3` / `isError=true`） |
 | — | *(CLI 独有)* | `jlc-fabgate emit-lceda-script` | 从 `agent_actions` 生成 100% 只读、防 shell 注入的审查用修复清单与步骤（支持 `--format text\|json` 与目录外 `--out`；绝不修改源 `.eprj3`） |

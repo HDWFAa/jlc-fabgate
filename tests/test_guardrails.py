@@ -79,10 +79,14 @@ class GuardrailsTest(unittest.TestCase):
         self.assertEqual(by_ref["R1"]["state"], "BLOCKED")
         self.assertEqual(by_ref["R2"]["whole_part_override"], "ZERO_SAVING_PARTIAL_ELIMINATION")
         self.assertIsNone(by_ref["R2"]["recommended_replacement"])
-        # R3 (C60491) has no blocked sibling -> safe candidate (standalone guardrails does NOT price savings: None)
+        # R3 (C60491) has no blocked sibling -> safe candidate; unconfirmed freshness splits out of verified savings.
         self.assertEqual(by_ref["R3"]["state"], "CANDIDATE")
         self.assertEqual(by_ref["R3"]["recommended_replacement"]["lcsc"], "C11702")
-        self.assertIsNone(res["summary"]["total_verified_saving_fen"])
+        self.assertEqual(res["summary"]["total_verified_saving_fen"], 0)
+        self.assertIsNone(res["summary"]["conditional_saving_fen"])
+        pe_r3 = next(p for p in res["part_eliminations"] if p["lcsc"] == "C60491")
+        self.assertEqual(pe_r3["status"], "conditional_freshness_review")
+        self.assertFalse(pe_r3["freshness_confirmed"])
         self.assertFalse(res["summary"]["savings_reconciled_by_cost_engine"])
 
     def test_ams1117_output_cap_low_esr_blocked(self):
@@ -177,6 +181,8 @@ class GuardrailsTest(unittest.TestCase):
         self.assertIn("CD00221665", c7_msgs)
         self.assertIn("CL=(CL1*CL2)/(CL1+CL2)+Cs", c7_msgs)
         self.assertIn("5.1 kΩ", r1_msgs)
+        self.assertIn("±10%", r1_msgs)
+        self.assertIn("±5%", r1_msgs)
         self.assertIn("Type-C R2.0 Table 4-25", r1_msgs)
 
     def test_hv_rail_class2_mlcc_dc_bias_and_unknown_rail(self):

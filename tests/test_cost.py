@@ -217,16 +217,61 @@ class BomLedgerBehaviorTest(unittest.TestCase):
         tspi = pub_orders["lckfb-tspi3-20260209-1170"]
         self.assertEqual(tspi["date"], "2026-02-09")
         self.assertEqual(tspi["evidence_level"], "public_case")
+        self.assertEqual(tspi["smt_type"], "inferred")
+        self.assertEqual(tspi["smt_type_inferred"], "standard_double_sided")
+        self.assertEqual(tspi["smt_type_evidence"], "inferred_from_amount_only")
+        self.assertNotIn("验证为", tspi["note"])
         self.assertEqual(tspi["breakdown_fen"]["engineering_fee_fen"], 30000)
         self.assertEqual(tspi["breakdown_fen"]["stencil_fee_fen"], 10000)
         self.assertEqual(tspi["breakdown_fen"]["feeder_fee_fen"], 80000)
         self.assertEqual(tspi["extra_items_from_note_fen"]["test_fixture_fee_fen"], 100000)
         self.assertEqual(tspi["extra_items_from_note_fen"]["xray_fee_fen"], 234000)
+        t_bd = tspi["breakdown_fen"]
+        t_ex = tspi["extra_items_from_note_fen"]
+        listed_7 = (
+            t_bd["engineering_fee_fen"]
+            + t_bd["stencil_fee_fen"]
+            + t_bd["feeder_fee_fen"]
+            + t_bd["solder_joint_fee_fen"]
+            + t_ex["tht_solder_joint_fee_fen"]
+            + t_ex["test_fixture_fee_fen"]
+            + t_ex["xray_fee_fen"]
+        )
+        remaining_6 = (
+            t_ex["baking_fee_fen"]
+            + t_ex["nitrogen_fee_fen"]
+            + t_ex["other_fee_fen"]
+            + t_ex["packaging_fee_fen"]
+            + t_ex["tht_engineering_fee_fen"]
+            + t_ex["dfm_fee_fen"]
+        )
+        self.assertEqual(listed_7, t_ex["listed_7_smt_items_sum_fen"])
+        self.assertEqual(remaining_6, 552620)
+        self.assertEqual(remaining_6, t_ex["remaining_6_smt_items_sum_fen"])
+        self.assertEqual(listed_7 + remaining_6, t_bd["smt_processing_total_fen"])
         self.assertIsNone(tspi["breakdown_fen"]["diff_fee_fen"])
         self.assertTrue(tspi["source_url"].startswith("https://wiki.lckfb.com/"))
+
         fdb = pub_orders["lckfb-fdb-1000"]
         self.assertEqual(fdb["evidence_level"], "public_case")
         self.assertTrue(fdb["source_url"].startswith("https://wiki.lckfb.com/"))
+        self.assertIn("2025-12-25", fdb["pricing_basis_note"])
+        f_bd = fdb["breakdown_fen"]
+        f_ex = fdb["extra_items_from_note_fen"]
+        fdb_7_sum = (
+            f_bd["solder_joint_fee_fen"]
+            + f_ex["tht_solder_joint_fee_fen"]
+            + f_bd["stencil_fee_fen"]
+            + f_ex["xray_fee_fen"]
+            + f_ex["smt_combined_eng_feeder_packaging_fen"]
+            + f_ex["baking_clean_fee_fen"]
+            + f_ex["dfm_fee_fen"]
+        )
+        self.assertEqual(fdb_7_sum, 3944053)
+        self.assertEqual(fdb_7_sum, f_ex["smt_items_sum_fen"])
+        self.assertEqual(f_ex["smt_processing_excl_parts_fen"] - fdb_7_sum, 2000)
+        self.assertEqual(f_ex["source_unexplained_delta_fen"], 2000)
+        self.assertEqual(f_ex["smt_processing_excl_parts_fen"] + f_bd["components_fee_fen"], f_ex["smt_total_with_mall_parts_fen"])
         self.assertIn("partial", sample["reconciliation_gap_note"])
 
     def test_diff_fee_exit_policy_matrix(self):

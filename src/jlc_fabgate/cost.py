@@ -17,7 +17,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from .catalog import is_part_verified
+from .catalog import is_part_fresh_verified, is_part_verified
 from .validation import validate_order_config
 
 
@@ -221,7 +221,8 @@ def analyze_bom_cost(
     extended_count = 0
     unknown_count = 0
     effective_part_lib: dict[str, str] = {}
-    eliminable_swaps: dict[str, str] = {}  # orig_lcsc -> verified_basic_rep_lcsc
+    eliminable_swaps: dict[str, str] = {}  # orig_lcsc -> fresh-verified basic_rep_lcsc
+    conditional_swaps: dict[str, str] = {}  # orig_lcsc -> verified-but-stale/missing-freshness basic_rep_lcsc
 
     def _effective_library_for(lcsc_code: str) -> tuple[str, dict[str, Any] | None, str]:
         if lcsc_code in overrides:
@@ -266,13 +267,16 @@ def analyze_bom_cost(
         elimination_status = "not_applicable"
         replacement = None
         elimination_reason = ""
+        freshness_confirmed = False
+        freshness_warning: str | None = None
 
         if library == "extended":
             if elim_info is not None:
                 elimination_status = elim_info["status"]
                 replacement = elim_info.get("replacement")
                 elimination_reason = elim_info.get("reason", "")
-                if elimination_status == "full_elimination_safe" and replacement and replacement.get("lcsc"):
+                freshness_warning = elim_info.get("freshness_warning")
+                if elimination_status in ("full_elimination_safe", "conditional_freshness_review") and replacement and replacement.get("lcsc"):
                     rep_lcsc = str(replacement["lcsc"]).strip().upper()
                     rep_lib, rep_entry, rep_src = _effective_library_for(rep_lcsc)
                     orig_verified = (lib_source == "user_override") or (
@@ -281,20 +285,46 @@ def analyze_bom_cost(
                     rep_verified = (rep_src == "user_override") or (
                         rep_entry is not None and is_part_verified(rep_entry)
                     )
+                    orig_fresh_ok = (lib_source == "user_override") or (
+                        cat_entry is not None and is_part_fresh_verified(cat_entry)
+                    )
+                    rep_fresh_ok = (rep_src == "user_override") or (
+                        rep_entry is not None and is_part_fresh_verified(rep_entry)
+                    )
                     if rep_lib != "basic":
                         elimination_status = "blocked_by_override_or_library"
                         replacement = None
+                        freshness_warning = None
                         elimination_reason = (
                             f"替换目标 {rep_lcsc} 当前有效库归属为 '{rep_lib}'（非基础库），已取消自动换料与收益计算"
                         )
                     elif not orig_verified or not rep_verified:
                         elimination_status = "needs_review_unverified"
                         replacement = None
+                        freshness_warning = None
                         elimination_reason = (
                             f"原器件 {lcsc} 或目标料 {rep_lcsc} 证据状态非 verified，已排除出自动换料与已核实节省金额"
                         )
-                    else:
+                    elif orig_fresh_ok and rep_fresh_ok and elimination_status == "full_elimination_safe":
+                        freshness_confirmed = True
+                        freshness_warning = None
                         eliminable_swaps[part_key] = rep_lcsc
+                    else:
+                        elimination_status = "conditional_freshness_review"
+                        freshness_confirmed = False
+                        if not freshness_warning:
+                            notes: list[str] = []
+                            if not orig_fresh_ok:
+                                orig_fr = (cat_entry.get("freshness") if cat_entry else None) or "missing_freshness"
+                                notes.append(f"原扩展料 {lcsc} 抓取状态={orig_fr}")
+                            if not rep_fresh_ok:
+                                rep_fr = (rep_entry.get("freshness") if rep_entry else None) or "missing_freshness"
+                                notes.append(f"候选料 {rep_lcsc} 抓取状态={rep_fr}")
+                            freshness_warning = (
+                                f"提示：{'；'.join(notes)}，下单前请在立创商城页二次确认库别与参数"
+                                "（仅计入 conditional_saving_fen，不计入 total_safe_saving_fen / total_verified_saving_fen）"
+                            )
+                        conditional_swaps[part_key] = rep_lcsc
             else:
                 elimination_status = "no_candidate"
                 elimination_reason = "离线快照中暂无同规格不降级基础库平替，或未执行护栏评估"
@@ -311,13 +341,17 @@ def analyze_bom_cost(
                 "library_source": lib_source,
                 "cn_verified_status": cat_entry.get("cn_verified_status") if cat_entry else None,
                 "verified_date": cat_entry.get("verified_date") if cat_entry else None,
+                "freshness": cat_entry.get("freshness") if cat_entry else None,
+                "freshness_confirmed": freshness_confirmed,
                 "source_url": cat_entry.get("source_url") if cat_entry else None,
                 "eco_feeder_fee_fen": (
                     0 if library == "basic" else rates.eco_extended if library == "extended" else None
                 ),
                 "elimination_status": elimination_status,
                 "potential_saving_fen": None,
+                "conditional_saving_fen": None,
                 "replacement": replacement,
+                **({"freshness_warning": freshness_warning} if freshness_warning else {}),
                 "elimination_reason": elimination_reason,
             }
         )
@@ -399,10 +433,13 @@ def analyze_bom_cost(
     # Compute exact integer-fen SMT subtotals only when all SMD libraries & K are known.
     eco_subtotal_fen: int | None = None
     eco_after_swap_fen: int | None = None
+    eco_after_conditional_swap_fen: int | None = None
     std_subtotal_fen: int | None = None
     theoretical_threshold_fen: int | None = None
     total_safe_saving_fen: int | None = None
+    conditional_saving_fen: int | None = None
     eliminable_part_count = len(eliminable_swaps) if eco_eligible is True else 0
+    conditional_part_count = len(conditional_swaps) if eco_eligible is True else 0
     eff_k_used: int | None = None
 
     if smd_unique_total > 0 and unknown_count == 0:
@@ -432,7 +469,7 @@ def analyze_bom_cost(
                 eco_subtotal_fen = comp_base.eco_fen
                 std_subtotal_fen = comp_base.std_fen
                 theoretical_threshold_fen = comp_base.threshold_fen
-                # P1-03: recalculate post-swap subtotal from full pre/post-swap unique SMD part set.
+                # P1-03 & C01: calculate verified savings ONLY from fresh-verified / overridden swaps.
                 post_swap_map: dict[str, str] = {}
                 for pk, lib in effective_part_lib.items():
                     if pk in eliminable_swaps:
@@ -445,33 +482,64 @@ def analyze_bom_cost(
                 eco_after_swap_fen = compare(Counts(new_n, new_e, new_k), None, rates).eco_fen
                 if eco_subtotal_fen is not None and eco_after_swap_fen is not None:
                     total_safe_saving_fen = eco_subtotal_fen - eco_after_swap_fen
+
+                # C01: incremental savings from verified-but-stale/missing-freshness candidates (strictly separate).
+                all_swaps = {**eliminable_swaps, **conditional_swaps}
+                post_cond_map: dict[str, str] = {}
+                for pk, lib in effective_part_lib.items():
+                    if pk in all_swaps:
+                        post_cond_map[all_swaps[pk]] = "basic"
+                    else:
+                        post_cond_map[pk] = lib
+                cond_n = len(post_cond_map)
+                cond_e = sum(1 for lib in post_cond_map.values() if lib == "extended")
+                cond_k = min(eff_k_used, cond_e)
+                eco_after_conditional_swap_fen = compare(Counts(cond_n, cond_e, cond_k), None, rates).eco_fen
+                if eco_after_swap_fen is not None and eco_after_conditional_swap_fen is not None:
+                    conditional_saving_fen = eco_after_swap_fen - eco_after_conditional_swap_fen
     elif smd_unique_total == 0:
         if eco_eligible is True:
             eco_subtotal_fen = 0
             eco_after_swap_fen = 0
+            eco_after_conditional_swap_fen = 0
             std_subtotal_fen = 0
             theoretical_threshold_fen = 0
             total_safe_saving_fen = 0
+            conditional_saving_fen = 0
         elif eco_eligible is False:
             std_subtotal_fen = 0
 
-    # Backfill per-group potential_saving_fen strictly from cost-engine recalculation.
+    # Backfill per-group potential_saving_fen (verified only) and conditional_saving_fen separately.
     for p in part_lines:
         pk = p["lcsc"] or ""
         if eco_eligible is not True or eco_subtotal_fen is None or eco_after_swap_fen is None:
             p["potential_saving_fen"] = None
+            p["conditional_saving_fen"] = None
         elif pk in eliminable_swaps:
+            p["conditional_saving_fen"] = 0
             if eff_k_used == 0:
                 p["potential_saving_fen"] = rates.eco_extended
-            elif eliminable_part_count == 1:
+            elif eliminable_part_count == 1 and conditional_part_count == 0:
+                p["potential_saving_fen"] = total_safe_saving_fen
+            elif eliminable_part_count == 1 and eff_k_used is not None and (extended_count - eliminable_part_count - conditional_part_count) >= eff_k_used:
                 p["potential_saving_fen"] = total_safe_saving_fen
             else:
                 # Multiple eliminable groups share unattributed full-reel coupons K > 0.
                 p["potential_saving_fen"] = None
+        elif pk in conditional_swaps:
+            p["potential_saving_fen"] = None
+            if eff_k_used == 0:
+                p["conditional_saving_fen"] = rates.eco_extended
+            elif conditional_part_count == 1 and eliminable_part_count == 0:
+                p["conditional_saving_fen"] = conditional_saving_fen
+            else:
+                p["conditional_saving_fen"] = None
         elif p["elimination_status"] in ("partial_blocked_zero_saving", "all_blocked", "blocked_by_override_or_library"):
             p["potential_saving_fen"] = 0
+            p["conditional_saving_fen"] = 0
         else:
             p["potential_saving_fen"] = None
+            p["conditional_saving_fen"] = None
 
     # Cross-tier comparison & official differential-fee ("差价费") policy.
     x_fen_input = _require_int_fen(order.get("std_minus_eco_other_fen"), "std_minus_eco_other_fen", allow_none=True)
@@ -505,8 +573,11 @@ def analyze_bom_cost(
         theoretical_threshold_fen = None
         eco_subtotal_fen = None
         eco_after_swap_fen = None
+        eco_after_conditional_swap_fen = None
         total_safe_saving_fen = None
+        conditional_saving_fen = None
         eliminable_part_count = 0
+        conditional_part_count = 0
     elif eco_eligible is None:
         cross_tier_recommendation = "unknown"
         verified_x_fen = None
@@ -515,9 +586,12 @@ def analyze_bom_cost(
         eco_subtotal_fen = None
         std_subtotal_fen = None
         eco_after_swap_fen = None
+        eco_after_conditional_swap_fen = None
         theoretical_threshold_fen = None
         total_safe_saving_fen = None
+        conditional_saving_fen = None
         eliminable_part_count = 0
+        conditional_part_count = 0
     elif eco_subtotal_fen is None or std_subtotal_fen is None:
         cross_tier_recommendation = "unknown"
         verified_x_fen = raw_effective_x_fen
@@ -607,6 +681,9 @@ def analyze_bom_cost(
             "cross_tier_recommendation": cross_tier_recommendation,
             "eliminable_extended_parts": eliminable_part_count,
             "total_safe_saving_fen": total_safe_saving_fen,
+            "conditional_eliminable_parts": conditional_part_count,
+            "conditional_saving_fen": conditional_saving_fen,
+            "eco_after_conditional_swap_fen": eco_after_conditional_swap_fen,
         },
         "std_start_breakdown_note": std_start_breakdown_note,
         "diff_fee_warning": diff_fee_warning,

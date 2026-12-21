@@ -274,15 +274,23 @@ class CatalogSwapsTest(unittest.TestCase):
         for amb in ("", None, "16V/25V", "-10V", "50"):
             self.assertIsNone(parse_voltage_v(amb), repr(amb))
 
-        # Power (handles Chinese prefix, fractions, decimal W, avoids model tokens)
+        # Power (handles Chinese prefix, fractions, decimal W, avoids model tokens & slash multi-candidates)
         self.assertEqual(parse_power_mw("功率100mW"), 100.0)
         self.assertEqual(parse_power_mw("1/8W"), 125.0)
         self.assertEqual(parse_power_mw("1/10W"), 100.0)
+        self.assertEqual(parse_power_mw("1/4W"), 250.0)
+        self.assertEqual(parse_power_mw("±1%/1/10W"), 100.0)
         self.assertEqual(parse_power_mw("0.25W"), 250.0)
         self.assertEqual(parse_power_mw("功率1W"), 1000.0)
         self.assertIsNone(parse_power_mw("0402WGF1002TCE"))
         self.assertIsNone(parse_power_mw("WR06X1000FTR"))
         self.assertIsNone(parse_power_mw("100mW 或 250mW"))
+        self.assertIsNone(parse_power_mw("1/10W/1/4W"))
+        self.assertIsNone(parse_power_mw("1/10W / 1/4W"))
+        self.assertIsNone(parse_power_mw("100mW/250mW"))
+        self.assertIsNone(parse_power_mw("1/10/1/4W"))
+        self.assertIsNone(parse_power_mw("0.125W/1/8W"))
+        self.assertIsNone(parse_power_mw("1/10W/100mW"))
         self.assertIsNone(parse_power_mw("无功率说明"))
 
         # Dielectric & cap chemistry
@@ -596,6 +604,202 @@ class CatalogSwapsTest(unittest.TestCase):
                 self.assertEqual(gr["items"][0]["recommended_replacement"]["lcsc"], "C20")
                 self.assertIn("FRESHNESS_CONFIRM_ON_SZLCSC", {r["code"] for r in gr["items"][0]["reasons"]})
                 self.assertIn("freshness_warning", gr["part_eliminations"][0])
+                self.assertEqual(gr["part_eliminations"][0]["status"], "conditional_freshness_review")
+                self.assertFalse(gr["part_eliminations"][0]["freshness_confirmed"])
+
+    def test_c01_freshness_split_verified_vs_conditional_savings(self):
+        import tempfile
+
+        scripts_dir = str(ROOT / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from build_catalog_snapshot import build_from_seed
+        from jlc_fabgate.cost import analyze_bom_cost
+        from jlc_fabgate.guardrails import check_safety_guardrails
+
+        synth = {
+            "schema_version": "1.3",
+            "parts": [
+                {
+                    "lcsc": "C10",
+                    "mpn": "EXT_FRESH",
+                    "category": "resistor",
+                    "package": "0603",
+                    "value_ohms": 1000.0,
+                    "tolerance_pct": 1.0,
+                    "voltage_v": 50.0,
+                    "power_mw": 100.0,
+                    "library": "extended",
+                    "cn_verified_status": "verified",
+                    "source_url": "https://item.szlcsc.com/10.html",
+                    "freshness": "fresh_<=6mo",
+                    "page_crawl_date": "2026-10-01",
+                },
+                {
+                    "lcsc": "C11",
+                    "mpn": "BAS_FRESH",
+                    "category": "resistor",
+                    "package": "0603",
+                    "value_ohms": 1000.0,
+                    "tolerance_pct": 1.0,
+                    "voltage_v": 50.0,
+                    "power_mw": 100.0,
+                    "library": "basic",
+                    "cn_verified_status": "verified",
+                    "source_url": "https://item.szlcsc.com/11.html",
+                    "freshness": "fresh_<=6mo",
+                    "page_crawl_date": "2026-10-02",
+                },
+                {
+                    "lcsc": "C20",
+                    "mpn": "EXT_STALE",
+                    "category": "resistor",
+                    "package": "0603",
+                    "value_ohms": 2000.0,
+                    "tolerance_pct": 1.0,
+                    "voltage_v": 50.0,
+                    "power_mw": 100.0,
+                    "library": "extended",
+                    "cn_verified_status": "verified",
+                    "source_url": "https://item.szlcsc.com/20.html",
+                    "freshness": "stale_or_unknown_crawl",
+                    "page_crawl_date": "2025-12-01",
+                },
+                {
+                    "lcsc": "C21",
+                    "mpn": "BAS_UNK_DATE",
+                    "category": "resistor",
+                    "package": "0603",
+                    "value_ohms": 2000.0,
+                    "tolerance_pct": 1.0,
+                    "voltage_v": 50.0,
+                    "power_mw": 100.0,
+                    "library": "basic",
+                    "cn_verified_status": "verified",
+                    "source_url": "https://item.szlcsc.com/21.html",
+                    "freshness": "unknown_crawl_date",
+                    "page_crawl_date": None,
+                },
+                {
+                    "lcsc": "C30",
+                    "mpn": "EXT_NO_FRESH",
+                    "category": "resistor",
+                    "package": "0603",
+                    "value_ohms": 3000.0,
+                    "tolerance_pct": 1.0,
+                    "voltage_v": 50.0,
+                    "power_mw": 100.0,
+                    "library": "extended",
+                    "cn_verified_status": "verified",
+                    "source_url": "https://item.szlcsc.com/30.html",
+                    "freshness": None,
+                    "page_crawl_date": None,
+                },
+                {
+                    "lcsc": "C31",
+                    "mpn": "BAS_FRESH_3K",
+                    "category": "resistor",
+                    "package": "0603",
+                    "value_ohms": 3000.0,
+                    "tolerance_pct": 1.0,
+                    "voltage_v": 50.0,
+                    "power_mw": 100.0,
+                    "library": "basic",
+                    "cn_verified_status": "verified",
+                    "source_url": "https://item.szlcsc.com/31.html",
+                    "freshness": "fresh_<=6mo",
+                    "page_crawl_date": "2026-10-03",
+                },
+            ],
+        }
+        board = {
+            "components": [
+                {
+                    "designator": "R1",
+                    "lcsc": "C10",
+                    "package": "0603",
+                    "assembly_role": "SMD",
+                    "fitted": True,
+                    "pins": [
+                        {"pin_number": "1", "pin_name": "1", "net": "SIG1"},
+                        {"pin_number": "2", "pin_name": "2", "net": "GND"},
+                    ],
+                },
+                {
+                    "designator": "R2",
+                    "lcsc": "C20",
+                    "package": "0603",
+                    "assembly_role": "SMD",
+                    "fitted": True,
+                    "pins": [
+                        {"pin_number": "1", "pin_name": "1", "net": "SIG2"},
+                        {"pin_number": "2", "pin_name": "2", "net": "GND"},
+                    ],
+                },
+                {
+                    "designator": "R3",
+                    "lcsc": "C30",
+                    "package": "0603",
+                    "assembly_role": "SMD",
+                    "fitted": True,
+                    "pins": [
+                        {"pin_number": "1", "pin_name": "1", "net": "SIG3"},
+                        {"pin_number": "2", "pin_name": "2", "net": "GND"},
+                    ],
+                },
+            ],
+            "netlist": {
+                "SIG1": [{"designator": "R1", "device_name": "R", "pin_number": "1", "pin_name": "1"}],
+                "SIG2": [{"designator": "R2", "device_name": "R", "pin_number": "1", "pin_name": "1"}],
+                "SIG3": [{"designator": "R3", "device_name": "R", "pin_number": "1", "pin_name": "1"}],
+                "GND": [
+                    {"designator": "R1", "device_name": "R", "pin_number": "2", "pin_name": "2"},
+                    {"designator": "R2", "device_name": "R", "pin_number": "2", "pin_name": "2"},
+                    {"designator": "R3", "device_name": "R", "pin_number": "2", "pin_name": "2"},
+                ],
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            seed_p = Path(td) / "seed.json"
+            db_p = Path(td) / "snap.sqlite"
+            seed_p.write_text(json.dumps(synth, ensure_ascii=False), encoding="utf-8", newline="\n")
+            build_from_seed(seed_p, db_p)
+            with OfflineCatalog(db_p) as cat:
+                # 1) Without overrides: only C10->C11 (both fresh_<=6mo) is verified (2000);
+                #    C20->C21 (stale/unknown) and C30->C31 (missing freshness on orig) are conditional (4000).
+                gr = check_safety_guardrails(board, cat)
+                pe_map = {p["lcsc"]: p for p in gr["part_eliminations"]}
+                self.assertEqual(pe_map["C10"]["status"], "full_elimination_safe")
+                self.assertTrue(pe_map["C10"]["freshness_confirmed"])
+                self.assertEqual(pe_map["C20"]["status"], "conditional_freshness_review")
+                self.assertFalse(pe_map["C20"]["freshness_confirmed"])
+                self.assertEqual(pe_map["C30"]["status"], "conditional_freshness_review")
+                self.assertFalse(pe_map["C30"]["freshness_confirmed"])
+                self.assertIn("freshness_warning", pe_map["C20"])
+                self.assertIn("freshness_warning", pe_map["C30"])
+
+                bc = analyze_bom_cost(board["components"], cat, guardrails=gr, order_config={"full_reel_coupon_k": 0})
+                bs = bc["summary"]
+                self.assertEqual(bs["eco_subtotal_fen"], 11000)
+                self.assertEqual(bs["eliminable_extended_parts"], 1)
+                self.assertEqual(bs["total_safe_saving_fen"], 2000)
+                self.assertEqual(bs["eco_after_safe_swap_fen"], 9000)
+                self.assertEqual(bs["conditional_eliminable_parts"], 2)
+                self.assertEqual(bs["conditional_saving_fen"], 4000)
+                self.assertEqual(bs["eco_after_conditional_swap_fen"], 5000)
+
+                # 2) With explicit override confirming C20, C21, C30 -> all 3 move into verified savings (6000)!
+                ov = {"C20": "extended", "C21": "basic", "C30": "extended"}
+                gr_ov = check_safety_guardrails(board, cat, overrides=ov)
+                bc_ov = analyze_bom_cost(
+                    board["components"], cat, guardrails=gr_ov, order_config={"full_reel_coupon_k": 0}, overrides=ov
+                )
+                bs_ov = bc_ov["summary"]
+                self.assertEqual(bs_ov["eliminable_extended_parts"], 3)
+                self.assertEqual(bs_ov["total_safe_saving_fen"], 6000)
+                self.assertEqual(bs_ov["eco_after_safe_swap_fen"], 5000)
+                self.assertEqual(bs_ov["conditional_eliminable_parts"], 0)
+                self.assertEqual(bs_ov["conditional_saving_fen"], 0)
 
 
 if __name__ == "__main__":

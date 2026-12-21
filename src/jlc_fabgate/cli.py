@@ -272,18 +272,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_ins = sub.add_parser("inspect", help="只读解析 .eprj3 工程（对应 inspect_eprj3）")
     p_ins.add_argument("project", type=Path, help=".eprj3 工程目录或索引路径")
     p_ins.add_argument("--board", help="多板工程指定板卡 ID / PCB 标题 / UUID")
+    p_ins.add_argument("--format", choices=["json"], default="json", help="输出格式（固定 json）")
     p_ins.set_defaults(func=_cmd_inspect)
 
     p_fg = sub.add_parser("fab-gates", help="2026 免费打样券与经济型 SMT 工艺门禁（对应 check_fab_gates）")
     p_fg.add_argument("project", type=Path, help=".eprj3 工程目录")
     p_fg.add_argument("--board", help="多板工程指定板卡")
     p_fg.add_argument("--order", type=Path, help="订单条件 JSON 文件")
+    p_fg.add_argument("--format", choices=["json"], default="json", help="输出格式（固定 json）")
     p_fg.set_defaults(func=_cmd_fab_gates)
 
     p_dfm = sub.add_parser("dfm", help="PCB 物理级 DFM 几何与连通性检查（DFM-01–DFM-05，仍未覆盖铺铜异网间距/阻焊桥/丝印压焊盘；对应 check_pcb_dfm）")
     p_dfm.add_argument("project", type=Path, help=".eprj3 工程目录")
     p_dfm.add_argument("--board", help="多板工程指定板卡")
     p_dfm.add_argument("--order", type=Path, help="订单条件 JSON 文件（可含 rail_currents_a）")
+    p_dfm.add_argument("--format", choices=["json"], default="json", help="输出格式（固定 json）")
     p_dfm.set_defaults(func=_cmd_dfm)
 
     p_bc = sub.add_parser(
@@ -306,6 +309,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gr.add_argument("--board", help="多板工程指定板卡")
     p_gr.add_argument("--order", type=Path, help="订单条件 JSON 文件（可含 rail_voltages）")
     p_gr.add_argument("--override", type=Path, help="自定义国内库校准 CSV/JSON")
+    p_gr.add_argument("--format", choices=["json"], default="json", help="输出格式（固定 json）")
     p_gr.set_defaults(func=_cmd_guardrails)
 
     p_au = sub.add_parser("audit", help="一键执行完整投板闸门审计并输出 agent_actions（DFM-01–DFM-05，仍需原生 DRC；对应 audit_board）")

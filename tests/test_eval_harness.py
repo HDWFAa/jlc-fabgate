@@ -588,6 +588,351 @@ class EvalHarnessTest(unittest.TestCase):
             self.assertEqual(json.loads(proc_json.stdout), emitted)
             self.assertEqual(sha_before, compute_dir_sha256(proj))
 
+    # ------------------------------------------------------------------
+    # 5. Batch B regressions: E01, E02, E03, E04, E05, E06, E07, P2-02
+    # ------------------------------------------------------------------
+
+    def test_e01_e02_e05_p2_02_diff_hardening_and_dfm05_deltas(self):
+        # E01: invalid exit codes (9, bool, negative) and status/exit_code mismatch rejected.
+        valid = _sample_report()
+        invalid_reports = [
+            _sample_report(exit_code=9, status="ok"),
+            _sample_report(exit_code=1, status="ok"),
+            _sample_report(exit_code=True, status="ok"),  # type: ignore[arg-type]
+            _sample_report(exit_code=0, status="error"),
+            _sample_report(exit_code=2, status="ok"),
+            _sample_report(exit_code=3, status="needs_attention"),
+            # E02: duplicate action_id within single report rejected.
+            _sample_report(
+                exit_code=2,
+                status="needs_attention",
+                actions=[_act("DUP-1", "P2_DFM_WARN"), _act("DUP-1", "P0_BLOCKER")],
+            ),
+            _sample_report(
+                exit_code=2,
+                status="needs_attention",
+                actions=[_act("DUP-2", "P2_DFM_WARN"), _act(" DUP-2 ", "P2_DFM_WARN")],
+            ),
+        ]
+        for bad in invalid_reports:
+            with self.subTest(bad=bad["exit_code"], status=bad["status"]), self.assertRaises(ValueError):
+                diff_gate_reports(valid, bad)
+            with self.assertRaises(ValueError):
+                diff_gate_reports(bad, valid)
+
+        # E01: 2 -> 3 with error / readonly_violation and empty actions MUST be regressed (never "eliminated N P0").
+        b_p0 = _sample_report(
+            exit_code=2,
+            status="needs_attention",
+            actions=[_act("ACT-P0-1", "P0_BLOCKER")],
+            dfm_status="FAIL",
+            fail_count=1,
+        )
+        for fatal_status in ("error", "readonly_violation"):
+            a_fatal = {
+                "tool": "jlc-fabgate",
+                "version": "1.1.0",
+                "exit_code": 3,
+                "status": fatal_status,
+                "pcb_dfm": None,
+                "bom_cost": None,
+                "agent_actions": [],
+            }
+            d_fatal = diff_gate_reports(b_p0, a_fatal)
+            self.assertEqual(d_fatal["verdict"], "regressed", fatal_status)
+            self.assertFalse(d_fatal["comparable"])
+            self.assertEqual(d_fatal["actions_delta"]["resolved_count"], 0)
+            self.assertEqual(d_fatal["actions_delta"]["resolved"], [])
+            self.assertIsNone(d_fatal["actions_delta"]["by_priority"]["P0_BLOCKER"]["delta"])
+            self.assertNotIn("消除了", d_fatal["verdict_reason"])
+            self.assertNotRegex(d_fatal["verdict_reason"], r"消除\s*\d+")
+            self.assertIn("禁止将缺失动作视为已消除", d_fatal["verdict_reason"])
+            self.assertNotIn("无回归", d_fatal["verdict_reason"])
+            md_fatal = render_diff_markdown(d_fatal)
+            self.assertIn("不可比", md_fatal)
+
+        # Both exit 3 -> comparable=False, unchanged (not claiming identical metrics)
+        a_err_b = {"tool": "jlc-fabgate", "exit_code": 3, "status": "error", "agent_actions": []}
+        d_both_err = diff_gate_reports(a_err_b, copy.deepcopy(a_err_b))
+        self.assertFalse(d_both_err["comparable"])
+        self.assertEqual(d_both_err["verdict"], "unchanged")
+        self.assertIn("不可比较", d_both_err["verdict_reason"])
+
+        # E02: same action_id escalated from P2_DFM_WARN -> P0_BLOCKER (2 -> 2) MUST be regressed!
+        b_esc = _sample_report(
+            exit_code=2,
+            status="needs_attention",
+            actions=[_act("ACT-X", "P2_DFM_WARN", code="CROSS_NET_CLEARANCE_WARN")],
+            dfm_status="WARN",
+            warn_count=1,
+            fail_count=0,
+        )
+        a_esc = _sample_report(
+            exit_code=2,
+            status="needs_attention",
+            actions=[_act("ACT-X", "P0_BLOCKER", code="CROSS_NET_SHORT")],
+            dfm_status="FAIL",
+            warn_count=0,
+            fail_count=0,  # deliberately keep fail_count same to isolate escalation rule
+        )
+        d_esc = diff_gate_reports(b_esc, a_esc)
+        self.assertEqual(d_esc["verdict"], "regressed")
+        self.assertEqual(d_esc["actions_delta"]["escalated_to_p0_count"], 1)
+        self.assertEqual(d_esc["actions_delta"]["escalated_actions"][0]["action_id"], "ACT-X")
+        self.assertEqual(d_esc["actions_delta"]["escalated_actions"][0]["before_priority"], "P2_DFM_WARN")
+        self.assertEqual(d_esc["actions_delta"]["escalated_actions"][0]["after_priority"], "P0_BLOCKER")
+        self.assertTrue(d_esc["actions_delta"]["escalated_actions"][0]["rule_code_changed"])
+        self.assertEqual(len(d_esc["actions_delta"]["rule_changed_actions"]), 1)
+
+        # E05: WARN 1->3 and min_edge 0.5->0.1 mm must appear in quality_regressions and never say "无回归".
+        b_q = _sample_report(exit_code=2, status="needs_attention", actions=[_act("ACT-W1", "P2_DFM_WARN")], warn_count=1, min_edge_mm=0.5)
+        a_q = _sample_report(exit_code=2, status="needs_attention", actions=[], warn_count=3, min_edge_mm=0.1)
+        d_q = diff_gate_reports(b_q, a_q)
+        self.assertEqual(d_q["verdict"], "improved_still_blocked")
+        self.assertNotIn("无回归", d_q["verdict_reason"])
+        self.assertTrue(any("warn_count" in msg for msg in d_q["quality_regressions"]))
+        self.assertTrue(any("最小板边铜距" in msg for msg in d_q["quality_regressions"]))
+
+        b_warn_only = _sample_report(exit_code=2, status="needs_attention", warn_count=1)
+        a_warn_only = _sample_report(exit_code=2, status="needs_attention", warn_count=3)
+        d_wo = diff_gate_reports(b_warn_only, a_warn_only)
+        self.assertEqual(d_wo["verdict"], "unchanged")
+        self.assertTrue(d_wo["quality_regressions"])
+        self.assertNotIn("无回归", d_wo["verdict_reason"])
+
+        # P2-02: DFM-05 numeric deltas (pre-/post-aggregation) + short increase forces regressed.
+        b_d5 = _sample_report(exit_code=2, status="needs_attention", dfm_status="WARN", fail_count=0, warn_count=1)
+        b_d5["pcb_dfm"]["summary"].update(
+            {
+                "cross_net_short_count": 0,
+                "cross_net_clearance_fail_count": 0,
+                "cross_net_clearance_warn_count": 10,
+                "raw_warn_pair_count": 1017,
+                "grouped_warn_count": 10,
+                "raw_fail_pair_count": 0,
+                "min_cross_net_clearance_mm": 0.10151,
+            }
+        )
+        a_d5 = copy.deepcopy(b_d5)
+        a_d5["pcb_dfm"]["summary"].update(
+            {
+                "cross_net_short_count": 1,
+                "cross_net_clearance_fail_count": 2,
+                "cross_net_clearance_warn_count": 4,
+                "raw_warn_pair_count": 500,
+                "grouped_warn_count": 4,
+                "raw_fail_pair_count": 3,
+                "min_cross_net_clearance_mm": 0.0,
+            }
+        )
+        d_d5 = diff_gate_reports(b_d5, a_d5)
+        self.assertEqual(d_d5["verdict"], "regressed")
+        dd = d_d5["dfm_delta"]
+        self.assertEqual(dd["cross_net_short_count"], {"before": 0, "after": 1, "delta": 1})
+        self.assertEqual(dd["cross_net_clearance_fail_count"], {"before": 0, "after": 2, "delta": 2})
+        self.assertEqual(dd["cross_net_clearance_warn_count"], {"before": 10, "after": 4, "delta": -6})
+        self.assertEqual(dd["cross_net_raw_warn_pair_count"], {"before": 1017, "after": 500, "delta": -517})
+        self.assertEqual(dd["cross_net_grouped_warn_count"], {"before": 10, "after": 4, "delta": -6})
+        self.assertEqual(dd["cross_net_raw_fail_pair_count"], {"before": 0, "after": 3, "delta": 3})
+        self.assertAlmostEqual(dd["min_cross_net_clearance_mm"]["delta_mm"], -0.10151, places=5)
+        md_d5 = render_diff_markdown(d_d5)
+        self.assertIn("DFM-05 跨网指标", md_d5)
+
+    def test_e03_resistor_parser_0r0_milliohm_and_audit_isolation(self):
+        from unittest.mock import patch
+
+        from jlc_fabgate.eval_harness import _parse_resistor_ohms_text
+
+        self.assertEqual(_parse_resistor_ohms_text("0R"), 0.0)
+        self.assertEqual(_parse_resistor_ohms_text("0R0"), 0.0)
+        self.assertEqual(_parse_resistor_ohms_text("0Ω"), 0.0)
+        self.assertEqual(_parse_resistor_ohms_text("0ohm"), 0.0)
+        self.assertEqual(_parse_resistor_ohms_text("0.0R"), 0.0)
+        self.assertAlmostEqual(_parse_resistor_ohms_text("10mΩ"), 0.01)
+        self.assertAlmostEqual(_parse_resistor_ohms_text("10mOHM"), 0.01)
+        self.assertAlmostEqual(_parse_resistor_ohms_text("10mR"), 0.01)
+        self.assertAlmostEqual(_parse_resistor_ohms_text("10MΩ"), 10_000_000.0)
+        self.assertAlmostEqual(_parse_resistor_ohms_text("10MOHM"), 10_000_000.0)
+        self.assertAlmostEqual(_parse_resistor_ohms_text("4K7"), 4700.0)
+        self.assertAlmostEqual(_parse_resistor_ohms_text("4R7"), 4.7)
+        self.assertIsNone(_parse_resistor_ohms_text("10kΩ ±1%"))
+
+        # EM-01 & EM-02 with 0R0 direct short -> explicit fail (no ZeroDivisionError)
+        comps = [
+            {"designator": "J1", "device_name": "TYPE-C-16P", "fitted": True, "pins": [{"pin_name": "CC1", "net": "CC1"}, {"pin_name": "CC2", "net": "CC2"}]},
+            {"designator": "R1", "value": "0R0", "fitted": True, "pins": [{"pin_name": "1", "net": "CC1"}, {"pin_name": "2", "net": "GND"}]},
+            {"designator": "R2", "value": "5.1k", "fitted": True, "pins": [{"pin_name": "1", "net": "CC2"}, {"pin_name": "2", "net": "GND"}]},
+            {"designator": "R3", "value": "0R0", "fitted": True, "pins": [{"pin_name": "1", "net": "SDA"}, {"pin_name": "2", "net": "3V3"}]},
+            {"designator": "R4", "value": "4.7k", "fitted": True, "pins": [{"pin_name": "1", "net": "SCL"}, {"pin_name": "2", "net": "3V3"}]},
+        ]
+        nl = {
+            "CC1": [{"designator": "J1", "pin_name": "CC1"}, {"designator": "R1", "pin_name": "1"}],
+            "CC2": [{"designator": "J1", "pin_name": "CC2"}, {"designator": "R2", "pin_name": "1"}],
+            "SDA": [{"designator": "R3", "pin_name": "1"}],
+            "SCL": [{"designator": "R4", "pin_name": "1"}],
+            "GND": [{"designator": "R1", "pin_name": "2"}, {"designator": "R2", "pin_name": "2"}],
+            "3V3": [{"designator": "R3", "pin_name": "2"}, {"designator": "R4", "pin_name": "2"}],
+        }
+        em = evaluate_electrical_margins({"components": comps, "netlist": nl}, catalog=None)
+        self.assertEqual(em["checks"][0]["status"], "fail")
+        self.assertEqual(em["checks"][1]["status"], "fail")
+        self.assertEqual(em["checks"][1]["details"]["pairs"][0]["lines"]["SDA"]["effective_ohms"], 0.0)
+
+        # audit.py isolates unexpected exceptions from evaluate_electrical_margins without breaking SHA verification.
+        f1 = FIXTURES / "fixture1_small_2layer"
+        with patch("jlc_fabgate.audit.evaluate_electrical_margins", side_effect=RuntimeError("boom")):
+            res_iso = audit_board(f1, order_config={"full_reel_coupon_k": 0})
+        self.assertEqual(res_iso["exit_code"], 0)
+        self.assertIs(res_iso["readonly_sha256_verified"], True)
+        self.assertEqual(res_iso["electrical_margins"]["status"], "error")
+        self.assertIn("RuntimeError: boom", res_iso["electrical_margins"]["error"])
+        md_iso = render_audit_markdown(res_iso)
+        self.assertIn("已隔离", md_iso)
+
+        # Real board in-memory 0R0 test (prompt-badge-4layer if available)
+        badge_dir = (
+            Path.home()
+            / ".gemini"
+            / "antigravity"
+            / "brain"
+            / "d44529bc-8b28-4016-848c-cf25dccb9372"
+            / "scratch"
+            / "refs"
+            / "badge-4layer"
+            / "board"
+            / "rev3-4layer"
+        )
+        if badge_dir.exists():
+            from jlc_fabgate.parser import inspect_eprj3 as _real_inspect
+
+            def _patched_inspect(path, board_id=None):
+                insp = _real_inspect(path, board_id=board_id)
+                for c in insp.get("components") or []:
+                    if c.get("designator") in ("R1", "R2"):
+                        c["lcsc"] = None
+                        c["value"] = "0R0"
+                return insp
+
+            with patch("jlc_fabgate.audit.inspect_eprj3", side_effect=_patched_inspect):
+                res_b = audit_board(badge_dir, order_config={"full_reel_coupon_k": 0})
+            self.assertIs(res_b["readonly_sha256_verified"], True)
+            self.assertIn(res_b["exit_code"], (0, 2))
+            self.assertNotEqual(res_b["electrical_margins"].get("status"), "error")
+
+    def test_e04_e07_parallel_unknown_cap_both_ends_mcu_identity_and_cc_wording(self):
+        cat = _FakeCatalog(
+            {
+                "R5K1": {"category": "resistor", "value_ohms": 5100.0},
+                "R4K7": {"category": "resistor", "value_ohms": 4700.0},
+                "R10K": {"category": "resistor", "value_ohms": 10000.0},
+                "R100K": {"category": "resistor", "value_ohms": 100000.0},
+                "C6V3": {"category": "capacitor", "voltage_v": 6.3},
+            }
+        )
+        # EM-01: CC1 = 5.1k || unknown, CC2 = 5.1k -> skipped_missing_input (NOT pass!)
+        comps_cc_unk = [
+            {"designator": "J1", "device_name": "TYPE-C", "fitted": True, "pins": [{"pin_name": "CC1", "net": "CC1"}, {"pin_name": "CC2", "net": "CC2"}]},
+            {"designator": "R1", "lcsc": "R5K1", "fitted": True, "pins": [{"pin_name": "1", "net": "CC1"}, {"pin_name": "2", "net": "GND"}]},
+            {"designator": "R2", "value": "", "fitted": True, "pins": [{"pin_name": "1", "net": "CC1"}, {"pin_name": "2", "net": "GND"}]},
+            {"designator": "R3", "lcsc": "R5K1", "fitted": True, "pins": [{"pin_name": "1", "net": "CC2"}, {"pin_name": "2", "net": "GND"}]},
+        ]
+        nl_cc = {
+            "CC1": [{"designator": "J1", "pin_name": "CC1"}, {"designator": "R1", "pin_name": "1"}, {"designator": "R2", "pin_name": "1"}],
+            "CC2": [{"designator": "J1", "pin_name": "CC2"}, {"designator": "R3", "pin_name": "1"}],
+            "GND": [{"designator": "R1", "pin_name": "2"}, {"designator": "R2", "pin_name": "2"}, {"designator": "R3", "pin_name": "2"}],
+        }
+        r_cc_skip = evaluate_electrical_margins({"components": comps_cc_unk, "netlist": nl_cc}, catalog=cat)
+        self.assertEqual(r_cc_skip["checks"][0]["status"], "skipped_missing_input")
+
+        # Keep independent violation on CC2 (10k -> warn, plus unified ±5% vs ±10% wording!)
+        comps_cc_warn = copy.deepcopy(comps_cc_unk)
+        comps_cc_warn[3]["lcsc"] = "R10K"
+        r_cc_warn = evaluate_electrical_margins({"components": comps_cc_warn, "netlist": nl_cc}, catalog=cat)
+        self.assertEqual(r_cc_warn["checks"][0]["status"], "warn")
+        cc_msg = " ".join(r_cc_warn["checks"][0]["details"]["connectors"][0]["issues"])
+        self.assertIn("±5%", cc_msg)
+        self.assertIn("±10%", cc_msg)
+
+        # EM-02: SDA = 4.7k || unknown, SCL = 4.7k -> skipped_missing_input; SCL = 100k -> warn preserved.
+        comps_i2c_unk = [
+            {"designator": "R1", "lcsc": "R4K7", "fitted": True, "pins": [{"pin_name": "1", "net": "SDA"}, {"pin_name": "2", "net": "3V3"}]},
+            {"designator": "R2", "value": "", "fitted": True, "pins": [{"pin_name": "1", "net": "SDA"}, {"pin_name": "2", "net": "3V3"}]},
+            {"designator": "R3", "lcsc": "R4K7", "fitted": True, "pins": [{"pin_name": "1", "net": "SCL"}, {"pin_name": "2", "net": "3V3"}]},
+        ]
+        nl_i2c = {
+            "SDA": [{"designator": "R1", "pin_name": "1"}, {"designator": "R2", "pin_name": "1"}],
+            "SCL": [{"designator": "R3", "pin_name": "1"}],
+            "3V3": [{"designator": "R1", "pin_name": "2"}, {"designator": "R2", "pin_name": "2"}, {"designator": "R3", "pin_name": "2"}],
+        }
+        self.assertEqual(
+            evaluate_electrical_margins({"components": comps_i2c_unk, "netlist": nl_i2c}, catalog=cat)["checks"][1]["status"],
+            "skipped_missing_input",
+        )
+        comps_i2c_warn = copy.deepcopy(comps_i2c_unk)
+        comps_i2c_warn[2]["lcsc"] = "R100K"
+        self.assertEqual(
+            evaluate_electrical_margins({"components": comps_i2c_warn, "netlist": nl_i2c}, catalog=cat)["checks"][1]["status"],
+            "warn",
+        )
+
+        # EM-05: 6.3V cap on 5V / SIG_X MUST NOT assume 0V -> skipped_missing_voltage_count=1!
+        comps_cap = [
+            {"designator": "C1", "lcsc": "C6V3", "fitted": True, "pins": [{"pin_name": "1", "net": "5V"}, {"pin_name": "2", "net": "SIG_X"}]},
+        ]
+        em05 = evaluate_electrical_margins({"components": comps_cap, "netlist": {}}, catalog=cat)["checks"][4]
+        self.assertEqual(em05["status"], "skipped_missing_input")
+        self.assertEqual(em05["details"]["evaluated_count"], 0)
+        self.assertEqual(em05["details"]["skipped_missing_voltage_count"], 1)
+        self.assertEqual(len(em05["details"]["skipped_items"]), 1)
+
+        # E07: Power ICs (ME6211 / AMS1117 / TPS54302) with EN tied to GND/3V3 MUST NOT trigger EM-03 MCU warning!
+        comps_pwr = [
+            {"designator": "U1", "device_name": "ME6211C33M5G-N", "fitted": True, "pins": [{"pin_name": "EN", "net": "GND"}]},
+            {"designator": "U2", "device_name": "AMS1117-3.3", "fitted": True, "pins": [{"pin_name": "EN", "net": "3V3"}]},
+            {"designator": "U3", "device_name": "TPS54302", "fitted": True, "pins": [{"pin_name": "EN", "net": "GND"}]},
+        ]
+        nl_pwr = {
+            "GND": [{"designator": "U1", "pin_name": "EN"}, {"designator": "U3", "pin_name": "EN"}],
+            "3V3": [{"designator": "U2", "pin_name": "EN"}],
+            "EN": [{"designator": "U1", "pin_name": "EN"}],
+        }
+        em03_pwr = evaluate_electrical_margins({"components": comps_pwr, "netlist": nl_pwr}, catalog=None)["checks"][2]
+        self.assertEqual(em03_pwr["status"], "skipped_missing_input")
+        self.assertEqual(em03_pwr["details"]["items"], [])
+
+    def test_e06_zero_filesystem_scan_after_sha_after(self):
+        from unittest.mock import patch
+
+        from jlc_fabgate import audit as audit_mod
+
+        call_order: list[str] = []
+        orig_compute = audit_mod.compute_eval_metrics
+        orig_check_after = audit_mod._check_readonly_after
+        orig_finalize = audit_mod.finalize_eval_metrics
+
+        def _wrap_compute(*a, **kw):
+            call_order.append("compute_eval_metrics")
+            return orig_compute(*a, **kw)
+
+        def _wrap_after(*a, **kw):
+            call_order.append("check_readonly_after")
+            return orig_check_after(*a, **kw)
+
+        def _wrap_finalize(*a, **kw):
+            call_order.append("finalize_eval_metrics")
+            return orig_finalize(*a, **kw)
+
+        with (
+            patch.object(audit_mod, "compute_eval_metrics", side_effect=_wrap_compute),
+            patch.object(audit_mod, "_check_readonly_after", side_effect=_wrap_after),
+            patch.object(audit_mod, "finalize_eval_metrics", side_effect=_wrap_finalize),
+        ):
+            res = audit_board(FIXTURES / "fixture1_small_2layer", order_config={"full_reel_coupon_k": 0})
+        self.assertEqual(call_order, ["compute_eval_metrics", "check_readonly_after", "finalize_eval_metrics"])
+        self.assertIs(res["readonly_sha256_verified"], True)
+        self.assertGreater(res["eval_metrics"]["selected_board_bytes"], 0)
+        self.assertGreater(res["eval_metrics"]["audit_json_bytes"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

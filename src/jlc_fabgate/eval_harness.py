@@ -42,6 +42,19 @@ PRIORITIES: tuple[str, ...] = (
     "P2_DFM_WARN",
     "P3_MANUAL_VERIFY",
 )
+_PRIORITY_SEVERITY: dict[str, int] = {
+    "P0_BLOCKER": 3,
+    "P1_COST": 2,
+    "P2_DFM_WARN": 1,
+    "P3_MANUAL_VERIFY": 0,
+}
+ALLOWED_EXIT_CODES: frozenset[int] = frozenset({0, 2, 3})
+_EXIT_CODE_ALLOWED_STATUSES: dict[int, frozenset[str]] = {
+    0: frozenset({"ok"}),
+    2: frozenset({"needs_attention", "needs_board_selection"}),
+    3: frozenset({"error", "readonly_violation"}),
+}
+_FATAL_AUDIT_STATUSES: frozenset[str] = frozenset({"error", "readonly_violation"})
 DFM_RULE_IDS: tuple[str, ...] = ("DFM-01", "DFM-02", "DFM-03", "DFM-04", "DFM-05")
 
 PROJECT_TEXT_EXTENSIONS: frozenset[str] = frozenset(
@@ -79,14 +92,27 @@ _STRAP_NET_TOKEN_RE = re.compile(
     re.IGNORECASE,
 )
 _STRAP_PIN_TOKENS: frozenset[str] = frozenset({"EN", "NRST", "BOOT0", "GPIO0", "CHIP_PU"})
-_RES_VALUE_PREFIX_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s*(M|K|R)?\s*(?:Ω|OHM|OHMS)?$", re.IGNORECASE)
-_RES_VALUE_RSTYLE_RE = re.compile(r"^([0-9]+)(M|K|R)([0-9]+)$", re.IGNORECASE)
+_RES_OHM_SUFFIX_RE = re.compile(r"(?:Ω|OHMS|OHM)$", re.IGNORECASE)
+_RES_VALUE_PREFIX_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)(m[rR]|[mrRkKM])?$")
+_RES_VALUE_RSTYLE_RE = re.compile(r"^([0-9]+)([mrRkKM])([0-9]+)$")
 _RES_DES_RE = re.compile(r"^R\d+", re.IGNORECASE)
 _CAP_DES_RE = re.compile(r"^C\d+", re.IGNORECASE)
-_IC_DES_RE = re.compile(r"^(?:U|IC|MCU)\d*", re.IGNORECASE)
+_POWER_IC_CATEGORIES: frozenset[str] = frozenset({"ic_ldo", "ic_dcdc", "ic_power", "ic_driver"})
+_POWER_IC_RE = re.compile(
+    r"(?:ME62\d\d|XC62\d\d|RT91\d\d|HT75\d\d|AP21\d\d|SPX38\d\d|LP59\d\d|"
+    r"(?:AMS|LM|LD|AZ|AS|AP|NCP|TLV)1117|TPS\d+|MP\d{4}|SY8\d{3}|XL\d{4}|"
+    r"LM25\d\d|LM26\d\d|LM317|LDO|BUCK|BOOST|DC[\-_ ]?DC|REGULATOR|稳压|电源芯片|降压|升压)",
+    re.IGNORECASE,
+)
+_MCU_SOC_RE = re.compile(
+    r"(?:MCU|SOC|ESP32|ESP8266|STM32|STM8|RP2040|RP2350|NRF5\d|RA\d[A-Z]\d|"
+    r"GD32|CH32|ATMEGA|ATTINY|PIC\d|MSP430|SAMD\d|LPC\d|CORTEX|RISC[\-_ ]?V|"
+    r"微控制器|单片机|主控)",
+    re.IGNORECASE,
+)
 
 _CC_NOMINAL_OHMS = 5100.0
-_CC_TOL_FRAC = 0.05  # ±5% around nominal 5.1 kΩ (4845 Ω – 5355 Ω)
+_CC_TOL_FRAC = 0.05  # Internal tighter margin warning (±5%: 4845–5355 Ω); Type-C R2.0 spec tolerance is ±10%.
 _I2C_MIN_OHMS = 1000.0
 _I2C_MAX_OHMS = 10000.0
 _LDO_MAX_POWER_W = 0.5
@@ -171,13 +197,21 @@ def _validate_audit_report(report: Any, label: str = "report") -> dict[str, Any]
         raise ValueError(f"{label} 必须是 JSON 对象，当前类型：{type(report).__name__}")
     if "tool" in report and report["tool"] != "jlc-fabgate":
         raise ValueError(f"{label}.tool 必须为 'jlc-fabgate'，当前值：{report['tool']!r}")
-    if "exit_code" not in report or not _is_strict_int(report["exit_code"]):
-        raise ValueError(f"{label}.exit_code 必须是严格整数（0/2/3）")
+    if "exit_code" not in report or not _is_strict_int(report["exit_code"]) or report["exit_code"] not in ALLOWED_EXIT_CODES:
+        raise ValueError(f"{label}.exit_code 必须是严格整数（0/2/3），禁止 bool 或非法码：{report.get('exit_code')!r}")
     if "status" not in report or not isinstance(report["status"], str) or not report["status"].strip():
         raise ValueError(f"{label}.status 必须是非空字符串")
+    exit_code_val = int(report["exit_code"])
+    status_val = report["status"].strip()
+    allowed_statuses = _EXIT_CODE_ALLOWED_STATUSES[exit_code_val]
+    if status_val not in allowed_statuses:
+        raise ValueError(
+            f"{label}.status ({status_val!r}) 与 exit_code ({exit_code_val}) 不一致；允许值：{sorted(allowed_statuses)}"
+        )
     actions = report.get("agent_actions")
     if not isinstance(actions, list):
         raise ValueError(f"{label}.agent_actions 必须是列表")
+    seen_action_ids: set[str] = set()
     for idx, act in enumerate(actions):
         if not isinstance(act, dict):
             raise ValueError(f"{label}.agent_actions[{idx}] 必须是对象")
@@ -185,6 +219,10 @@ def _validate_audit_report(report: Any, label: str = "report") -> dict[str, Any]
         prio = act.get("priority")
         if not isinstance(aid, str) or not aid.strip():
             raise ValueError(f"{label}.agent_actions[{idx}].action_id 必须是非空字符串")
+        aid_s = aid.strip()
+        if aid_s in seen_action_ids:
+            raise ValueError(f"{label}.agent_actions 存在重复 action_id：{aid_s!r}")
+        seen_action_ids.add(aid_s)
         if not isinstance(prio, str) or not prio.strip():
             raise ValueError(f"{label}.agent_actions[{idx}].priority 必须是非空字符串")
 
@@ -196,7 +234,19 @@ def _validate_audit_report(report: Any, label: str = "report") -> dict[str, Any]
         if ds is not None and not isinstance(ds, dict):
             raise ValueError(f"{label}.pcb_dfm.summary 必须是对象或 null")
         if isinstance(ds, dict):
-            for int_k in ("pass_count", "warn_count", "fail_count", "routed_net_count", "total_net_count"):
+            for int_k in (
+                "pass_count",
+                "warn_count",
+                "fail_count",
+                "routed_net_count",
+                "total_net_count",
+                "cross_net_short_count",
+                "cross_net_clearance_fail_count",
+                "cross_net_clearance_warn_count",
+                "raw_warn_pair_count",
+                "grouped_warn_count",
+                "raw_fail_pair_count",
+            ):
                 if int_k in ds and ds[int_k] is not None and not _is_strict_int(ds[int_k]):
                     raise ValueError(f"{label}.pcb_dfm.summary.{int_k} 必须是整数或 null")
 
@@ -250,49 +300,127 @@ def diff_gate_reports(before_report: dict[str, Any], after_report: dict[str, Any
 
     before_exit = int(before["exit_code"])
     after_exit = int(after["exit_code"])
+    before_status = str(before["status"]).strip()
+    after_status = str(after["status"]).strip()
 
-    before_actions_map: dict[str, dict[str, Any]] = {}
-    for a in before["agent_actions"]:
-        before_actions_map.setdefault(str(a["action_id"]), a)
-    after_actions_map: dict[str, dict[str, Any]] = {}
-    for a in after["agent_actions"]:
-        after_actions_map.setdefault(str(a["action_id"]), a)
+    before_fatal = before_exit == 3 or before_status in _FATAL_AUDIT_STATUSES
+    after_fatal = after_exit == 3 or after_status in _FATAL_AUDIT_STATUSES
+    after_entered_fatal = (after_exit == 3 and before_exit != 3) or (
+        after_status in _FATAL_AUDIT_STATUSES and before_status not in _FATAL_AUDIT_STATUSES
+    )
+    comparable = not (before_fatal or after_fatal)
+
+    before_actions_map: dict[str, dict[str, Any]] = {
+        str(a["action_id"]).strip(): a for a in before["agent_actions"]
+    }
+    after_actions_map: dict[str, dict[str, Any]] = {
+        str(a["action_id"]).strip(): a for a in after["agent_actions"]
+    }
 
     before_ids = set(before_actions_map)
     after_ids = set(after_actions_map)
-    resolved_ids = sorted(before_ids - after_ids)
-    remaining_ids = sorted(before_ids & after_ids)
-    new_ids = sorted(after_ids - before_ids)
+    if comparable:
+        resolved_ids = sorted(before_ids - after_ids)
+        remaining_ids = sorted(before_ids & after_ids)
+        new_ids = sorted(after_ids - before_ids)
+    else:
+        # Never treat missing actions from an error / readonly_violation report as resolved!
+        resolved_ids = []
+        remaining_ids = sorted(before_ids & after_ids)
+        new_ids = sorted(after_ids - before_ids)
 
-    by_priority: dict[str, dict[str, int]] = {}
+    by_priority: dict[str, dict[str, int | None]] = {}
     for prio in PRIORITIES:
-        b_cnt = sum(1 for a in before["agent_actions"] if a["priority"] == prio)
-        a_cnt = sum(1 for a in after["agent_actions"] if a["priority"] == prio)
-        by_priority[prio] = {"before": b_cnt, "after": a_cnt, "delta": a_cnt - b_cnt}
+        b_cnt = sum(1 for a in before_actions_map.values() if a["priority"] == prio)
+        a_cnt = sum(1 for a in after_actions_map.values() if a["priority"] == prio)
+        by_priority[prio] = {
+            "before": b_cnt,
+            "after": a_cnt,
+            "delta": (a_cnt - b_cnt) if comparable else None,
+        }
 
     new_p0_ids = [aid for aid in new_ids if after_actions_map[aid]["priority"] == "P0_BLOCKER"]
 
-    # DFM delta
+    escalated_actions: list[dict[str, Any]] = []
+    escalated_to_p0_ids: list[str] = []
+    rule_changed_actions: list[dict[str, Any]] = []
+    for aid in remaining_ids:
+        b_act = before_actions_map[aid]
+        a_act = after_actions_map[aid]
+        b_prio = str(b_act["priority"])
+        a_prio = str(a_act["priority"])
+        b_rule = str(b_act.get("rule_code") or "")
+        a_rule = str(a_act.get("rule_code") or "")
+        b_rank = _PRIORITY_SEVERITY.get(b_prio, -1)
+        a_rank = _PRIORITY_SEVERITY.get(a_prio, -1)
+        is_to_p0 = a_prio == "P0_BLOCKER" and b_prio != "P0_BLOCKER"
+        is_prio_escalated = (a_rank > b_rank) or is_to_p0
+        is_rule_changed = b_rule != a_rule
+        if is_prio_escalated:
+            entry = {
+                "action_id": sanitize_untrusted_text(aid, max_len=64),
+                "before_priority": sanitize_untrusted_text(b_prio, max_len=32),
+                "after_priority": sanitize_untrusted_text(a_prio, max_len=32),
+                "before_rule_code": sanitize_untrusted_text(b_rule, max_len=64),
+                "after_rule_code": sanitize_untrusted_text(a_rule, max_len=64),
+                "rule_code_changed": is_rule_changed,
+                "escalated_to_p0": is_to_p0,
+                "summary": sanitize_untrusted_text(a_act.get("summary"), max_len=180),
+            }
+            escalated_actions.append(entry)
+            if is_to_p0:
+                escalated_to_p0_ids.append(aid)
+        if is_rule_changed:
+            rule_changed_actions.append(
+                {
+                    "action_id": sanitize_untrusted_text(aid, max_len=64),
+                    "before_priority": sanitize_untrusted_text(b_prio, max_len=32),
+                    "after_priority": sanitize_untrusted_text(a_prio, max_len=32),
+                    "before_rule_code": sanitize_untrusted_text(b_rule, max_len=64),
+                    "after_rule_code": sanitize_untrusted_text(a_rule, max_len=64),
+                }
+            )
+
+    # DFM delta (including DFM-05 pre-/post-aggregation fields)
     b_dfm = before.get("pcb_dfm") if isinstance(before.get("pcb_dfm"), dict) else None
     a_dfm = after.get("pcb_dfm") if isinstance(after.get("pcb_dfm"), dict) else None
     b_ds = (b_dfm.get("summary") or {}) if b_dfm else {}
     a_ds = (a_dfm.get("summary") or {}) if a_dfm else {}
 
-    b_fail = b_ds.get("fail_count") if _is_strict_int(b_ds.get("fail_count")) else None
-    a_fail = a_ds.get("fail_count") if _is_strict_int(a_ds.get("fail_count")) else None
-    b_warn = b_ds.get("warn_count") if _is_strict_int(b_ds.get("warn_count")) else None
-    a_warn = a_ds.get("warn_count") if _is_strict_int(a_ds.get("warn_count")) else None
-    b_pass = b_ds.get("pass_count") if _is_strict_int(b_ds.get("pass_count")) else None
-    a_pass = a_ds.get("pass_count") if _is_strict_int(a_ds.get("pass_count")) else None
+    def _get_int(d: dict[str, Any], key: str) -> int | None:
+        return d.get(key) if _is_strict_int(d.get(key)) else None
+
+    b_fail = _get_int(b_ds, "fail_count")
+    a_fail = _get_int(a_ds, "fail_count")
+    b_warn = _get_int(b_ds, "warn_count")
+    a_warn = _get_int(a_ds, "warn_count")
+    b_pass = _get_int(b_ds, "pass_count")
+    a_pass = _get_int(a_ds, "pass_count")
 
     b_edge = float(b_ds["min_edge_clearance_mm"]) if _is_finite_real(b_ds.get("min_edge_clearance_mm")) else None
     a_edge = float(a_ds["min_edge_clearance_mm"]) if _is_finite_real(a_ds.get("min_edge_clearance_mm")) else None
     edge_delta = round(a_edge - b_edge, 5) if (b_edge is not None and a_edge is not None) else None
 
-    b_routed = b_ds.get("routed_net_count") if _is_strict_int(b_ds.get("routed_net_count")) else None
-    a_routed = a_ds.get("routed_net_count") if _is_strict_int(a_ds.get("routed_net_count")) else None
-    b_total_net = b_ds.get("total_net_count") if _is_strict_int(b_ds.get("total_net_count")) else None
-    a_total_net = a_ds.get("total_net_count") if _is_strict_int(a_ds.get("total_net_count")) else None
+    b_xshort = _get_int(b_ds, "cross_net_short_count")
+    a_xshort = _get_int(a_ds, "cross_net_short_count")
+    b_xfail = _get_int(b_ds, "cross_net_clearance_fail_count")
+    a_xfail = _get_int(a_ds, "cross_net_clearance_fail_count")
+    b_xwarn = _get_int(b_ds, "cross_net_clearance_warn_count")
+    a_xwarn = _get_int(a_ds, "cross_net_clearance_warn_count")
+    b_xraw_warn = _get_int(b_ds, "raw_warn_pair_count")
+    a_xraw_warn = _get_int(a_ds, "raw_warn_pair_count")
+    b_xgrp_warn = _get_int(b_ds, "grouped_warn_count")
+    a_xgrp_warn = _get_int(a_ds, "grouped_warn_count")
+    b_xraw_fail = _get_int(b_ds, "raw_fail_pair_count")
+    a_xraw_fail = _get_int(a_ds, "raw_fail_pair_count")
+    b_xclr = float(b_ds["min_cross_net_clearance_mm"]) if _is_finite_real(b_ds.get("min_cross_net_clearance_mm")) else None
+    a_xclr = float(a_ds["min_cross_net_clearance_mm"]) if _is_finite_real(a_ds.get("min_cross_net_clearance_mm")) else None
+    xclr_delta = round(a_xclr - b_xclr, 5) if (b_xclr is not None and a_xclr is not None) else None
+
+    b_routed = _get_int(b_ds, "routed_net_count")
+    a_routed = _get_int(a_ds, "routed_net_count")
+    b_total_net = _get_int(b_ds, "total_net_count")
+    a_total_net = _get_int(a_ds, "total_net_count")
 
     b_checks = _extract_dfm_checks_map(before)
     a_checks = _extract_dfm_checks_map(after)
@@ -310,12 +438,12 @@ def diff_gate_reports(before_report: dict[str, Any], after_report: dict[str, Any
     b_bs = (before["bom_cost"].get("summary") or {}) if isinstance(before.get("bom_cost"), dict) else {}
     a_bs = (after["bom_cost"].get("summary") or {}) if isinstance(after.get("bom_cost"), dict) else {}
 
-    b_eco = b_bs.get("eco_subtotal_fen") if _is_strict_int(b_bs.get("eco_subtotal_fen")) else None
-    a_eco = a_bs.get("eco_subtotal_fen") if _is_strict_int(a_bs.get("eco_subtotal_fen")) else None
-    b_eco_swap = b_bs.get("eco_after_safe_swap_fen") if _is_strict_int(b_bs.get("eco_after_safe_swap_fen")) else None
-    a_eco_swap = a_bs.get("eco_after_safe_swap_fen") if _is_strict_int(a_bs.get("eco_after_safe_swap_fen")) else None
-    b_saving = b_bs.get("total_safe_saving_fen") if _is_strict_int(b_bs.get("total_safe_saving_fen")) else None
-    a_saving = a_bs.get("total_safe_saving_fen") if _is_strict_int(a_bs.get("total_safe_saving_fen")) else None
+    b_eco = _get_int(b_bs, "eco_subtotal_fen")
+    a_eco = _get_int(a_bs, "eco_subtotal_fen")
+    b_eco_swap = _get_int(b_bs, "eco_after_safe_swap_fen")
+    a_eco_swap = _get_int(a_bs, "eco_after_safe_swap_fen")
+    b_saving = _get_int(b_bs, "total_safe_saving_fen")
+    a_saving = _get_int(a_bs, "total_safe_saving_fen")
 
     cost_delta_fen: dict[str, int | None] = {
         "eco_subtotal_before_fen": b_eco,
@@ -329,28 +457,71 @@ def diff_gate_reports(before_report: dict[str, Any], after_report: dict[str, Any
         "total_safe_saving_delta_fen": _int_delta(b_saving, a_saving),
     }
 
-    # Verdict logic
-    p0_before = by_priority["P0_BLOCKER"]["before"]
-    p0_after = by_priority["P0_BLOCKER"]["after"]
-    dfm_fail_increased = b_fail is not None and a_fail is not None and a_fail > b_fail
-    dfm_fail_decreased = b_fail is not None and a_fail is not None and a_fail < b_fail
+    # Quality / physical metric regressions (kept strictly distinct from blocker state)
+    quality_regressions: list[str] = []
+    if comparable:
+        if b_warn is not None and a_warn is not None and a_warn > b_warn:
+            quality_regressions.append(f"DFM warn_count 由 {b_warn} 增至 {a_warn}")
+        if b_edge is not None and a_edge is not None and a_edge < b_edge - 1e-6:
+            quality_regressions.append(f"最小板边铜距由 {b_edge} mm 恶化至 {a_edge} mm（Δ {edge_delta:+.5f} mm）")
+        if b_xclr is not None and a_xclr is not None and a_xclr < b_xclr - 1e-6:
+            quality_regressions.append(f"最小跨网净铜距由 {b_xclr} mm 恶化至 {a_xclr} mm（Δ {xclr_delta:+.5f} mm）")
+        if b_xwarn is not None and a_xwarn is not None and a_xwarn > b_xwarn:
+            quality_regressions.append(f"DFM-05 异网紧距 warn_count 由 {b_xwarn} 增至 {a_xwarn}")
+        if b_routed is not None and a_routed is not None and a_routed < b_routed:
+            quality_regressions.append(f"已布通网络数由 {b_routed} 降至 {a_routed}")
+        non_p0_esc = [e for e in escalated_actions if not e["escalated_to_p0"]]
+        if non_p0_esc:
+            quality_regressions.append(f"{len(non_p0_esc)} 项留存动作优先级升高")
 
-    if new_p0_ids or (before_exit == 0 and after_exit != 0) or dfm_fail_increased:
+    # Verdict logic
+    p0_before = int(by_priority["P0_BLOCKER"]["before"] or 0)
+    p0_after = int(by_priority["P0_BLOCKER"]["after"] or 0)
+    dfm_fail_increased = comparable and b_fail is not None and a_fail is not None and a_fail > b_fail
+    dfm_fail_decreased = comparable and b_fail is not None and a_fail is not None and a_fail < b_fail
+    xshort_increased = comparable and b_xshort is not None and a_xshort is not None and a_xshort > b_xshort
+    xfail_increased = comparable and b_xfail is not None and a_xfail is not None and a_xfail > b_xfail
+    exit_regressed = after_exit > before_exit
+
+    if (
+        after_entered_fatal
+        or exit_regressed
+        or new_p0_ids
+        or escalated_to_p0_ids
+        or dfm_fail_increased
+        or xshort_increased
+        or xfail_increased
+    ):
         verdict = "regressed"
         reasons: list[str] = []
+        if after_entered_fatal:
+            reasons.append(f"修板后审计进入异常/只读失败态（exit_code {before_exit}→{after_exit}，status {before_status}→{after_status}），禁止将缺失动作视为已消除")
+        elif exit_regressed:
+            reasons.append(f"exit_code 由 {before_exit} 退化为 {after_exit}")
         if new_p0_ids:
             reasons.append(f"新增 {len(new_p0_ids)} 项 P0_BLOCKER")
-        if before_exit == 0 and after_exit != 0:
-            reasons.append(f"exit_code 由 0 退化为 {after_exit}")
+        if escalated_to_p0_ids:
+            reasons.append(f"{len(escalated_to_p0_ids)} 项既有动作升级为 P0_BLOCKER（{', '.join(escalated_to_p0_ids[:5])}）")
         if dfm_fail_increased:
             reasons.append(f"DFM fail_count 由 {b_fail} 增至 {a_fail}")
+        if xshort_increased:
+            reasons.append(f"DFM-05 跨网短路数由 {b_xshort} 增至 {a_xshort}")
+        if xfail_increased:
+            reasons.append(f"DFM-05 跨网净距 FAIL 数由 {b_xfail} 增至 {a_xfail}")
+        if quality_regressions:
+            reasons.append(f"另含质量/物理指标恶化：{'；'.join(quality_regressions)}")
         verdict_reason = "；".join(reasons)
-    elif before_exit != 0 and after_exit == 0 and not new_p0_ids:
+    elif not comparable:
+        verdict = "unchanged"
+        verdict_reason = f"两份报告均含审计异常或只读失败态（exit_code {before_exit}→{after_exit}，status {before_status}→{after_status}），不可比较阻断修复进度"
+    elif before_exit != 0 and after_exit == 0 and not new_p0_ids and not escalated_to_p0_ids:
         verdict = "improved_to_pass"
         verdict_reason = (
-            f"exit_code 由 {before_exit} 修复为 0，无新增 P0_BLOCKER"
+            f"exit_code 由 {before_exit} 修复为 0，无新增或升级 P0_BLOCKER"
             f"（消除 {len(resolved_ids)} 项动作，留存 {len(remaining_ids)} 项）"
         )
+        if quality_regressions:
+            verdict_reason += f"；但存在质量/物理指标恶化：{'；'.join(quality_regressions)}"
     elif after_exit != 0 and (
         p0_after < p0_before
         or dfm_fail_decreased
@@ -364,30 +535,47 @@ def diff_gate_reports(before_report: dict[str, Any], after_report: dict[str, Any
             imp_parts.append(f"DFM fail_count {b_fail}→{a_fail}")
         if len(resolved_ids) > len(new_ids):
             imp_parts.append(f"消除 {len(resolved_ids)} 项（新增 {len(new_ids)} 项）")
-        verdict_reason = f"无回归但仍被阻断（exit_code={after_exit}）：" + "，".join(imp_parts)
+        if quality_regressions:
+            verdict_reason = (
+                f"阻断指标改善但仍被阻断（exit_code={after_exit}）：{'，'.join(imp_parts)}"
+                f"；但存在质量/物理指标恶化：{'；'.join(quality_regressions)}"
+            )
+        else:
+            verdict_reason = f"阻断指标改善且未检出新增质量恶化，仍被阻断（exit_code={after_exit}）：" + "，".join(imp_parts)
     else:
         verdict = "unchanged"
-        if resolved_ids or new_ids or (b_warn is not None and a_warn is not None and b_warn != a_warn):
+        if quality_regressions:
+            verdict_reason = (
+                f"阻断状态未变（exit_code {before_exit}→{after_exit}），但存在质量/物理指标恶化："
+                + "；".join(quality_regressions)
+            )
+        elif resolved_ids or new_ids or rule_changed_actions or (b_warn is not None and a_warn is not None and b_warn != a_warn):
             verdict_reason = (
                 f"无阻断级别净变化（exit_code {before_exit}→{after_exit}；"
-                f"动作变动 +{len(new_ids)}/-{len(resolved_ids)}，DFM warn {b_warn}→{a_warn}）"
+                f"动作变动 +{len(new_ids)}/-{len(resolved_ids)}，规则变更 {len(rule_changed_actions)}，DFM warn {b_warn}→{a_warn}）"
             )
         else:
             verdict_reason = f"两份报告关键门禁指标一致（exit_code={after_exit}）"
 
     return {
         "tool": "jlc-fabgate",
+        "comparable": comparable,
         "verdict": verdict,
         "verdict_reason": verdict_reason,
+        "quality_regressions": quality_regressions,
         "exit_code_transition": {"before": before_exit, "after": after_exit},
-        "status_transition": {"before": str(before["status"]), "after": str(after["status"])},
+        "status_transition": {"before": before_status, "after": after_status},
         "actions_delta": {
             "resolved": resolved_ids,
             "remaining": remaining_ids,
             "newly_introduced": new_ids,
+            "escalated_actions": escalated_actions,
+            "rule_changed_actions": rule_changed_actions,
             "resolved_count": len(resolved_ids),
             "remaining_count": len(remaining_ids),
             "newly_introduced_count": len(new_ids),
+            "escalated_count": len(escalated_actions),
+            "escalated_to_p0_count": len(escalated_to_p0_ids),
             "by_priority": by_priority,
             "resolved_details": [_compact_action(before_actions_map[aid]) for aid in resolved_ids],
             "newly_introduced_details": [_compact_action(after_actions_map[aid]) for aid in new_ids],
@@ -405,6 +593,17 @@ def diff_gate_reports(before_report: dict[str, Any], after_report: dict[str, Any
                 "before": b_edge,
                 "after": a_edge,
                 "delta_mm": edge_delta,
+            },
+            "cross_net_short_count": {"before": b_xshort, "after": a_xshort, "delta": _int_delta(b_xshort, a_xshort)},
+            "cross_net_clearance_fail_count": {"before": b_xfail, "after": a_xfail, "delta": _int_delta(b_xfail, a_xfail)},
+            "cross_net_clearance_warn_count": {"before": b_xwarn, "after": a_xwarn, "delta": _int_delta(b_xwarn, a_xwarn)},
+            "cross_net_raw_warn_pair_count": {"before": b_xraw_warn, "after": a_xraw_warn, "delta": _int_delta(b_xraw_warn, a_xraw_warn)},
+            "cross_net_grouped_warn_count": {"before": b_xgrp_warn, "after": a_xgrp_warn, "delta": _int_delta(b_xgrp_warn, a_xgrp_warn)},
+            "cross_net_raw_fail_pair_count": {"before": b_xraw_fail, "after": a_xraw_fail, "delta": _int_delta(b_xraw_fail, a_xraw_fail)},
+            "min_cross_net_clearance_mm": {
+                "before": b_xclr,
+                "after": a_xclr,
+                "delta_mm": xclr_delta,
             },
             "routed_net_count": {
                 "before": b_routed,
@@ -452,8 +651,25 @@ def render_diff_markdown(diff_result: dict[str, Any]) -> str:
     ]
     for prio in PRIORITIES:
         row = ad["by_priority"][prio]
-        delta_s = f"+{row['delta']}" if row["delta"] > 0 else str(row["delta"])
+        delta_v = row["delta"]
+        delta_s = "不可比" if delta_v is None else (f"+{delta_v}" if delta_v > 0 else str(delta_v))
         lines.append(f"| `{prio}` | {row['before']} | {row['after']} | `{delta_s}` |")
+
+    if diff_result.get("quality_regressions"):
+        lines.append("")
+        lines.append("### 质量/物理指标恶化提示")
+        for qr in diff_result["quality_regressions"]:
+            lines.append(f"- {ensure_markdown_escaped(qr, 220)}")
+
+    if ad.get("escalated_actions"):
+        lines.append("")
+        lines.append("### 优先级升级动作")
+        for item in ad["escalated_actions"][:20]:
+            lines.append(
+                f"- `{sanitize_markdown_code(item['action_id'], 48)}` "
+                f"`{item['before_priority']}` → `{item['after_priority']}` "
+                f"(`{sanitize_markdown_code(item['before_rule_code'], 32)}` → `{sanitize_markdown_code(item['after_rule_code'], 32)}`)"
+            )
 
     if ad.get("resolved_details"):
         lines.append("")
@@ -485,6 +701,11 @@ def render_diff_markdown(diff_result: dict[str, Any]) -> str:
                 if dd["min_edge_clearance_mm"]["delta_mm"] is not None
                 else ""
             ),
+            f"- **DFM-05 跨网指标**：短路 `{dd['cross_net_short_count']['before']}`→`{dd['cross_net_short_count']['after']}`，"
+            f"FAIL `{dd['cross_net_clearance_fail_count']['before']}`→`{dd['cross_net_clearance_fail_count']['after']}`，"
+            f"WARN（聚合）`{dd['cross_net_clearance_warn_count']['before']}`→`{dd['cross_net_clearance_warn_count']['after']}`，"
+            f"WARN（原始对）`{dd['cross_net_raw_warn_pair_count']['before']}`→`{dd['cross_net_raw_warn_pair_count']['after']}`，"
+            f"最小跨网距 `{dd['min_cross_net_clearance_mm']['before']}`→`{dd['min_cross_net_clearance_mm']['after']}` mm",
             f"- **连通网络数**：`{dd['routed_net_count']['before']}` → `{dd['routed_net_count']['after']}`",
             "",
             "| 规则 | 修板前 | 修板后 | 是否变化 |",
@@ -515,6 +736,36 @@ def _compact_json_bytes(obj: Any) -> int:
     return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
+def finalize_eval_metrics(cached_metrics: dict[str, Any], audit_result: dict[str, Any]) -> dict[str, Any]:
+    """Recompute only in-memory JSON byte counts and compression ratios without touching the filesystem."""
+    raw_project_bytes = int(cached_metrics.get("raw_project_bytes") or 0)
+    selected_board_bytes = int(cached_metrics.get("selected_board_bytes") or 0)
+    agent_actions_bytes = _compact_json_bytes(audit_result.get("agent_actions") or [])
+    audit_json_bytes = _compact_json_bytes(audit_result)
+
+    actions_estimated_tokens = math.ceil(agent_actions_bytes / 4)
+    audit_estimated_tokens = math.ceil(audit_json_bytes / 4)
+
+    out = dict(cached_metrics)
+    out.update(
+        {
+            "agent_actions_bytes": agent_actions_bytes,
+            "actions_estimated_tokens": actions_estimated_tokens,
+            "audit_json_bytes": audit_json_bytes,
+            "audit_estimated_tokens": audit_estimated_tokens,
+            "actions_compression_ratio": round(raw_project_bytes / max(1, agent_actions_bytes), 1),
+            "audit_compression_ratio": round(raw_project_bytes / max(1, audit_json_bytes), 1),
+            "selected_board_actions_compression_ratio": round(selected_board_bytes / max(1, agent_actions_bytes), 1)
+            if selected_board_bytes > 0
+            else 0.0,
+            "selected_board_audit_compression_ratio": round(selected_board_bytes / max(1, audit_json_bytes), 1)
+            if selected_board_bytes > 0
+            else 0.0,
+        }
+    )
+    return out
+
+
 def compute_eval_metrics(project_path: str | Path, audit_result: dict[str, Any]) -> dict[str, Any]:
     """Read-only measurement of raw `.eprj3` text size vs `agent_actions` / `audit` JSON bytes."""
     p = Path(project_path)
@@ -522,7 +773,13 @@ def compute_eval_metrics(project_path: str | Path, audit_result: dict[str, Any])
 
     raw_project_bytes = 0
     raw_file_count = 0
+    file_stat_errors = 0
     raw_files_by_ext: dict[str, int] = {}
+
+    insp = audit_result.get("inspection") if isinstance(audit_result.get("inspection"), dict) else {}
+    sb = insp.get("selected_board") if isinstance(insp.get("selected_board"), dict) else {}
+    pcb_rel = str(sb.get("pcb_file") or "").strip().replace("\\", "/")
+    selected_board_bytes = 0
 
     if root.exists() and root.is_dir():
         for entry in sorted(root.rglob("*")):
@@ -536,35 +793,31 @@ def compute_eval_metrics(project_path: str | Path, audit_result: dict[str, Any])
             try:
                 sz = entry.stat().st_size
             except OSError:
+                file_stat_errors += 1
                 continue
             raw_project_bytes += sz
             raw_file_count += 1
             raw_files_by_ext[ext] = raw_files_by_ext.get(ext, 0) + sz
+            if pcb_rel:
+                try:
+                    rel_posix = entry.relative_to(root).as_posix()
+                except ValueError:
+                    rel_posix = ""
+                if rel_posix == pcb_rel:
+                    selected_board_bytes = sz
 
-    agent_actions_bytes = _compact_json_bytes(audit_result.get("agent_actions") or [])
-    audit_json_bytes = _compact_json_bytes(audit_result)
-
-    raw_estimated_tokens = math.ceil(raw_project_bytes / 4)
-    actions_estimated_tokens = math.ceil(agent_actions_bytes / 4)
-    audit_estimated_tokens = math.ceil(audit_json_bytes / 4)
-
-    actions_compression_ratio = round(raw_project_bytes / max(1, agent_actions_bytes), 1)
-    audit_compression_ratio = round(raw_project_bytes / max(1, audit_json_bytes), 1)
-
-    return {
+    cached = {
         "raw_project_bytes": raw_project_bytes,
         "raw_file_count": raw_file_count,
         "raw_files_by_ext": dict(sorted(raw_files_by_ext.items())),
-        "raw_estimated_tokens": raw_estimated_tokens,
-        "agent_actions_bytes": agent_actions_bytes,
-        "actions_estimated_tokens": actions_estimated_tokens,
-        "audit_json_bytes": audit_json_bytes,
-        "audit_estimated_tokens": audit_estimated_tokens,
-        "actions_compression_ratio": actions_compression_ratio,
-        "audit_compression_ratio": audit_compression_ratio,
+        "raw_estimated_tokens": math.ceil(raw_project_bytes / 4),
+        "selected_board_bytes": selected_board_bytes,
+        "selected_board_estimated_tokens": math.ceil(selected_board_bytes / 4),
+        "file_stat_errors": file_stat_errors,
         "token_estimator_note": TOKEN_ESTIMATOR_NOTE,
         "serialization_note": SERIALIZATION_NOTE,
     }
+    return finalize_eval_metrics(cached, audit_result)
 
 
 # ---------------------------------------------------------------------------
@@ -573,30 +826,43 @@ def compute_eval_metrics(project_path: str | Path, audit_result: dict[str, Any])
 
 
 def _parse_resistor_ohms_text(raw: Any) -> float | None:
-    if not raw:
+    """Case-preserving resistor value parser supporting mΩ/MΩ, 0R/0R0/0Ω, k/K, and R-style notation."""
+    if raw is None or isinstance(raw, bool):
         return None
-    s = str(raw).strip().upper()
-    s = s.replace("OHMS", "").replace("OHM", "").replace("Ω", "").replace(" ", "")
+    s = re.sub(r"\s+", "", str(raw).strip())
     if not s:
         return None
+    # Strip trailing Ω / ohm / ohms case-insensitively while preserving unit prefix case (m vs M).
+    s = _RES_OHM_SUFFIX_RE.sub("", s)
+    if not s:
+        return None
+    unit_mult = {
+        None: 1.0,
+        "": 1.0,
+        "m": 1e-3,
+        "mr": 1e-3,
+        "mR": 1e-3,
+        "r": 1.0,
+        "R": 1.0,
+        "k": 1e3,
+        "K": 1e3,
+        "M": 1e6,
+    }
     m_r = _RES_VALUE_RSTYLE_RE.fullmatch(s)
     if m_r:
         whole, unit, frac = m_r.groups()
-        mult = {"R": 1.0, "K": 1e3, "M": 1e6}[unit]
-        return float(f"{whole}.{frac}") * mult
+        val = float(f"{whole}.{frac}") * unit_mult[unit]
+        return val if (math.isfinite(val) and val >= 0.0) else None
     m = _RES_VALUE_PREFIX_RE.fullmatch(s)
     if m:
         num_s, unit = m.groups()
-        val = float(num_s)
-        if not math.isfinite(val) or val <= 0.0:
-            return None
-        mult = {None: 1.0, "": 1.0, "R": 1.0, "K": 1e3, "M": 1e6}[unit]
-        return val * mult
+        val = float(num_s) * unit_mult[unit]
+        return val if (math.isfinite(val) and val >= 0.0) else None
     return None
 
 
 def _get_resistor_ohms(comp: dict[str, Any], cat_entry: dict[str, Any] | None) -> float | None:
-    if cat_entry and _is_finite_real(cat_entry.get("value_ohms")) and float(cat_entry["value_ohms"]) > 0.0:
+    if cat_entry and _is_finite_real(cat_entry.get("value_ohms")) and float(cat_entry["value_ohms"]) >= 0.0:
         return float(cat_entry["value_ohms"])
     return _parse_resistor_ohms_text(comp.get("value"))
 
@@ -802,20 +1068,32 @@ def _check_em01_usbc_cc(
                     c_bump("fail")
                     issues.append(f"{label}（网络 {nets}）未检测到接地的独立 5.1 kΩ 下拉电阻")
                 else:
-                    known_vals = [r["ohms"] for r in res_list if r["ohms"] is not None]
-                    if not known_vals:
+                    zero_res = [r for r in res_list if r["ohms"] is not None and math.isfinite(r["ohms"]) and r["ohms"] == 0.0]
+                    unknown_res = [r for r in res_list if r["ohms"] is None or not math.isfinite(r["ohms"])]
+                    pos_vals = [r["ohms"] for r in res_list if r["ohms"] is not None and math.isfinite(r["ohms"]) and r["ohms"] > 0.0]
+                    if zero_res:
+                        c_bump("fail")
+                        issues.append(
+                            f"{label} 通过 0 Ω 电阻 {[r['designator'] for r in zero_res]} 直连/短接到地网，不符合 USB-C 5.1 kΩ 下拉规范"
+                        )
+                        pin_eff: float | None = 0.0
+                    elif unknown_res:
                         c_bump("skipped_missing_input")
-                        issues.append(f"{label} 下拉电阻 {[r['designator'] for r in res_list]} 阻值缺失，无法核对 5.1 kΩ")
+                        issues.append(
+                            f"{label} 存在阻值未知的下拉电阻 {[r['designator'] for r in unknown_res]}，无法确定并联等效阻值，已诚实跳过"
+                        )
+                        pin_eff = None
                     else:
-                        if len(known_vals) == len(res_list):
-                            r_eff = 1.0 / sum(1.0 / v for v in known_vals)
-                        else:
-                            r_eff = known_vals[0]
+                        r_eff = 1.0 / sum(1.0 / v for v in pos_vals)
+                        pin_eff = round(r_eff, 1)
                         if not (lo <= r_eff <= hi):
                             c_bump("warn")
                             issues.append(
-                                f"{label} 等效下拉阻值 {r_eff:.1f} Ω 超出 5.1 kΩ ±5% 区间（{lo:.0f}–{hi:.0f} Ω）"
+                                f"{label} 等效下拉阻值 {r_eff:.1f} Ω 超出内部 ±5% 裕量预警区间（{lo:.0f}–{hi:.0f} Ω；"
+                                "注：USB Type-C R2.0 规格容差为 5.1 kΩ ±10%，二手引用 Table 4-25）"
                             )
+                    pin_report[label] = {"nets": nets, "resistors": res_list, "effective_ohms": pin_eff}
+                    continue
             pin_report[label] = {"nets": nets, "resistors": res_list}
 
         connector_results.append(
@@ -827,9 +1105,9 @@ def _check_em01_usbc_cc(
         worst = "skipped_missing_input"
 
     if worst == "pass":
-        summary = f"已核查 {len(connector_results)} 个 USB-C 器件，CC1/CC2 均各自接独立 5.1 kΩ（±5%）电阻到 GND"
+        summary = f"已核查 {len(connector_results)} 个 USB-C 器件，CC1/CC2 均各自接独立 5.1 kΩ 电阻到 GND（通过内部 ±5% 裕量预警；Type-C R2.0 规格容差为 ±10%）"
     elif worst == "skipped_missing_input":
-        summary = "识别到 USB-C 器件但缺少 CC 引脚连接或下拉电阻阻值输入，已诚实跳过"
+        summary = "识别到 USB-C 器件但缺少 CC 引脚连接或下拉电阻阻值输入（含未知并联支路），已诚实跳过"
     else:
         summary = f"USB-C CC 下拉检查检出 {sum(1 for c in connector_results if c['status'] in ('warn', 'fail'))} 个器件异常"
 
@@ -907,14 +1185,26 @@ def _check_em02_i2c_pullups(
                 issues.append(f"{role}（{net}）未检测到接向电源轨的上拉电阻")
                 line_info[role] = {"net": net, "pullups": [], "effective_ohms": None}
                 continue
-            known = [r["ohms"] for r in pullups if r["ohms"] is not None]
-            if not known:
+            zero_res = [r for r in pullups if r["ohms"] is not None and math.isfinite(r["ohms"]) and r["ohms"] == 0.0]
+            unknown_res = [r for r in pullups if r["ohms"] is None or not math.isfinite(r["ohms"])]
+            pos_vals = [r["ohms"] for r in pullups if r["ohms"] is not None and math.isfinite(r["ohms"]) and r["ohms"] > 0.0]
+            if zero_res:
+                saw_checked_res = True
+                p_bump("fail")
+                issues.append(
+                    f"{role}（{net}）通过 0 Ω 电阻 {[r['designator'] for r in zero_res]} 直连/短接到电源轨，可能导致 I2C 总线锁死或过流"
+                )
+                line_info[role] = {"net": net, "pullups": pullups, "effective_ohms": 0.0}
+                continue
+            if unknown_res:
                 p_bump("skipped_missing_input")
-                issues.append(f"{role}（{net}）上拉电阻 {[r['designator'] for r in pullups]} 阻值未知")
+                issues.append(
+                    f"{role}（{net}）存在阻值未知的上拉电阻 {[r['designator'] for r in unknown_res]}，无法确定并联等效阻值，已诚实跳过"
+                )
                 line_info[role] = {"net": net, "pullups": pullups, "effective_ohms": None}
                 continue
             saw_checked_res = True
-            r_eff = (1.0 / sum(1.0 / v for v in known)) if len(known) == len(pullups) else known[0]
+            r_eff = 1.0 / sum(1.0 / v for v in pos_vals)
             if r_eff < _I2C_MIN_OHMS or r_eff > _I2C_MAX_OHMS:
                 p_bump("warn")
                 issues.append(f"{role}（{net}）等效上拉阻值 {r_eff:.1f} Ω 超出 1 kΩ – 10 kΩ 常规区间")
@@ -925,6 +1215,8 @@ def _check_em02_i2c_pullups(
 
     if worst == "skipped_missing_input" and not saw_checked_res:
         summary = f"识别到 {len(pair_results)} 组 I2C 总线，但上拉电阻阻值缺失，已跳过"
+    elif worst == "skipped_missing_input":
+        summary = f"识别到 {len(pair_results)} 组 I2C 总线，部分并联支路或上拉阻值缺失，已诚实跳过"
     elif worst == "pass":
         summary = f"已核查 {len(pair_results)} 组 I2C 总线，SDA/SCL 上拉阻值均位于 1 kΩ – 10 kΩ 区间"
     else:
@@ -939,6 +1231,29 @@ def _check_em02_i2c_pullups(
     }
 
 
+def _is_mcu_or_soc(comp: dict[str, Any], cat_entry: dict[str, Any] | None) -> bool:
+    """Confirm MCU/SoC identity while explicitly excluding LDO/DC-DC power ICs (ME6211/AMS1117/TPS*, etc.)."""
+    cat_name = str((cat_entry or {}).get("category") or "").strip().lower()
+    if cat_name == "ic_mcu":
+        return True
+    if cat_name in _POWER_IC_CATEGORIES:
+        return False
+    blob = " ".join(
+        str(x or "")
+        for x in (
+            comp.get("device_name"),
+            comp.get("value"),
+            comp.get("description"),
+            (cat_entry or {}).get("mpn"),
+            (cat_entry or {}).get("description"),
+        )
+    )
+    if _POWER_IC_RE.search(blob) and not _MCU_SOC_RE.search(blob):
+        return False
+    des = str(comp.get("designator") or "").strip().upper()
+    return bool(_MCU_SOC_RE.search(blob) or des.startswith("MCU"))
+
+
 def _check_em03_mcu_strap(
     components: list[dict[str, Any]],
     netlist: dict[str, list[dict[str, str]]],
@@ -949,7 +1264,7 @@ def _check_em03_mcu_strap(
     findings: list[dict[str, Any]] = []
     matched_nets: set[str] = set()
 
-    # Case A: Check power / GND nets directly connected to MCU/IC strap or reset pins.
+    # Case A: Check power / GND nets directly connected to confirmed MCU/SoC strap or reset pins.
     for net in sorted(netlist):
         is_gnd = bool(GROUND_NET_RE.match(net))
         v = _extract_declared_rail_voltage(net, user_rails)
@@ -962,8 +1277,7 @@ def _check_em03_mcu_strap(
             if not comp or not comp.get("fitted", True):
                 continue
             ce = cat_by_des.get(des)
-            is_ic = (ce is not None and str(ce.get("category") or "").startswith("ic")) or bool(_IC_DES_RE.match(des))
-            if not is_ic:
+            if not _is_mcu_or_soc(comp, ce):
                 continue
             toks = _pin_tokens(str(peer.get("pin_name") or "")) & _STRAP_PIN_TOKENS
             if not toks:
@@ -990,11 +1304,20 @@ def _check_em03_mcu_strap(
                     }
                 )
 
-    # Case B: Named strap/reset nets in netlist.
+    # Case B: Named strap/reset nets in netlist (skip bare `EN` if it only connects to power ICs).
     for net in sorted(netlist):
         s_net = net.strip()
         if not (_STRAP_NET_STRICT_RE.fullmatch(s_net) or _STRAP_NET_TOKEN_RE.search(s_net)):
             continue
+        if s_net.upper() == "EN":
+            has_mcu_peer = any(
+                p.get("designator") in comp_by_des
+                and comp_by_des[p["designator"]].get("fitted", True)
+                and _is_mcu_or_soc(comp_by_des[p["designator"]], cat_by_des.get(p["designator"]))
+                for p in netlist[net]
+            )
+            if not has_mcu_peer:
+                continue
         matched_nets.add(net)
         has_res = any(
             _is_resistor_comp(comp_by_des[p["designator"]], cat_by_des.get(p["designator"]))
@@ -1200,6 +1523,7 @@ def _check_em05_cap_derating(
     user_rails: dict[str, float],
 ) -> dict[str, Any]:
     evaluated: list[dict[str, Any]] = []
+    skipped_items: list[dict[str, Any]] = []
     skipped_missing_voltage = 0
     skipped_missing_rail = 0
 
@@ -1217,6 +1541,7 @@ def _check_em05_cap_derating(
         rated_v_f = float(rated_v)
 
         pin_voltages: list[tuple[str, float]] = []
+        unknown_pin_nets: list[str] = []
         for pin in comp.get("pins") or []:
             net = str(pin.get("net") or "").strip()
             if not net:
@@ -1224,6 +1549,8 @@ def _check_em05_cap_derating(
             v = _extract_declared_rail_voltage(net, user_rails)
             if v is not None:
                 pin_voltages.append((net, float(v)))
+            else:
+                unknown_pin_nets.append(net)
 
         if not pin_voltages:
             skipped_missing_rail += 1
@@ -1234,15 +1561,25 @@ def _check_em05_cap_derating(
             skipped_missing_rail += 1
             continue
 
-        if len(pin_voltages) >= 2:
-            vals = [v for _, v in pin_voltages]
-            rail_v = max(vals) - min(vals)
-            rail_label = "/".join(n for n, _ in pin_voltages[:2])
-            if rail_v <= 0.0:
-                skipped_missing_rail += 1
-                continue
-        else:
-            rail_label, rail_v = max(pos_rails, key=lambda kv: kv[1])
+        # Strictly require BOTH end potentials to be known; never default an unknown signal net to 0V.
+        if len(pin_voltages) < 2 or unknown_pin_nets:
+            skipped_missing_voltage += 1
+            skipped_items.append(
+                {
+                    "designator": des,
+                    "known_pins": [f"{n}={v:g}V" for n, v in pin_voltages],
+                    "unknown_nets": unknown_pin_nets,
+                    "reason": "仅单端（或部分端）网络电位已知，另一端电位未知，不得默认按 0V 估算压差",
+                }
+            )
+            continue
+
+        vals = [v for _, v in pin_voltages]
+        rail_v = max(vals) - min(vals)
+        rail_label = "/".join(n for n, _ in pin_voltages[:2])
+        if rail_v <= 0.0:
+            skipped_missing_rail += 1
+            continue
 
         ratio = round(rated_v_f / rail_v, 3)
         if ratio < _CAP_DERATE_FAIL:
@@ -1265,15 +1602,19 @@ def _check_em05_cap_derating(
         )
 
     if not evaluated:
+        skip_msg = "无同时具备已知额定耐压与双端已知电压电源轨的电容，已跳过"
+        if skipped_items:
+            skip_msg += f"（其中 {len(skipped_items)} 颗仅单端电位已知，未默认另一端为 0V）"
         return {
             "check_id": "EM-05",
             "title": "已知轨压电容耐压降额比",
             "status": "skipped_missing_input",
-            "summary": "无同时具备已知额定耐压与已知电压电源轨的电容，已跳过",
+            "summary": skip_msg,
             "details": {
                 "evaluated_count": 0,
                 "skipped_missing_voltage_count": skipped_missing_voltage,
                 "skipped_missing_rail_count": skipped_missing_rail,
+                "skipped_items": skipped_items[:50],
                 "items": [],
             },
         }
@@ -1286,12 +1627,14 @@ def _check_em05_cap_derating(
     overall = "fail" if fail_cnt > 0 else "warn" if warn_cnt > 0 else "pass"
 
     if overall == "pass":
-        summary = f"已核查 {len(evaluated)} 颗已知轨压电容，最小耐压降额比 {min_ratio:.2f}x（均 ≥ 1.50x）"
+        summary = f"已核查 {len(evaluated)} 颗已知双端轨压电容，最小耐压降额比 {min_ratio:.2f}x（均 ≥ 1.50x）"
     else:
         summary = (
-            f"已核查 {len(evaluated)} 颗已知轨压电容，最小降额比 {min_ratio:.2f}x"
+            f"已核查 {len(evaluated)} 颗已知双端轨压电容，最小降额比 {min_ratio:.2f}x"
             f"（fail={fail_cnt} / warn={warn_cnt}）"
         )
+    if skipped_items:
+        summary += f"；另有 {len(skipped_items)} 颗仅单端电位已知已跳过"
 
     return {
         "check_id": "EM-05",
@@ -1305,6 +1648,7 @@ def _check_em05_cap_derating(
             "warn_count": warn_cnt,
             "skipped_missing_voltage_count": skipped_missing_voltage,
             "skipped_missing_rail_count": skipped_missing_rail,
+            "skipped_items": skipped_items[:50],
             "items": evaluated,
         },
     }

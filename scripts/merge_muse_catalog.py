@@ -73,8 +73,11 @@ _CAP_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*([pnuµμm]?F)$")
 _TOL_PCT_RE = re.compile(r"^(?:±|\+/-)\s*(\d+(?:\.\d+)?)\s*%$")
 _VOLT_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*(mV|V|kV|KV)$")
 _POWER_RE = re.compile(
-    r"(?:功率\s*|(?<![A-Za-z0-9./]))(\d+/\d+|\d+(?:\.\d+)?)\s*(mW|W)(?![A-Za-z0-9])"
+    r"(?:功率\s*|(?<![A-Za-z0-9.]))(\d+/\d+|\d+(?:\.\d+)?)\s*(mW|W)(?![A-Za-z0-9])"
 )
+_POWER_ANY_UNIT_RE = re.compile(r"(?<![A-Za-z])\d+\s*(?:mW|W)(?![A-Za-z0-9])")
+_POWER_CHAIN_BEFORE_RE = re.compile(r"(?:\d+(?:\.\d+)?\s*(?:mW|W)?\s*/\s*)$")
+_POWER_CHAIN_AFTER_RE = re.compile(r"^\s*/\s*\d+")
 _DIELECTRIC_RE = re.compile(
     r"(?<![A-Za-z0-9])(C0G|NP0|X7R|X5R|X6S|Y5V|Z5U)(?![A-Za-z0-9])",
     re.IGNORECASE,
@@ -241,11 +244,27 @@ def parse_voltage_v(text: Any) -> float | None:
 
 
 def parse_power_mw(text: Any) -> float | None:
-    """Deterministically parse resistor power rating in mW (e.g. '功率100mW', '1/8W', '0.25W')."""
+    """Deterministically parse resistor power rating in mW (e.g. '功率100mW', '1/8W', '0.25W').
+
+    Distinguishes fractional ratings (`1/10W`, `1/4W`) from slash-separated multi-candidate
+    expressions (`1/10W/1/4W`, `100mW/250mW`, `1/10/1/4W`), returning None whenever any
+    unconsumed or ambiguous power candidate is present.
+    """
     if not isinstance(text, str) or not text.strip():
         return None
+    matches = list(_POWER_RE.finditer(text))
+    if not matches:
+        return None
+    # Any extra unconsumed `<digits>W/mW` token (e.g. trailing `/1/4W`) invalidates the parse.
+    all_unit_matches = list(_POWER_ANY_UNIT_RE.finditer(text))
+    if len(all_unit_matches) != len(matches):
+        return None
     found: set[float] = set()
-    for m in _POWER_RE.finditer(text):
+    for m in matches:
+        prefix = text[: m.start(1)]
+        suffix = text[m.end(2) :]
+        if _POWER_CHAIN_BEFORE_RE.search(prefix) or _POWER_CHAIN_AFTER_RE.match(suffix):
+            return None
         raw_num, unit = m.groups()
         if "/" in raw_num:
             num_s, den_s = raw_num.split("/", 1)

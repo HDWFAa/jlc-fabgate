@@ -80,6 +80,8 @@ def describe_freshness_note(part: dict[str, Any] | None) -> str | None:
         return f"来源页{date_txt}（freshness={FRESHNESS_STALE}，距今可能超 6 个月），下单前请在立创商城页二次确认库别与参数"
     if fr == FRESHNESS_UNKNOWN_CRAWL:
         return f"来源页缺少抓取日期（freshness={FRESHNESS_UNKNOWN_CRAWL}），下单前请在立创商城页二次确认库别与参数"
+    if not fr and is_part_verified(part):
+        return "来源页缺少 freshness/抓取日期标签（freshness=missing），下单前请在立创商城页二次确认库别与参数"
     return None
 
 

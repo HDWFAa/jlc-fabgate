@@ -560,6 +560,8 @@ def main(argv: list[str] | None = None) -> int:
         "G5_guardrails_cli_mcp6_and_agent_actions": {
             "status": _gate_status(g5_auto_ok, g5_missing),
             "automated_passed": g5_auto_ok,
+            "mcp_tool_count": 7,
+            "legacy_key_note": "保留 G5_guardrails_cli_mcp6_and_agent_actions 键名以兼容历史脚本；当前实际 MCP 工具数为 7（含 diff_gate_reports）。",
             "tests": _strip_test_ids(g5_tests),
             "missing_evidence": g5_missing,
         },
@@ -568,6 +570,7 @@ def main(argv: list[str] | None = None) -> int:
     summary = {
         "software_version": __version__,
         "rules_version": "2026-cn-v4.1",
+        "mcp_tool_count": 7,
         "all_automated_checks_passed": all_auto_passed,
         "full_acceptance_status": "pass" if all(g["status"] == "pass" for g in gates.values()) else ("partial" if all_auto_passed else "fail"),
         "cli_exit_code_semantics": CLI_EXIT_CODE_SEMANTICS,
