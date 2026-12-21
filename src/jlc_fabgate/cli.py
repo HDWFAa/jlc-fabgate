@@ -24,6 +24,12 @@ from .bom import load_catalog_overrides, read_bom
 from .catalog import OfflineCatalog
 from .cost import Counts, analyze_bom_cost, compare, load_rates, money, parse_yuan
 from .dfm import check_pcb_dfm
+from .eval_harness import (
+    diff_gate_reports,
+    emit_lceda_advisory_script,
+    load_gate_report_input,
+    render_diff_markdown,
+)
 from .guardrails import check_safety_guardrails
 from .parser import inspect_eprj3
 from .rules import check_fab_gates
@@ -190,6 +196,61 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     return int(res["exit_code"])
 
 
+def _cmd_diff(args: argparse.Namespace) -> int:
+    before = load_gate_report_input(args.before, label="before_report")
+    after = load_gate_report_input(args.after, label="after_report")
+    diff_res = diff_gate_reports(before, after)
+    if args.format == "md":
+        print(render_diff_markdown(diff_res))
+    else:
+        _print_json(diff_res)
+    return EXIT_OK
+
+
+def _is_path_inside_dir(candidate: Path, base_dir: Path) -> bool:
+    cand_r = candidate.resolve()
+    base_r = base_dir.resolve()
+    try:
+        cand_r.relative_to(base_r)
+        return True
+    except ValueError:
+        return False
+
+
+def _cmd_emit_lceda_script(args: argparse.Namespace) -> int:
+    order = _load_order_json(args.order)
+    proj_path: Path = args.project
+    proj_root = proj_path.parent if (proj_path.exists() and proj_path.is_file()) else proj_path
+    if args.out is not None and _is_path_inside_dir(args.out, proj_root):
+        raise ValueError(f"安全拦截：--out 严禁写入源 .eprj3 工程目录内部（{args.out}）")
+
+    res = audit_board(
+        proj_path,
+        order_config=order,
+        board_id=args.board,
+        override_path=args.override,
+    )
+    if res.get("status") in ("error", "readonly_violation") or res.get("exit_code") == EXIT_ERROR:
+        _print_json(res)
+        return EXIT_ERROR
+    if res.get("status") == "needs_board_selection":
+        _print_json(res)
+        return EXIT_UNKNOWN
+
+    emitted = emit_lceda_advisory_script(res)
+    output_text = (
+        json.dumps(emitted, ensure_ascii=False, indent=2)
+        if args.format == "json"
+        else emitted["script_text"]
+    )
+    if args.out is not None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(output_text + "\n", encoding="utf-8")
+    else:
+        print(output_text)
+    return EXIT_OK
+
+
 def _cmd_mcp(_: argparse.Namespace) -> int:
     from .mcp_server import run_stdio_server
 
@@ -254,6 +315,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_au.add_argument("--override", type=Path, help="自定义国内库校准 CSV/JSON")
     p_au.add_argument("--format", choices=["md", "json"], default="md", help="输出格式（默认 md；与 MCP 对齐时请显式传 json）")
     p_au.set_defaults(func=_cmd_audit)
+
+    p_diff = sub.add_parser(
+        "diff",
+        help="对比修板前后两份 audit JSON 报告（对应 diff_gate_reports）",
+    )
+    p_diff.add_argument("before", type=Path, help="修板前 audit JSON 报告路径")
+    p_diff.add_argument("after", type=Path, help="修板后 audit JSON 报告路径")
+    p_diff.add_argument("--format", choices=["json", "md"], default="json", help="输出格式（默认 json，与 MCP 对齐）")
+    p_diff.set_defaults(func=_cmd_diff)
+
+    p_emit = sub.add_parser(
+        "emit-lceda-script",
+        help="100% 只读安全地从 agent_actions 生成可人工审查的修复建议清单（绝不修改源 .eprj3）",
+    )
+    p_emit.add_argument("project", type=Path, help=".eprj3 工程目录")
+    p_emit.add_argument("--board", help="多板工程指定板卡")
+    p_emit.add_argument("--order", type=Path, help="订单条件 JSON 文件")
+    p_emit.add_argument("--override", type=Path, help="自定义国内库校准 CSV/JSON")
+    p_emit.add_argument("--format", choices=["text", "json"], default="text", help="输出格式（默认 text）")
+    p_emit.add_argument("--out", type=Path, help="可选：写入独立的建议脚本文件（严禁位于源 .eprj3 目录内）")
+    p_emit.set_defaults(func=_cmd_emit_lceda_script)
 
     p_mcp = sub.add_parser("mcp", help="启动标准 stdio MCP Server")
     p_mcp.set_defaults(func=_cmd_mcp)

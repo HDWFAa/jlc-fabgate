@@ -12,6 +12,7 @@ from .bom import load_catalog_overrides
 from .catalog import OfflineCatalog
 from .cost import analyze_bom_cost, load_rates, money
 from .dfm import check_pcb_dfm
+from .eval_harness import compute_eval_metrics, evaluate_electrical_margins
 from .guardrails import check_safety_guardrails
 from .parser import compute_dir_sha256, inspect_eprj3
 from .rules import check_fab_gates
@@ -693,6 +694,8 @@ def audit_board(
                 "pcb_dfm": None,
                 "guardrails": None,
                 "bom_cost": None,
+                "electrical_margins": None,
+                "eval_metrics": None,
                 "agent_actions": [_readonly_violation_action(sha_before, sha_after, inspection.get("project_name") or p.name)],
             }
         actions = _build_agent_actions(inspection, None, None, None, None)
@@ -708,6 +711,8 @@ def audit_board(
             "pcb_dfm": None,
             "guardrails": None,
             "bom_cost": None,
+            "electrical_margins": None,
+            "eval_metrics": None,
             "agent_actions": actions,
         }
 
@@ -726,6 +731,8 @@ def audit_board(
                 "pcb_dfm": None,
                 "guardrails": None,
                 "bom_cost": None,
+                "electrical_margins": None,
+                "eval_metrics": None,
                 "agent_actions": [_readonly_violation_action(sha_before, sha_after, inspection.get("project_name") or p.name)],
             }
         actions = _build_agent_actions(inspection, None, None, None, None)
@@ -741,6 +748,8 @@ def audit_board(
             "pcb_dfm": None,
             "guardrails": None,
             "bom_cost": None,
+            "electrical_margins": None,
+            "eval_metrics": None,
             "agent_actions": actions,
         }
 
@@ -766,8 +775,56 @@ def audit_board(
             rates=rates,
             overrides=overrides,
         )
+        electrical_margins = evaluate_electrical_margins(
+            inspection,
+            order_config=validated_order,
+            catalog=catalog,
+        )
 
     _reconcile_guardrails_with_cost(guardrails, bom_cost)
+
+    agent_actions = _build_agent_actions(inspection, fab_gates, pcb_dfm, guardrails, bom_cost)
+
+    # Exit code determination:
+    # 3 = parse error / unreadable / invalid config / readonly SHA-256 violation
+    # 2 = any unknown unit, unknown library/quote, DFM FAIL blocker, or pending manual review
+    # 0 = clean complete deterministic pass (DFM WARN still exits 0 with P2_DFM_WARN actions)
+    # Note: electrical_margins is advisory-only and MUST NOT alter existing exit_code contracts.
+    has_unknown_or_review = (
+        inspection["status"] == "warning"
+        or not inspection["canvas"]["unit_valid"]
+        or pcb_dfm["status"] == "FAIL"
+        or bom_cost["status"] == "unknown"
+        or fab_gates["free_pcb_coupon_2026"]["status"] == "needs_review"
+        or fab_gates["free_pcb_coupon_2026"]["review_count"] > 0
+        or fab_gates["economic_smt_2026"]["status"] == "needs_review"
+        or fab_gates["economic_smt_2026"]["review_count"] > 0
+        or fab_gates["fab_manufacturability"]["manufacturable"] == "needs_review"
+        or guardrails["summary"]["needs_review_count"] > 0
+    )
+    exit_code = EXIT_UNKNOWN if has_unknown_or_review else EXIT_OK
+
+    result: dict[str, Any] = {
+        **common_meta,
+        "exit_code": exit_code,
+        "status": "needs_attention" if exit_code == EXIT_UNKNOWN else "ok",
+        "readonly_sha256_before": sha_before,
+        "readonly_sha256": None,
+        "readonly_sha256_verified": None,
+        "inspection": inspection,
+        "fab_gates": fab_gates,
+        "pcb_dfm": pcb_dfm,
+        "guardrails": guardrails,
+        "bom_cost": bom_cost,
+        "electrical_margins": electrical_margins,
+        "eval_metrics": None,
+        "agent_actions": agent_actions,
+    }
+
+    # Compute read-only eval_metrics BEFORE final SHA-256 check so metrics gathering is covered too.
+    # Re-measure once after inserting the block so `audit_json_bytes` converges closely to final output.
+    metrics_pass1 = compute_eval_metrics(p, result)
+    result["eval_metrics"] = metrics_pass1
 
     sha_after, readonly_ok = _check_readonly_after(p, sha_before, verify_readonly_sha256)
     if readonly_ok is False:
@@ -784,43 +841,15 @@ def audit_board(
             "pcb_dfm": None,
             "guardrails": None,
             "bom_cost": None,
+            "electrical_margins": None,
+            "eval_metrics": None,
             "agent_actions": [_readonly_violation_action(sha_before, sha_after, inspection.get("project_name") or p.name)],
         }
 
-    agent_actions = _build_agent_actions(inspection, fab_gates, pcb_dfm, guardrails, bom_cost)
-
-    # Exit code determination:
-    # 3 = parse error / unreadable / invalid config / readonly SHA-256 violation
-    # 2 = any unknown unit, unknown library/quote, DFM FAIL blocker, or pending manual review
-    # 0 = clean complete deterministic pass (DFM WARN still exits 0 with P2_DFM_WARN actions)
-    has_unknown_or_review = (
-        inspection["status"] == "warning"
-        or not inspection["canvas"]["unit_valid"]
-        or pcb_dfm["status"] == "FAIL"
-        or bom_cost["status"] == "unknown"
-        or fab_gates["free_pcb_coupon_2026"]["status"] == "needs_review"
-        or fab_gates["free_pcb_coupon_2026"]["review_count"] > 0
-        or fab_gates["economic_smt_2026"]["status"] == "needs_review"
-        or fab_gates["economic_smt_2026"]["review_count"] > 0
-        or fab_gates["fab_manufacturability"]["manufacturable"] == "needs_review"
-        or guardrails["summary"]["needs_review_count"] > 0
-    )
-    exit_code = EXIT_UNKNOWN if has_unknown_or_review else EXIT_OK
-
-    return {
-        **common_meta,
-        "exit_code": exit_code,
-        "status": "needs_attention" if exit_code == EXIT_UNKNOWN else "ok",
-        "readonly_sha256_before": sha_before,
-        "readonly_sha256": sha_after,
-        "readonly_sha256_verified": readonly_ok,
-        "inspection": inspection,
-        "fab_gates": fab_gates,
-        "pcb_dfm": pcb_dfm,
-        "guardrails": guardrails,
-        "bom_cost": bom_cost,
-        "agent_actions": agent_actions,
-    }
+    result["readonly_sha256"] = sha_after
+    result["readonly_sha256_verified"] = readonly_ok
+    result["eval_metrics"] = compute_eval_metrics(p, result)
+    return result
 
 
 def render_audit_markdown(result: dict[str, Any]) -> str:
@@ -894,6 +923,14 @@ def render_audit_markdown(result: dict[str, Any]) -> str:
         f"源工程只读 SHA-256 零变动：`{readonly_label}`"
     )
     lines.append(f"> 免责口径：{fg['disclaimer']}")
+    em_metrics = result.get("eval_metrics")
+    if isinstance(em_metrics, dict):
+        lines.append(
+            f"> **上下文压缩比（eval_metrics）**：源工程 `{em_metrics['raw_project_bytes']:,} B`"
+            f"（≈`{em_metrics['raw_estimated_tokens']:,}` tok）→ `agent_actions` `{em_metrics['agent_actions_bytes']:,} B`"
+            f"（**`{em_metrics['actions_compression_ratio']}×`**）/ 全量 audit JSON `{em_metrics['audit_json_bytes']:,} B`"
+            f"（**`{em_metrics['audit_compression_ratio']}×`**） · {em_metrics['token_estimator_note']}"
+        )
     lines.append("")
 
     # Section 1: Inspection Summary
@@ -1056,6 +1093,22 @@ def render_audit_markdown(result: dict[str, Any]) -> str:
             des_safe = sanitize_markdown_text(item["designator"], _UNTRUSTED_LABEL_MAX)
             lcsc_safe = sanitize_markdown_code(item["lcsc"] or "无料号", 24)
             lines.append(f"- **{des_safe}**（`{lcsc_safe}`，`{tag}`）：{r_msgs}")
+
+    # Section 5b: Top 5 Deterministic Electrical Margins (advisory-only)
+    el_margins = result.get("electrical_margins")
+    if isinstance(el_margins, dict):
+        ems = el_margins.get("summary") or {}
+        lines.append("")
+        lines.append("## 电气裕量快算（Top 5 只读建议，不改变退出码）")
+        lines.append(
+            f"- **汇总**：PASS `{ems.get('pass_count', 0)}` / WARN `{ems.get('warn_count', 0)}` / "
+            f"FAIL `{ems.get('fail_count', 0)}` / 缺参跳过 `{ems.get('skipped_count', 0)}`"
+        )
+        for chk in el_margins.get("checks") or []:
+            lines.append(
+                f"- **{sanitize_markdown_code(chk.get('check_id', ''), 16)} {sanitize_markdown_text(chk.get('title', ''), 48)}**："
+                f"`{sanitize_markdown_code(chk.get('status', ''), 32)}` — {ensure_markdown_escaped(chk.get('summary', ''), 200)}"
+            )
 
     # Section 6: Agent Actions
     actions = result.get("agent_actions") or []

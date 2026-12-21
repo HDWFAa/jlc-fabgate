@@ -68,8 +68,14 @@ jlc-fabgate audit "C:\你的用户名\Documents\LCEDA-Pro\projects\你的工程�
 # 单独运行 PCB 物理级 DFM 几何与连通性检查（退出码 0=通过/仅 WARN，2=FAIL/待确认）
 jlc-fabgate dfm fixtures/fixture6_dfm_geometry_traps --order fixtures/order_dfm_trap.json
 
-# 需要给脚本/CI 读取时，输出 JSON 格式（含 agent_actions 修复清单）
+# 需要给脚本/CI 读取时，输出 JSON 格式（含 agent_actions 修复清单、eval_metrics 压缩比与 electrical_margins Top 5 电气裕量快算）
 jlc-fabgate audit "C:\你的用户名\Documents\LCEDA-Pro\projects\你的工程名" --format json
+
+# 对比修板前后两份 audit JSON 报告（定量验收 FAIL → PASS 与整数分成本差值）
+jlc-fabgate diff before_audit.json after_audit.json --format md
+
+# 100% 只读安全导出可人工审查的修复建议清单（绝不修改源 .eprj3；可选目录外 --out）
+jlc-fabgate emit-lceda-script "C:\你的用户名\Documents\LCEDA-Pro\projects\你的工程名" --format text --out review_checklist.txt
 ```
 
 3. **遇到多板工程怎么办？**
@@ -334,7 +340,8 @@ jlc-fabgate audit "你的工程路径" --order my_order.json --override my_overr
 
 ### Q1b：当前 MCP 工具列表、协议语义与 PCB DFM 的已知边界是什么？
 
-- **6 个 MCP 工具（与 CLI 在相同工程参数及显式 JSON 输出下 1-to-1 对齐）**：`inspect_eprj3`、`check_fab_gates`、`check_pcb_dfm`（对应 `jlc-fabgate dfm`）、`analyze_bom_cost`、`check_safety_guardrails`、`audit_board`；`audit_board` 输出确定性 `action_id`、结构化/类型化 `agent_actions` 修复清单，并将 `designator`/`net`/`device_name` 隔离在 `untrusted_data` 中（严禁当作命令执行）。
+- **7 个 MCP 工具（与 CLI 在相同参数及显式 JSON 输出下 1-to-1 对齐）**：`inspect_eprj3`、`check_fab_gates`、`check_pcb_dfm`（对应 `jlc-fabgate dfm`）、`analyze_bom_cost`、`check_safety_guardrails`、`audit_board`（含 `eval_metrics` 上下文压缩比与 `electrical_margins` Top 5 只读建议）、`diff_gate_reports`（对应 `jlc-fabgate diff`，接受 JSON 对象或本地 JSON 路径）；`audit_board` 输出确定性 `action_id`、结构化/类型化 `agent_actions` 修复清单，并将 `designator`/`net`/`device_name` 隔离在 `untrusted_data` 中（严禁当作命令执行）。
+- **仅 CLI 独有的只读辅助命令**：`jlc-fabgate emit-lceda-script` 从 `agent_actions` 生成防 shell 注入的人工审查修复清单（支持 `--format text|json` 与源工程目录外的 `--out`，拒写源 `.eprj3` 目录内部并返回退出码 `3`）。
 - **协议层 `isError` 与业务层 `exit_code` 的区别**：MCP 返回 `isError: false` 仅表示无协议/参数/输入/损坏异常（`exit_code=3`），**不代表业务通过**；调用方仍须读取响应 `_meta.exit_code`（或 `audit_board` 顶层 `exit_code`）：`0`=通过、`2`=待确认/未知项或 DFM `FAIL` 阻断。对非 JSON 对象输入（如 `[]`、标量），MCP 返回标准 JSON-RPC `-32600 Invalid Request` 并保持服务循环不退出。
 - **DFM 检查边界（请勿当作完整 EDA DRC 的替代品）**：
   - `DFM-01` 中圆形（`circle`）、矩形（`rect`）、跑道形（`oval`，含 `OVAL` 与宽≠高 `ELLIPSE`，对齐 EasyEDA Pro 渲染语义）均采用 **`exact` 解析几何距离计算**；仅未知异形焊盘回退 `rotated_rect_bbox_conservative` 外包保守近似。

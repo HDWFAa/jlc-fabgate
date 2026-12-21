@@ -457,7 +457,7 @@ def main(argv: list[str] | None = None) -> int:
     g2_tests = _run_modules(["test_fab_gates.py", "test_fixtures_e2e.py"])
     g3_tests = _run_modules(["test_cost.py", "test_catalog_swaps.py"])
     g4_tests = _run_modules(["test_dfm.py", "test_dfm_v5.py", "test_fixtures_e2e.py"])
-    g5_tests = _run_modules(["test_guardrails.py", "test_mcp.py"])
+    g5_tests = _run_modules(["test_guardrails.py", "test_mcp.py", "test_eval_harness.py"])
 
     gate_test_blocks = [g1_tests, g2_tests, g3_tests, g4_tests, g5_tests]
     unique_test_ids: set[str] = set()

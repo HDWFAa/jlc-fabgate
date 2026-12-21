@@ -65,9 +65,10 @@ class McpServerTest(unittest.TestCase):
                 "analyze_bom_cost",
                 "check_safety_guardrails",
                 "audit_board",
+                "diff_gate_reports",
             ],
         )
-        self.assertEqual(len(TOOL_SCHEMAS), 6)
+        self.assertEqual(len(TOOL_SCHEMAS), 7)
 
     def test_mcp_stdio_non_object_returns_invalid_request_and_stays_alive(self):
         """P1-06: non-object JSON lines (`[]`, scalars, null) return -32600 without crashing the loop."""

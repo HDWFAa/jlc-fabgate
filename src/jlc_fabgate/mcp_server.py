@@ -1,4 +1,4 @@
-"""Standard stdio MCP Server exposing the 6 deterministic JLC FabGate tools.
+"""Standard stdio MCP Server exposing the 7 deterministic JLC FabGate tools.
 
 Layering contract (v4.1):
 - Reuses the exact same pure-stdlib core functions and strict `validation.py` checks
@@ -25,6 +25,8 @@ from .catalog import OfflineCatalog
 from .cost import analyze_bom_cost as _analyze_bom_cost
 from .cost import load_rates
 from .dfm import check_pcb_dfm as _check_pcb_dfm
+from .eval_harness import diff_gate_reports as _diff_gate_reports
+from .eval_harness import load_gate_report_input, render_diff_markdown
 from .guardrails import check_safety_guardrails as _check_safety_guardrails
 from .parser import inspect_eprj3 as _inspect_eprj3
 from .rules import check_fab_gates as _check_fab_gates
@@ -149,11 +151,38 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "required": ["project_path"],
         },
     },
+    {
+        "name": "diff_gate_reports",
+        "description": (
+            "对比修板前后两份 audit_board JSON 报告（JSON 对象或本地 JSON 文件路径），"
+            "精确量化 exit_code 跃迁、agent_actions 消除/新增/留存、DFM-01–DFM-05 子项变化与整数分费用差值（绝不浮点除法）。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "before_report": {
+                    "oneOf": [{"type": "object"}, {"type": "string"}],
+                    "description": "修板前的 audit_board 报告 JSON 对象或本地 JSON 文件路径",
+                },
+                "after_report": {
+                    "oneOf": [{"type": "object"}, {"type": "string"}],
+                    "description": "修板后的 audit_board 报告 JSON 对象或本地 JSON 文件路径",
+                },
+                "format": {
+                    "type": "string",
+                    "enum": ["json", "md"],
+                    "default": "json",
+                    "description": "输出格式：json 或 md",
+                },
+            },
+            "required": ["before_report", "after_report"],
+        },
+    },
 ]
 
 
 def _dispatch_with_exit_code(name: str, arguments: Any) -> tuple[Any, bool, int]:
-    """Invoke one of the 6 deterministic tools and return (payload, is_error, business_exit_code)."""
+    """Invoke one of the 7 deterministic tools and return (payload, is_error, business_exit_code)."""
     if arguments is None:
         args: dict[str, Any] = {}
     elif isinstance(arguments, dict):
@@ -163,6 +192,19 @@ def _dispatch_with_exit_code(name: str, arguments: Any) -> tuple[Any, bool, int]
 
     if name not in {t["name"] for t in TOOL_SCHEMAS}:
         return {"error": f"未知工具：{name}", "exit_code": EXIT_ERROR}, True, EXIT_ERROR
+
+    if name == "diff_gate_reports":
+        if "before_report" not in args:
+            raise ValueError("缺少必填参数：before_report")
+        if "after_report" not in args:
+            raise ValueError("缺少必填参数：after_report")
+        fmt = validate_format(args.get("format"), ("json", "md"), "json")
+        before = load_gate_report_input(args["before_report"], label="before_report")
+        after = load_gate_report_input(args["after_report"], label="after_report")
+        res = _diff_gate_reports(before, after)
+        if fmt == "md":
+            return render_diff_markdown(res), False, EXIT_OK
+        return res, False, EXIT_OK
 
     if "project_path" not in args:
         raise ValueError("缺少必填参数：project_path")
@@ -262,7 +304,7 @@ def _dispatch_with_exit_code(name: str, arguments: Any) -> tuple[Any, bool, int]
 
 
 def dispatch_tool(name: str, arguments: dict[str, Any] | None) -> tuple[Any, bool]:
-    """Invoke one of the 6 deterministic tools and return (payload, is_error)."""
+    """Invoke one of the 7 deterministic tools and return (payload, is_error)."""
     payload, is_err, _ = _dispatch_with_exit_code(name, arguments)
     return payload, is_err
 

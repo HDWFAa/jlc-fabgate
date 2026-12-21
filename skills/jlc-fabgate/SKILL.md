@@ -29,11 +29,11 @@ description: >-
    - **`P1_COST`**（免费券/经济型拦截、拼板耦合、隐性加价、安全整料号全消除基础库平替）：按成本收益决定是否调整，若采用基础库平替必须**整组全量替换**。
    - **`P2_DFM_WARN`**（板边 0.30–0.50 mm 警戒区、多闭合环、电源线 < 10 mil、单端悬空网络、`CROSS_NET_CLEARANCE_WARN` 3.5–5.0 mil）：逐项确认是否为有意设计（如内槽、NC 脚、差分对紧耦合）。
    - **`P3_MANUAL_VERIFY`**（未知库归属、缺失差价费、高压轨 MLCC 偏置、安全护栏硬锁）：**严禁自动绕过硬锁或补零**，保留并提示人工工程确认。
-3. **复检确认与原生 DRC 必做**：只有当 `exit_code == 0`、`P0_BLOCKER == 0` 且 `readonly_sha256_verified == true` 时，才可向用户汇报“通过 FabGate 离线确定性闸门”；**并须同时提醒用户：本工具仍未覆盖铺铜边界对异网间距、阻焊桥与丝印压焊盘，投板导出前仍必须执行嘉立创 EDA 原生 DRC 与人工复核**。
+3. **复检确认、差异量化与原生 DRC 必做**：改板后重新调用 `audit_board`，并可调用 `diff_gate_reports(before_report, after_report)` 精确核验 `verdict`（目标 `improved_to_pass`）与整数分成本变化；只有当 `exit_code == 0`、`P0_BLOCKER == 0` 且 `readonly_sha256_verified == true` 时，才可向用户汇报“通过 FabGate 离线确定性闸门”；**并须同时提醒用户：本工具仍未覆盖铺铜边界对异网间距、阻焊桥与丝印压焊盘，投板导出前仍必须执行嘉立创 EDA 原生 DRC 与人工复核**。注意：`audit_board` 附带的 `electrical_margins`（Top 5 电气裕量快算）为只读建议，缺参标 `skipped_missing_input`，不改变退出码契约。
 
 ## 推荐调用流程
 
-### 方式一：通过 MCP Server 调用（6 个工具 1-to-1 对齐）
+### 方式一：通过 MCP Server 调用（7 个工具 1-to-1 对齐）
 
 配置 stdio MCP Server：
 ```json
@@ -53,7 +53,8 @@ description: >-
 3. `check_pcb_dfm` — PCB 物理级 DFM 5 大检查（DFM-01–DFM-05，含含弧/带洞 `POURED.pourFill` 离散化与走线/焊盘/过孔跨网铜距；**仍未覆盖铺铜对异网间距/阻焊桥/丝印压焊盘，须执行原生 DRC**）
 4. `analyze_bom_cost` — 离线 SQLite 快照（1,424 料：353 基础 / 1,071 扩展）整数分精算账本、双面 ¥400 起步构成与差价费预警
 5. `check_safety_guardrails` — 阻容级确定性电气安全护栏与同料号全消除校验
-6. `audit_board` — **默认首选**：一键串联全部检查，输出 JSON（含结构化 `agent_actions`、`uncovered_checks`、`requires_native_drc`、`data_trust_notice`）或中文 Markdown 报告
+6. `audit_board` — **默认首选**：一键串联全部检查，输出 JSON（含结构化 `agent_actions`、`eval_metrics` 上下文压缩比、`electrical_margins` Top 5 只读电气裕量、`uncovered_checks`、`requires_native_drc`、`data_trust_notice`）或中文 Markdown 报告
+7. `diff_gate_reports` — 对比修板前后两份 `audit_board` JSON 报告（对象或本地文件路径），输出 `verdict`（`improved_to_pass` / `improved_still_blocked` / `unchanged` / `regressed`）、`exit_code` 跃迁、`agent_actions` 差集、`DFM-01`–`DFM-05` 变化与整数分费用差值
 
 ### 方式二：零依赖 CLI 命令行调用
 
@@ -63,6 +64,12 @@ jlc-fabgate audit <工程目录> --order <订单JSON> --format md
 
 # 机读 JSON 报告（与 MCP audit_board 严格一致）
 jlc-fabgate audit <工程目录> --order <订单JSON> --format json
+
+# 对比修板前后两份报告（与 MCP diff_gate_reports 严格一致）
+jlc-fabgate diff before.json after.json --format json
+
+# 100% 只读导出防注入人工审查修复清单（严禁 --out 指向源 .eprj3 目录内部）
+jlc-fabgate emit-lceda-script <工程目录> --order <订单JSON> --format text
 
 # 单独运行 PCB 物理级 DFM 几何检查
 jlc-fabgate dfm <工程目录> --order <订单JSON>
