@@ -561,7 +561,7 @@ def check_fab_gates(
                 "height_mm": height_mm,
                 "standard_smt_min_side_mm": std_min_s,
             }
-        else:
+        elif eco_smt_status == "eligible":
             coupling_alert = {
                 "triggered": True,
                 "severity": "info",
@@ -569,6 +569,20 @@ def check_fab_gates(
                     f"【小板 70×70 边界提示】当前板框 {width_mm} × {height_mm} mm 小于标准型 SMT 最小边长 {std_min_s:.0f} mm。"
                     "当前满足经济型 SMT 无需拼板；若后续改为双面贴片或特殊工艺被迫升级标准型并采用客户拼板，"
                     f"将同步失去免费打样券资格。{conflict_suffix}"
+                ),
+                "width_mm": width_mm,
+                "height_mm": height_mm,
+                "standard_smt_min_side_mm": std_min_s,
+            }
+        else:
+            coupling_alert = {
+                "triggered": True,
+                "severity": "warning",
+                "message": (
+                    f"【小板 70×70 边界待核实】当前板框 {width_mm} × {height_mm} mm 小于标准型 SMT 最小边长 {std_min_s:.0f} mm，"
+                    "且经济型 SMT 准入尚未确认，不能承诺免拼板或经济型放行；"
+                    "请先核实表面处理/板厚等缺失或未识别参数后，再判断是否须升级标准型、加工艺边或拼板。"
+                    f"{conflict_suffix}"
                 ),
                 "width_mm": width_mm,
                 "height_mm": height_mm,
@@ -741,7 +755,21 @@ def check_fab_gates(
         recommended_smt_tier = "needs_review"
     else:
         recommended_smt_tier = "economic"
-        manuf_notes.append("经济型与标准型 SMT 产线均可生产")
+        if is_small_board_lt_70:
+            manuf_notes.append(
+                f"当前满足已核验的经济型 SMT 规则；当前板框小于标准型 SMT 最小边长 {std_min_s:g} mm，"
+                "若改走标准型须核实工艺边/拼板及对应订单条件"
+            )
+        elif hit_exact_70:
+            manuf_notes.append(
+                f"当前满足已核验的经济型 SMT 规则；最小边长恰好命中标准型 SMT {std_min_s:g} mm 最小边长 `>` / `≥` 口径冲突边界，"
+                "是否须拼板需以下单页或客服确认为准"
+            )
+        else:
+            manuf_notes.append(
+                f"当前满足已核验的经济型 SMT 规则；尺寸已高于标准型 SMT {std_min_s:g} mm 最小边长阈值，"
+                "若改走标准型仍须以对应工艺与订单条件为准"
+            )
 
     if boundary_70_notice and boundary_70_notice["hit_exact_boundary"]:
         manuf_notes.append(boundary_70_notice["note"])

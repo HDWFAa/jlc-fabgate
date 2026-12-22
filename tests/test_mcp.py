@@ -463,6 +463,74 @@ class McpServerTest(unittest.TestCase):
                     self.assertTrue(bad_resp["result"]["isError"], f"{tool_name} format=xml must set isError=true")
                     self.assertEqual(bad_resp["result"]["_meta"]["exit_code"], 3, tool_name)
 
+    def test_fg01_fg02_cli_and_mcp_parity_osp_and_ospp(self):
+        proj = FIXTURES / "fixture1_small_2layer"
+        base_order = json.loads((FIXTURES / "order_eco.json").read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as td:
+            for finish, expected_exit in (("OSP", 0), ("OSPP", 2)):
+                order = {**base_order, "surface_finish": finish}
+                order_path = Path(td) / f"order_{finish.lower()}.json"
+                order_path.write_text(json.dumps(order, ensure_ascii=False), encoding="utf-8")
+                with self.subTest(surface_finish=finish):
+                    cli_fg = self._run_cli("fab-gates", str(proj), "--order", str(order_path), "--format", "json")
+                    self.assertEqual(cli_fg.returncode, expected_exit, cli_fg.stderr)
+                    cli_fg_data = json.loads(cli_fg.stdout)
+
+                    mcp_fg = handle_jsonrpc_message(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 201,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "check_fab_gates",
+                                "arguments": {"project_path": str(proj), "order_config": order, "format": "json"},
+                            },
+                        }
+                    )
+                    self.assertFalse(mcp_fg["result"]["isError"])
+                    self.assertEqual(mcp_fg["result"]["_meta"]["exit_code"], expected_exit)
+                    mcp_fg_data = json.loads(mcp_fg["result"]["content"][0]["text"])
+                    self.assertEqual(cli_fg_data["free_pcb_coupon_2026"]["status"], mcp_fg_data["free_pcb_coupon_2026"]["status"])
+                    self.assertEqual(cli_fg_data["economic_smt_2026"]["status"], mcp_fg_data["economic_smt_2026"]["status"])
+                    self.assertEqual(cli_fg_data["small_board_panel_coupling"], mcp_fg_data["small_board_panel_coupling"])
+                    self.assertEqual(cli_fg_data["fab_manufacturability"], mcp_fg_data["fab_manufacturability"])
+
+                    cli_aud = self._run_cli("audit", str(proj), "--order", str(order_path), "--format", "json")
+                    self.assertEqual(cli_aud.returncode, expected_exit, cli_aud.stderr)
+                    cli_aud_data = json.loads(cli_aud.stdout)
+
+                    mcp_aud = handle_jsonrpc_message(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 202,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "audit_board",
+                                "arguments": {"project_path": str(proj), "order_config": order, "format": "json"},
+                            },
+                        }
+                    )
+                    self.assertFalse(mcp_aud["result"]["isError"])
+                    self.assertEqual(mcp_aud["result"]["_meta"]["exit_code"], expected_exit)
+                    mcp_aud_data = json.loads(mcp_aud["result"]["content"][0]["text"])
+                    self.assertEqual(cli_aud_data["exit_code"], mcp_aud_data["exit_code"])
+                    self.assertEqual(
+                        cli_aud_data["fab_gates"]["free_pcb_coupon_2026"]["status"],
+                        mcp_aud_data["fab_gates"]["free_pcb_coupon_2026"]["status"],
+                    )
+                    self.assertEqual(
+                        cli_aud_data["fab_gates"]["economic_smt_2026"]["status"],
+                        mcp_aud_data["fab_gates"]["economic_smt_2026"]["status"],
+                    )
+                    self.assertEqual(
+                        cli_aud_data["fab_gates"]["small_board_panel_coupling"],
+                        mcp_aud_data["fab_gates"]["small_board_panel_coupling"],
+                    )
+                    self.assertEqual(
+                        cli_aud_data["fab_gates"]["fab_manufacturability"]["notes"],
+                        mcp_aud_data["fab_gates"]["fab_manufacturability"]["notes"],
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

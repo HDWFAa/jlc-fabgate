@@ -41,6 +41,15 @@ class FixturesEndToEndTest(unittest.TestCase):
         self.assertAlmostEqual(data["inspection"]["geometry"]["height_mm"], 40.0, delta=0.1)
         self.assertEqual(data["fab_gates"]["free_pcb_coupon_2026"]["status"], "eligible")
         self.assertEqual(data["fab_gates"]["economic_smt_2026"]["status"], "eligible")
+        manuf = data["fab_gates"]["fab_manufacturability"]
+        self.assertEqual(manuf["recommended_smt_tier"], "economic")
+        manuf_notes_text = " ".join(manuf["notes"])
+        self.assertNotIn("经济型与标准型 SMT 产线均可生产", manuf_notes_text)
+        self.assertNotIn("均可生产", manuf_notes_text)
+        self.assertIn("满足已核验的经济型 SMT 规则", manuf_notes_text)
+        self.assertIn("拼板", manuf_notes_text)
+        self.assertTrue(data["requires_native_drc"])
+        self.assertTrue(data["uncovered_checks"])
         # 3 unique SMD (1 basic C1525 + 2 extended C60490/C60491); J1 THT excluded!
         bs = data["bom_cost"]["summary"]
         self.assertEqual(bs["smd_unique_parts"], 3)
@@ -60,6 +69,30 @@ class FixturesEndToEndTest(unittest.TestCase):
             sum(1 for a in data["agent_actions"] if a["rule_code"] == "CONDITIONAL_FRESHNESS_REVIEW"),
             2,
         )
+
+    def test_fixture1_ospp_needs_review_and_warning_coupling(self):
+        import tempfile
+
+        proj = FIXTURES / "fixture1_small_2layer"
+        order = json.loads((FIXTURES / "order_eco.json").read_text(encoding="utf-8"))
+        order["surface_finish"] = "OSPP"
+        with tempfile.TemporaryDirectory() as td:
+            order_path = Path(td) / "order_ospp.json"
+            order_path.write_text(json.dumps(order, ensure_ascii=False), encoding="utf-8")
+            proc = self.run_cli("audit", str(proj), "--order", str(order_path), "--format", "json", expected_exit=2)
+        data = json.loads(proc.stdout)
+        fg = data["fab_gates"]
+        self.assertEqual(fg["free_pcb_coupon_2026"]["status"], "needs_review")
+        self.assertEqual(fg["economic_smt_2026"]["status"], "needs_review")
+        self.assertEqual(fg["fab_manufacturability"]["manufacturable"], "needs_review")
+        self.assertEqual(fg["fab_manufacturability"]["recommended_smt_tier"], "needs_review")
+        coupling = fg["small_board_panel_coupling"]
+        self.assertEqual(coupling["severity"], "warning")
+        self.assertNotIn("满足经济型", coupling["message"])
+        self.assertNotIn("已满足", coupling["message"])
+        self.assertNotIn("无需拼板", coupling["message"])
+        self.assertIn("尚未确认", coupling["message"])
+        self.assertIn("核实", coupling["message"])
 
     def test_fixture2_multiboard_4layer_and_qr_exclusion(self):
         proj = FIXTURES / "fixture2_complex_4layer_multiboard"

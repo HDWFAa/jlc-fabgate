@@ -314,6 +314,29 @@ class CatalogSnapshotTest(unittest.TestCase):
                 self.assertEqual(res["exit_code"], exp_exit, f"{finish}: {res['exit_code']}")
                 if exp_code:
                     self.assertIn(exp_code, {f["code"] for f in gate["findings"]}, finish)
+                coupling = res["fab_gates"]["small_board_panel_coupling"]
+                manuf = res["fab_gates"]["fab_manufacturability"]
+                notes_text = " ".join(manuf["notes"])
+                if finish == "OSP":
+                    self.assertEqual(res["fab_gates"]["economic_smt_2026"]["status"], "eligible")
+                    self.assertEqual(manuf["recommended_smt_tier"], "economic")
+                    self.assertEqual(coupling["severity"], "info")
+                    self.assertNotIn("经济型与标准型 SMT 产线均可生产", notes_text)
+                    self.assertNotIn("均可生产", notes_text)
+                    self.assertIn("满足已核验的经济型 SMT 规则", notes_text)
+                    self.assertIn("拼板", notes_text)
+                    self.assertTrue(res["requires_native_drc"])
+                    self.assertTrue(res["uncovered_checks"])
+                elif finish == "OSPP":
+                    self.assertEqual(res["fab_gates"]["economic_smt_2026"]["status"], "needs_review")
+                    self.assertEqual(manuf["manufacturable"], "needs_review")
+                    self.assertEqual(manuf["recommended_smt_tier"], "needs_review")
+                    self.assertEqual(coupling["severity"], "warning")
+                    self.assertNotIn("满足经济型", coupling["message"])
+                    self.assertNotIn("已满足", coupling["message"])
+                    self.assertNotIn("无需拼板", coupling["message"])
+                    self.assertIn("尚未确认", coupling["message"])
+                    self.assertIn("核实", coupling["message"])
 
     def test_p1_01_surface_finish_null_empty_whitespace_and_bga_forced_enig(self):
         from jlc_fabgate.audit import audit_board
@@ -328,6 +351,16 @@ class CatalogSnapshotTest(unittest.TestCase):
                 self.assertIn("SURFACE_FINISH_UNKNOWN", {f["code"] for f in gate["findings"]})
                 self.assertEqual(res["exit_code"], 2)
                 self.assertEqual(res["fab_gates"]["fab_manufacturability"]["manufacturable"], "needs_review")
+                self.assertEqual(res["fab_gates"]["fab_manufacturability"]["recommended_smt_tier"], "needs_review")
+                self.assertEqual(res["fab_gates"]["economic_smt_2026"]["status"], "needs_review")
+                coupling = res["fab_gates"]["small_board_panel_coupling"]
+                self.assertIsNotNone(coupling)
+                self.assertEqual(coupling["severity"], "warning")
+                self.assertNotIn("满足经济型", coupling["message"])
+                self.assertNotIn("已满足", coupling["message"])
+                self.assertNotIn("无需拼板", coupling["message"])
+                self.assertIn("尚未确认", coupling["message"])
+                self.assertIn("核实", coupling["message"])
                 self.assertIsNone(res["bom_cost"]["summary"]["eco_eligible"])
 
         # Omitting surface_finish still defaults to OSP -> eligible & exit 0.
@@ -399,6 +432,82 @@ class CatalogSnapshotTest(unittest.TestCase):
         self.assertEqual(notice["operator_conflict"], [">", "≥"])
         f70 = next(f for f in r_70_std["economic_smt_2026"]["findings"] if f["code"] == "STANDARD_SMT_70MM_BOUNDARY_CONFLICT")
         self.assertEqual(f70["severity"], "warning")
+
+    def test_fg01_fg02_small_board_coupling_and_70mm_manuf_notes(self):
+        # Case 1: 50x40 mm + OSP -> eligible economic, info coupling, conditional standard note
+        r_eco = check_fab_gates(_board(w=50.0, h=40.0), {"surface_finish": "OSP"})
+        self.assertEqual(r_eco["economic_smt_2026"]["status"], "eligible")
+        self.assertEqual(r_eco["fab_manufacturability"]["recommended_smt_tier"], "economic")
+        self.assertEqual(r_eco["small_board_panel_coupling"]["severity"], "info")
+        self.assertIn("无需拼板", r_eco["small_board_panel_coupling"]["message"])
+        notes_eco = " ".join(r_eco["fab_manufacturability"]["notes"])
+        self.assertNotIn("经济型与标准型 SMT 产线均可生产", notes_eco)
+        self.assertNotIn("均可生产", notes_eco)
+        self.assertIn("满足已核验的经济型 SMT 规则", notes_eco)
+        self.assertIn("小于标准型 SMT 最小边长", notes_eco)
+        self.assertIn("拼板", notes_eco)
+
+        # Case 2: 50x40 mm + unknown surface_finish or missing thickness -> warning fail-closed
+        for label, brd, order in [
+            ("OSPP", _board(w=50.0, h=40.0), {"surface_finish": "OSPP"}),
+            ("None", _board(w=50.0, h=40.0), {"surface_finish": None}),
+            ("empty", _board(w=50.0, h=40.0), {"surface_finish": ""}),
+            ("spaces", _board(w=50.0, h=40.0), {"surface_finish": "   "}),
+            ("thickness_none", _board(w=50.0, h=40.0, thickness=None), {"surface_finish": "OSP"}),
+        ]:
+            with self.subTest(case=label):
+                r_rev = check_fab_gates(brd, order)
+                self.assertEqual(r_rev["economic_smt_2026"]["status"], "needs_review")
+                self.assertEqual(r_rev["fab_manufacturability"]["manufacturable"], "needs_review")
+                self.assertEqual(r_rev["fab_manufacturability"]["recommended_smt_tier"], "needs_review")
+                c = r_rev["small_board_panel_coupling"]
+                self.assertTrue(c["triggered"])
+                self.assertEqual(c["severity"], "warning")
+                self.assertNotIn("满足经济型", c["message"])
+                self.assertNotIn("已满足", c["message"])
+                self.assertNotIn("无需拼板", c["message"])
+                self.assertIn("尚未确认", c["message"])
+                self.assertIn("核实", c["message"])
+                self.assertIn("70 mm", c["message"])
+
+        # Case 3: small board ineligible (double-sided) -> stays error coupling warning
+        r_std = check_fab_gates(_board(w=50.0, h=40.0, sides="both"), {"surface_finish": "OSP"})
+        self.assertEqual(r_std["economic_smt_2026"]["status"], "ineligible")
+        self.assertEqual(r_std["small_board_panel_coupling"]["severity"], "error")
+        self.assertIn("小板拼板耦合陷阱", r_std["small_board_panel_coupling"]["message"])
+        self.assertIn("免费打样券", r_std["small_board_panel_coupling"]["message"])
+
+        # Case 4: min side 69.9 / 70.0 / 70.1 mm with OSP
+        r_699 = check_fab_gates(_board(w=69.9, h=80.0), {"surface_finish": "OSP"})
+        self.assertIsNotNone(r_699["small_board_panel_coupling"])
+        self.assertEqual(r_699["small_board_panel_coupling"]["severity"], "info")
+        self.assertEqual(r_699["fab_manufacturability"]["recommended_smt_tier"], "economic")
+        n_699 = " ".join(r_699["fab_manufacturability"]["notes"])
+        self.assertNotIn("均可生产", n_699)
+        self.assertIn("小于标准型 SMT 最小边长", n_699)
+        self.assertIn("工艺边/拼板", n_699)
+
+        r_700 = check_fab_gates(_board(w=70.0, h=80.0), {"surface_finish": "OSP"})
+        self.assertIsNone(r_700["small_board_panel_coupling"])
+        self.assertTrue(r_700["standard_smt_70mm_boundary_notice"]["hit_exact_boundary"])
+        self.assertIn(
+            "STANDARD_SMT_70MM_BOUNDARY_CONFLICT",
+            {f["code"] for f in r_700["economic_smt_2026"]["findings"]},
+        )
+        self.assertEqual(r_700["fab_manufacturability"]["recommended_smt_tier"], "economic")
+        n_700 = " ".join(r_700["fab_manufacturability"]["notes"])
+        self.assertNotIn("均可生产", n_700)
+        self.assertIn("口径冲突边界", n_700)
+        self.assertIn("下单页或客服确认", n_700)
+
+        r_701 = check_fab_gates(_board(w=70.1, h=80.0), {"surface_finish": "OSP"})
+        self.assertIsNone(r_701["small_board_panel_coupling"])
+        self.assertFalse(r_701["standard_smt_70mm_boundary_notice"]["hit_exact_boundary"])
+        self.assertEqual(r_701["fab_manufacturability"]["recommended_smt_tier"], "economic")
+        n_701 = " ".join(r_701["fab_manufacturability"]["notes"])
+        self.assertNotIn("均可生产", n_701)
+        self.assertIn("高于标准型 SMT 70 mm 最小边长阈值", n_701)
+        self.assertIn("对应工艺与订单条件", n_701)
 
     def test_p1_09_snapshot_preserves_evidence_columns(self):
         with OfflineCatalog() as cat:
