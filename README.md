@@ -1,5 +1,7 @@
 # JLC FabGate（嘉立创投板闸门 · 软件 v1.1.0 / 规则 2026-cn-v4.1）
 
+[![🚀 在线交互演示](.github/demo.svg)](https://hdwfaa.github.io/jlc-fabgate/)
+
 [![CI](https://github.com/HDWFAa/jlc-fabgate/actions/workflows/ci.yml/badge.svg)](https://github.com/HDWFAa/jlc-fabgate/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB.svg)](pyproject.toml)
