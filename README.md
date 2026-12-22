@@ -26,13 +26,13 @@
 ### 环境要求
 - Python 3.12+（**`src/jlc_fabgate/` 核心包零第三方依赖**，仅用标准库与内置 `sqlite3`；跨平台支持 Windows / macOS / Linux）
 
-### 1. 校验离线快照并运行全套独立单元测试（128 项）
+### 1. 校验离线快照并运行全套独立单元测试
 
 ```powershell
 # 只读核验已提交快照与种子 LF SHA-256 及逐条记录一致
 python -B -X utf8 scripts/build_catalog_snapshot.py --check
 
-# 全量独立单元测试（128 项）
+# 全量独立单元测试（当前 discover 共 152 项；以实际运行输出为准）
 $env:PYTHONDONTWRITEBYTECODE = "1"
 python -B -X utf8 -m unittest discover -s tests -v
 
@@ -41,7 +41,7 @@ python -B -X utf8 scripts/run_acceptance.py
 python -B -X utf8 scripts/run_acceptance.py --simulate-missing-board
 ```
 
-> `scripts/run_acceptance.py` 以 `file:...?mode=ro` 只读校验快照、在 G1/G2/G4 共用 `test_fixtures_e2e.py` 时去重输出 `test_summary.unique_tests_total = 128`、累计全部 500 批 10 料查询命中总数（`5000/5000`）；v5.0 阶段 A 上线含弧/带洞 `POURED.pourFill` 离散化、热焊盘辐条与 `DFM-05` 后，`prompt-badge-4layer`（`74/74`）与 `RA6E2-eprj3`（`46/46`）均取消 `allow_known_pour_limit` 豁免并达到 `passed_with_warn`（`DFM-05` 零短路/零 FAIL）；v5.0 阶段 B 新增 `eval_harness.py`（`diff_gate_reports`、`eval_metrics`、`electrical_margins`、`emit-lceda-script`）与 MCP 第 7 个工具。因仍存在 `WARN`、剩余未覆盖检查（`pour_to_other_net_clearance`/`solder_mask_bridge`/`silkscreen_over_pad`）与人工待补证项，`G4`/`G5` 与总体 `full_acceptance_status` 诚实保持 `"partial"`。
+> `scripts/run_acceptance.py` 以 `file:...?mode=ro` 只读校验快照、在 G1/G2/G4 共用 `test_fixtures_e2e.py` 时去重输出 `test_summary.unique_tests_total`（当前 `145`；全量 `unittest discover` 含 `tests/test_cli_errors.py` 共 `152` 项）、累计全部 500 批 10 料查询命中总数（`5000/5000`）；v5.0 阶段 A 上线含弧/带洞 `POURED.pourFill` 离散化、热焊盘辐条与 `DFM-05` 后，`prompt-badge-4layer`（`74/74`）与 `RA6E2-eprj3`（`46/46`）均取消 `allow_known_pour_limit` 豁免并达到 `passed_with_warn`（`DFM-05` 零短路/零 FAIL）；v5.0 阶段 B 新增 `eval_harness.py`（`diff_gate_reports`、`eval_metrics`、`electrical_margins`、`emit-lceda-script`）与 MCP 第 7 个工具。因仍存在 `WARN`、剩余未覆盖检查（`pour_to_other_net_clearance`/`solder_mask_bridge`/`silkscreen_over_pad`）与人工待补证项，`G4`/`G5` 与总体 `full_acceptance_status` 诚实保持 `"partial"`。
 
 ### 2. 直接运行 CLI 命令行（或 `pip install -e .` 安装 `jlc-fabgate` 命令）
 
@@ -136,7 +136,7 @@ jlc-fabgate/
 ├── data/                        # rules_2026_cn.json (2026-cn-v4.1) + catalog_seed_cn.json (1,424 料 LF) + catalog_snapshot.sqlite (408 KB)
 ├── scripts/                     # build_catalog_snapshot.py (--check) + import_catalog_csv.py + merge_muse_catalog.py (--v2) + generate_fixtures.py + run_acceptance.py
 ├── fixtures/                    # 6 类原创 MIT 受控夹具 + order_*.json + cost_cases.csv + 实单对账模板（含 2026 wiki.lckfb.com 公开实单参考）
-├── tests/                       # unittest 全量回归（共 128 项独立单测）
+├── tests/                       # unittest 全量回归（当前 discover 共 152 项独立单测；以运行输出为准）
 ├── skills/jlc-fabgate/SKILL.md  # 跨宿主 Agent Skill（含防注入、剩余 DRC 边界、isError/exit_code 区分）
 ├── docs/USAGE.md                # 零基础入门教程、order/override 字段说明与排错 FAQ
 ├── ACCEPTANCE.md                # 五段加权量化验收表（G1–G5）与三阶段整改记录

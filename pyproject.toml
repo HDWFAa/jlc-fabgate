@@ -25,9 +25,6 @@ Homepage = "https://github.com/HDWFAa/jlc-fabgate"
 Repository = "https://github.com/HDWFAa/jlc-fabgate"
 Issues = "https://github.com/HDWFAa/jlc-fabgate/issues"
 
-[project.optional-dependencies]
-mcp = ["mcp>=1.0.0"]
-
 [project.scripts]
 jlc-fabgate = "jlc_fabgate.cli:main"
 jlc-fabgate-mcp = "jlc_fabgate.mcp_server:main"

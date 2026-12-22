@@ -14,6 +14,7 @@ import argparse
 import csv
 import json
 import sys
+import traceback
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -267,22 +268,35 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument("--version", action="version", version=f"jlc-fabgate {__version__}")
+    p.add_argument(
+        "--debug",
+        action="store_true",
+        default=False,
+        help="遇到未预期内部异常时输出完整堆栈跟踪（stderr）",
+    )
+    debug_parent = argparse.ArgumentParser(add_help=False)
+    debug_parent.add_argument(
+        "--debug",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="遇到未预期内部异常时输出完整堆栈跟踪（stderr）",
+    )
     sub = p.add_subparsers(dest="command", required=True)
 
-    p_ins = sub.add_parser("inspect", help="只读解析 .eprj3 工程（对应 inspect_eprj3）")
+    p_ins = sub.add_parser("inspect", parents=[debug_parent], help="只读解析 .eprj3 工程（对应 inspect_eprj3）")
     p_ins.add_argument("project", type=Path, help=".eprj3 工程目录或索引路径")
     p_ins.add_argument("--board", help="多板工程指定板卡 ID / PCB 标题 / UUID")
     p_ins.add_argument("--format", choices=["json"], default="json", help="输出格式（固定 json）")
     p_ins.set_defaults(func=_cmd_inspect)
 
-    p_fg = sub.add_parser("fab-gates", help="2026 免费打样券与经济型 SMT 工艺门禁（对应 check_fab_gates）")
+    p_fg = sub.add_parser("fab-gates", parents=[debug_parent], help="2026 免费打样券与经济型 SMT 工艺门禁（对应 check_fab_gates）")
     p_fg.add_argument("project", type=Path, help=".eprj3 工程目录")
     p_fg.add_argument("--board", help="多板工程指定板卡")
     p_fg.add_argument("--order", type=Path, help="订单条件 JSON 文件")
     p_fg.add_argument("--format", choices=["json"], default="json", help="输出格式（固定 json）")
     p_fg.set_defaults(func=_cmd_fab_gates)
 
-    p_dfm = sub.add_parser("dfm", help="PCB 物理级 DFM 几何与连通性检查（DFM-01–DFM-05，仍未覆盖铺铜异网间距/阻焊桥/丝印压焊盘；对应 check_pcb_dfm）")
+    p_dfm = sub.add_parser("dfm", parents=[debug_parent], help="PCB 物理级 DFM 几何与连通性检查（DFM-01–DFM-05，仍未覆盖铺铜异网间距/阻焊桥/丝印压焊盘；对应 check_pcb_dfm）")
     p_dfm.add_argument("project", type=Path, help=".eprj3 工程目录")
     p_dfm.add_argument("--board", help="多板工程指定板卡")
     p_dfm.add_argument("--order", type=Path, help="订单条件 JSON 文件（可含 rail_currents_a）")
@@ -291,6 +305,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_bc = sub.add_parser(
         "bom-cost",
+        parents=[debug_parent],
         help="离线库 BOM 成本精算与跨档比较（工程模式对应 analyze_bom_cost；--bom/--counts 为仅 CLI 独有算术模式）",
     )
     p_bc.add_argument("project", nargs="?", type=Path, help=".eprj3 工程目录（与 MCP 一致模式）")
@@ -304,7 +319,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bc.add_argument("--format", choices=["json", "md"], default="json", help="输出格式（--counts/--bom 模式下支持 json/md；工程模式固定输出 JSON）")
     p_bc.set_defaults(func=_cmd_bom_cost)
 
-    p_gr = sub.add_parser("guardrails", help="阻容级确定性电气安全护栏（对应 check_safety_guardrails）")
+    p_gr = sub.add_parser("guardrails", parents=[debug_parent], help="阻容级确定性电气安全护栏（对应 check_safety_guardrails）")
     p_gr.add_argument("project", type=Path, help=".eprj3 工程目录")
     p_gr.add_argument("--board", help="多板工程指定板卡")
     p_gr.add_argument("--order", type=Path, help="订单条件 JSON 文件（可含 rail_voltages）")
@@ -312,7 +327,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gr.add_argument("--format", choices=["json"], default="json", help="输出格式（固定 json）")
     p_gr.set_defaults(func=_cmd_guardrails)
 
-    p_au = sub.add_parser("audit", help="一键执行完整投板闸门审计并输出 agent_actions（DFM-01–DFM-05，仍需原生 DRC；对应 audit_board）")
+    p_au = sub.add_parser("audit", parents=[debug_parent], help="一键执行完整投板闸门审计并输出 agent_actions（DFM-01–DFM-05，仍需原生 DRC；对应 audit_board）")
     p_au.add_argument("project", type=Path, help=".eprj3 工程目录")
     p_au.add_argument("--board", help="多板工程指定板卡")
     p_au.add_argument("--order", type=Path, help="订单条件 JSON 文件")
@@ -322,6 +337,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_diff = sub.add_parser(
         "diff",
+        parents=[debug_parent],
         help="对比修板前后两份 audit JSON 报告（对应 diff_gate_reports）",
     )
     p_diff.add_argument("before", type=Path, help="修板前 audit JSON 报告路径")
@@ -331,7 +347,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_emit = sub.add_parser(
         "emit-lceda-script",
-        help="100% 只读安全地从 agent_actions 生成可人工审查的修复建议清单（绝不修改源 .eprj3）",
+        parents=[debug_parent],
+        help="100%% 只读安全地从 agent_actions 生成可人工审查的修复建议清单（绝不修改源 .eprj3）",
     )
     p_emit.add_argument("project", type=Path, help=".eprj3 工程目录")
     p_emit.add_argument("--board", help="多板工程指定板卡")
@@ -341,7 +358,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_emit.add_argument("--out", type=Path, help="可选：写入独立的建议脚本文件（严禁位于源 .eprj3 目录内）")
     p_emit.set_defaults(func=_cmd_emit_lceda_script)
 
-    p_mcp = sub.add_parser("mcp", help="启动标准 stdio MCP Server")
+    p_mcp = sub.add_parser("mcp", parents=[debug_parent], help="启动标准 stdio MCP Server")
     p_mcp.set_defaults(func=_cmd_mcp)
 
     return p
@@ -352,8 +369,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (OSError, csv.Error, json.JSONDecodeError, ValueError, TypeError) as exc:
+    except (OSError, csv.Error, json.JSONDecodeError, ValueError) as exc:
         print(f"输入错误：{exc}", file=sys.stderr)
+        return EXIT_ERROR
+    except Exception as exc:
+        if getattr(args, "debug", False):
+            traceback.print_exc(file=sys.stderr)
+        else:
+            print(
+                f"内部错误（{type(exc).__name__}）：{exc}（可附加 --debug 查看完整堆栈）",
+                file=sys.stderr,
+            )
         return EXIT_ERROR
 
 
