@@ -1,0 +1,327 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>JLC FabGate · PCB 投板前检查工具</title>
+  <meta name="description" content="用故障样板看懂 JLC FabGate 如何检查嘉立创 EDA 专业版工程。回放 AI Agent 的 MCP 审查过程，试算 BOM 换料费，核对打样券资格。">
+  <meta name="theme-color" content="#ffffff">
+  <link rel="icon" href="showcase/mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="showcase/style.css?v=3">
+  <link rel="stylesheet" href="showcase/experiments.css?v=3">
+  <script defer src="showcase/evidence.js?v=3"></script>
+  <script defer src="showcase/content.js?v=3"></script>
+  <script defer src="showcase/layers.js?v=3"></script>
+  <script defer src="showcase/scenes.js?v=3"></script>
+  <script defer src="showcase/motion.js?v=3"></script>
+  <script defer src="showcase/experiments.js?v=3"></script>
+  <script defer src="showcase/app.js?v=3"></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="github" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 .65a11.65 11.65 0 0 0-3.68 22.7c.58.11.8-.25.8-.56v-2.24c-3.24.7-3.93-1.39-3.93-1.39-.53-1.35-1.3-1.71-1.3-1.71-1.06-.72.08-.71.08-.71 1.17.08 1.79 1.2 1.79 1.2 1.04 1.78 2.73 1.27 3.4.97.1-.75.4-1.27.74-1.56-2.58-.29-5.3-1.29-5.3-5.75 0-1.27.45-2.31 1.2-3.13-.12-.3-.52-1.48.12-3.08 0 0 .98-.31 3.2 1.2a11.2 11.2 0 0 1 5.83 0c2.22-1.51 3.2-1.2 3.2-1.2.64 1.6.24 2.78.12 3.08.75.82 1.2 1.86 1.2 3.13 0 4.47-2.73 5.45-5.32 5.74.42.37.79 1.07.79 2.16v3.29c0 .31.21.67.8.56A11.65 11.65 0 0 0 12 .65Z"/></symbol>
+    <symbol id="external" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+    <symbol id="down" viewBox="0 0 24 24"><path d="M12 3v17M5 13l7 7 7-7"/></symbol>
+    <symbol id="terminal" viewBox="0 0 24 24"><path d="m4 5 7 7-7 7m9-1h8"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></symbol>
+    <symbol id="x" viewBox="0 0 24 24"><path d="m5 5 14 14M19 5 5 19"/></symbol>
+    <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M4 16H3V3h13v1"/></symbol>
+    <symbol id="file" viewBox="0 0 24 24"><path d="M5 2h9l5 5v15H5zM14 2v6h5M9 12h6M9 16h5"/></symbol>
+    <symbol id="check" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+  </svg>
+  <a class="skip" href="#demo">跳到检查演示</a>
+  <header>
+    <div class="wrap navbar">
+      <a class="brand" href="#overview"><img alt="" src="showcase/mark.svg" width="36" height="36">JLC FabGate</a>
+      <nav id="nav" aria-label="页面导航">
+        <a href="#overview" aria-current="location">项目概览</a>
+        <a href="#demo">检查演示</a>
+        <a href="#agent">Agent 复检</a>
+        <a href="#bom">换料试算</a>
+        <a href="#engineering">工程实现</a>
+        <a href="#validation">实板验证</a>
+        <a href="#start">快速开始</a>
+      </nav>
+      <a class="repo" href="https://github.com/HDWFAa/jlc-fabgate" target="_blank" rel="noopener">
+        <svg class="icon"><use href="#github"/></svg>GitHub<svg class="icon"><use href="#external"/></svg>
+      </a>
+      <button class="menu" type="button" aria-label="切换导航" aria-controls="nav" aria-expanded="false"><i></i><i></i></button>
+    </div>
+  </header>
+  <main>
+    <section id="overview" aria-labelledby="project">
+      <div class="hero">
+        <div class="wrap spread">
+          <div class="intro">
+            <div class="competition"><span class="tracks"></span>嘉立创 EDA AI 生态热身赛<span class="slash">/</span>工具生态赛道</div>
+            <h1 id="project">JLC FabGate</h1>
+            <p class="subtitle">PCB 投板前检查工具</p>
+            <p class="lead"><strong>DRC 通过了，就能放心下单吗？</strong>读取嘉立创 EDA 专业版 <code>.eprj3</code> 工程，查断路、算载流量，<br class="wide-break">再结合订单核对打样券资格和换料费。</p>
+            <div class="actions">
+              <a class="button primary" href="#demo">查看检查演示<svg class="icon"><use href="#down"/></svg></a>
+              <a class="button" href="#agent"><svg class="icon"><use href="#terminal"/></svg>Agent 复检</a>
+            </div>
+            <div class="traits">
+              <span><svg class="icon" viewBox="0 0 24 24"><path d="M12 2 4 5v6q0 7 8 11 8-4 8-11V5z"/><path d="m8.5 11 2.5 2.5 4.5-5"/></svg>只读检查</span>
+              <span><svg class="icon" viewBox="0 0 24 24"><path d="M7 18H6a5 5 0 0 1-2-9.6m3-3.2A7 7 0 0 1 19 10a4.1 4.1 0 0 1 2.4 6.6M4 3l17 18M7 18h8"/></svg>离线运行</span>
+              <span><svg class="icon" viewBox="0 0 24 24"><path d="m3 7 9-5 9 5v10l-9 5-9-5zM3 7l9 5 9-5m-9 5v10M7.5 4.5l9 5"/></svg>内核零依赖</span>
+            </div>
+          </div>
+          <figure class="assembly" aria-label="PCB 分层示意，拖动滑块调整板层间距，点击标注了解相应检查">
+            <div class="shadow"></div>
+            <noscript><img src="showcase/pcb.webp" alt="元件、铜箔走线和底板的分层示意图" width="1511" height="1041"></noscript>
+            <svg id="stack" viewBox="0 0 640 520" role="img" aria-label="元件、铜箔走线和底板的分层示意图"></svg>
+            <svg viewBox="0 0 640 520" class="leaders" aria-hidden="true">
+              <defs><g id="pin"><circle r="9" fill="#1655eb" stroke="white" stroke-width="2"/><circle r="3.5" fill="white" stroke="none"/></g></defs>
+              <g><path pathLength="1" d="M247 161 167 81H35"/><use href="#pin" x="247" y="161"/><circle cx="247" cy="161" r="16"/></g>
+              <g><path pathLength="1" d="M488 279l34-34H634"/><use href="#pin" x="488" y="279"/><circle cx="488" cy="279" r="16"/></g>
+              <g><path pathLength="1" d="M397 395l52 52h132"/><use href="#pin" x="397" y="395"/><circle cx="397" cy="395" r="16"/></g>
+            </svg>
+            <a class="callout bom" href="#bom"><b>BOM</b> 物料核价</a>
+            <a class="callout dfm" href="#demo"><b>DFM</b> 几何检查</a>
+            <a class="callout fab" href="#fab"><b>FAB</b> 工艺核查</a>
+            <figcaption>FIG. 01 &nbsp; / &nbsp; PCB 分层示意</figcaption>
+            <div class="layer-controls" hidden>
+              <button type="button" id="fold" aria-controls="stack">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 7 12 2 22 7 12 12zM2 12l10 5 10-5M2 17l10 5 10-5"/></svg>
+                <span>合起板层</span>
+              </button>
+              <input id="gap" type="range" min="0" max="100" value="100" aria-label="板层展开程度" aria-controls="stack">
+            </div>
+            <i class="cross tl"></i><i class="cross tr"></i><i class="cross bl"></i><i class="cross br"></i>
+          </figure>
+        </div>
+      </div>
+      <div class="stats">
+        <dl class="wrap numbers">
+          <div><dt><svg viewBox="0 0 40 40"><path d="M4 14V5h9m14 0h9v9m0 12v9h-9m-14 0H4v-9M10 20h20"/><path d="M13 16v-4h14v4m0 8v4H13v-4"/></svg>DFM 几何检查</dt><dd><strong id="checks-count"></strong> 项</dd></div>
+          <div><dt><svg viewBox="0 0 40 40"><rect x="8" y="8" width="24" height="24" rx="2"/><rect x="14" y="14" width="12" height="12" rx="1"/><path d="M14 4v4m6-4v4m6-4v4M14 32v4m6-4v4m6-4v4M4 14h4m-4 6h4m-4 6h4m24-12h4m-4 6h4m-4 6h4"/></svg>离线元器件</dt><dd><strong id="catalog-count"></strong> 种</dd></div>
+          <div><dt><svg viewBox="0 0 40 40"><path d="M8 14v-4q0-2 2-2h10m-12 6v12q0 6 6 6h6M8 20h12m5-12h5m-5 12h5m-5 12h5"/><circle cx="8" cy="20" r="3.5" fill="white"/><rect x="22" y="4" width="12" height="8" rx="1.5" fill="white"/><rect x="22" y="16" width="12" height="8" rx="1.5" fill="white"/><rect x="22" y="28" width="12" height="8" rx="1.5" fill="white"/></svg>MCP 工具接口</dt><dd><strong id="tools-count"></strong> 个</dd></div>
+          <div><dt><svg viewBox="0 0 40 40"><path d="M26 8h5a2 2 0 0 1 2 2v24a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2h5"/><rect x="14" y="4" width="12" height="7" rx="2"/><path d="m13 23 5 5 9-10"/></svg>单元测试通过</dt><dd><strong id="tests-count"></strong> 项</dd></div>
+        </dl>
+      </div>
+    </section>
+    <noscript>请启用 JavaScript 查看本地检查记录和交互演示。</noscript>
+
+    <section class="wrap block" id="demo" aria-labelledby="demo-title">
+      <div class="heading">
+        <div><div class="kicker">01 &nbsp;/&nbsp; DFM</div>
+          <h2 id="demo-title">一块样板，四项没过</h2>
+          <p>选一项检查，点击「播放对比」查看修正前后。图形为局部示意，读数来自第 6 组故障样板和对照样板的报告。</p>
+        </div>
+      </div>
+      <div class="compare-bar">
+        <div class="switch" role="group" aria-label="选择样板检查记录">
+          <button type="button" data-view="dfm" aria-pressed="true">修正前</button>
+          <button type="button" data-view="revised" aria-pressed="false">修正后</button>
+        </div>
+        <span id="summary" aria-live="polite"></span>
+        <button class="text-link" type="button" id="show-report"><svg class="icon"><use href="#file"/></svg>查看原始报告</button>
+      </div>
+      <div class="workbench">
+        <div class="viewer" data-rule="DFM-04">
+          <div class="viewer-bar">
+            <span class="viewer-title"><i></i><b id="rule-id">DFM-04</b><span id="scene-name"></span></span>
+            <div id="temperature" role="group" aria-label="允许温升" hidden>
+              <button type="button" data-temp="10" aria-pressed="true">10 °C</button>
+              <button type="button" data-temp="20" aria-pressed="false">20 °C</button>
+            </div>
+            <span id="phase"></span>
+          </div>
+          <svg id="plot" viewBox="0 0 720 420" role="img" aria-label="检查过程局部示意">
+            <defs>
+              <linearGradient id="solder" x1="0" y1="0" x2=".6" y2="1">
+                <stop stop-color="#ffedbb"/><stop offset=".54" stop-color="#fbd080"/><stop offset="1" stop-color="#d49635"/>
+              </linearGradient>
+              <pattern id="cut" width="12" height="12" patternUnits="userSpaceOnUse">
+                <path d="M-1 1 1-1M0 12 12 0M11 13 13 11" stroke="#ff9061" opacity=".42" stroke-width="1.4"/>
+              </pattern>
+              <pattern id="grid" width="16" height="16" patternUnits="userSpaceOnUse">
+                <path d="M0 16V0H16" stroke="#416191" stroke-width=".8" fill="none" opacity=".6"/>
+              </pattern>
+            </defs>
+            <g id="drawing"></g>
+          </svg>
+          <svg id="trace" class="trace-only" viewBox="0 0 640 360" role="img" aria-labelledby="trace-description">
+            <title id="trace-description">SIG_BROKEN 局部走线示意</title>
+            <defs>
+              <linearGradient id="pad" x2=".65" y2="1"><stop stop-color="#ffe8b2"/><stop offset="1" stop-color="#e3a347"/></linearGradient>
+              <filter id="shine" x="-80%" y="-80%" width="260%" height="260%"><feGaussianBlur stdDeviation="5"/></filter>
+              <g id="footprint">
+                <rect x="-23" y="-26" width="94" height="52" stroke="#8eadde" stroke-width="1.6" rx="3"/>
+                <path d="M-17-31v-7h9M53-38h13v7M66 32v7H53M-17 32v7h13" stroke="#6c87ac" stroke-width="1.4"/>
+                <rect x="-13" y="-16" width="26" height="32" rx="3" fill="url(#pad)" stroke="none"/>
+                <rect x="35" y="-16" width="26" height="32" rx="3" fill="url(#pad)" stroke="none"/>
+              </g>
+              <path id="u1-r1" d="M106 177V126L132 100H278L304 126V177" pathLength="1"/>
+              <path id="r1-r2" d="M304 177V126L330 100H476L502 126V177" pathLength="1"/>
+            </defs>
+            <path d="M352 177v64l45 45v74M550 177v62l-56 56v65" stroke="#3b66a0" stroke-width="8" opacity=".68"/>
+            <g stroke="#3c8e97" stroke-width="10">
+              <use href="#u1-r1"/><use class="after" href="#r1-r2"/>
+            </g>
+            <use id="break" class="before" href="#r1-r2" stroke="#ff8963" stroke-dasharray=".023 .031" stroke-width="3"/>
+            <g stroke="#5cf1da" stroke-width="6" stroke-dasharray="1">
+              <use id="first-leg" href="#u1-r1"/><use id="last-leg" class="after" href="#r1-r2"/>
+            </g>
+            <use href="#footprint" x="106" y="177"/><use href="#footprint" x="304" y="177"/><use href="#footprint" x="502" y="177"/>
+            <text x="320" y="54" fill="#c0d6fa" letter-spacing="1.8">SIG_BROKEN</text>
+            <text x="106" y="241">U1.1</text><text x="304" y="241">R1.1</text><text x="502" y="241">R2.1</text>
+            <g id="connected" class="after" stroke="#5cf1da">
+              <circle cx="502" cy="177" r="35" stroke-width="2"/>
+              <path d="M514 199l18 18h38" stroke-width="1.5"/><path d="m543 200 7 7 14-15" stroke-width="3"/>
+            </g>
+            <g class="hotspot" data-for="DFM-04">
+              <g id="locator">
+                <circle r="34" stroke-width="2.5"/>
+                <circle id="halo" r="43" stroke-width="2" stroke-dasharray="5 7"/>
+              </g>
+              <g id="reading">
+                <g class="before"><path d="M522 205l34 34v36l-20 20h-25"/><text x="410" y="303">R2.1 · 未接通</text></g>
+                <g class="after"><path d="M154 211v58l17 17"/><text x="221" y="303">U1.2 · 悬空待复核</text></g>
+              </g>
+            </g>
+            <g id="probe" opacity="0">
+              <circle r="11" fill="#5cf1da" stroke="none" filter="url(#shine)"/>
+              <circle r="6.5" fill="white" stroke="#5cf1da" stroke-width="3"/>
+            </g>
+          </svg>
+          <div class="viewer-foot">
+            <button id="play-comparison" type="button" aria-controls="plot trace checks">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path class="start" d="M6 4v16l13-8z" fill="currentColor"/><path class="pause" d="M8 5v14M16 5v14" stroke-width="4"/></svg>
+              <span>播放对比</span>
+            </button>
+            <button id="restart" type="button" aria-label="从头播放前后对比" title="从头播放前后对比">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11a9 9 0 1 1 2.4 7M3 4v7h7"/></svg>
+            </button>
+            <div class="timeline">
+              <input id="progress" type="range" min="0" max="1000" value="0" aria-label="调整修正前后对比进度">
+            </div>
+            <span id="elapsed" aria-hidden="true"></span>
+            <button id="rate" type="button" title="切换半速与正常速度" aria-label="半速播放" aria-pressed="false">1×</button>
+          </div>
+        </div>
+        <div id="checks" aria-label="选择检查项"></div>
+      </div>
+      <p class="boundary" id="verdict" hidden></p>
+      <p class="boundary"><b>投板前还要做什么？</b>在嘉立创 EDA 中运行原生 DRC，复核铺铜与异网间距、阻焊桥、丝印压焊盘。这三项目前未覆盖。</p>
+    </section>
+    <section class="tint" id="agent" aria-labelledby="agent-title">
+      <div class="wrap block">
+        <div class="heading">
+          <div>
+            <div class="kicker">02 &nbsp;/&nbsp; AI AGENT × MCP</div>
+            <h2 id="agent-title">改板后，Agent 怎么复查？</h2>
+            <p>“帮我对比一下，改完还剩哪些问题？”</p>
+          </div>
+          <div class="replay-actions">
+            <button type="button" id="run-flow" class="button primary" aria-controls="steps record">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path class="start" d="M6 4v16l13-8z" fill="currentColor"/><path class="pause" d="M8 5v14M16 5v14" stroke-width="4"/></svg>
+              <span>播放流程</span>
+            </button>
+            <button type="button" id="reset-flow" aria-label="从头回放 Agent 复检" title="从头播放">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11a9 9 0 1 1 2.4 7M3 4v7h7"/></svg>
+            </button>
+          </div>
+        </div>
+        <div class="replay">
+          <div id="steps" role="group" aria-label="选择复检步骤"></div>
+          <div class="record" id="record">
+            <div class="record-head">
+              <code id="tool-name"></code>
+              <button type="button" id="show-call" aria-haspopup="dialog"><svg class="icon"><use href="#file"/></svg>查看记录</button>
+            </div>
+            <div id="result" aria-live="polite" aria-atomic="true"></div>
+            <div class="run-track" aria-hidden="true"><i></i></div>
+          </div>
+        </div>
+        <p class="boundary"><b>离线回放 · 第 6 组样板</b>数据来自本地 MCP 工具调用。对照板由脚本单独生成，FabGate 只读检查两份工程。点选步骤可暂停并查看记录。</p>
+      </div>
+    </section>
+    <section class="wrap block" id="bom" aria-labelledby="bom-title">
+      <div class="heading">
+        <div>
+          <div class="kicker">03 &nbsp;/&nbsp; BOM</div>
+          <h2 id="bom-title">换两颗电阻能省多少钱？</h2>
+          <p>勾选准备替换的料号，看看经济型贴片的换料费怎么变。</p>
+        </div>
+        <button type="button" id="show-bom" class="text-link" aria-haspopup="dialog"><svg class="icon"><use href="#file"/></svg>查看试算依据</button>
+      </div>
+      <div class="calculator">
+        <div class="options">
+          <div class="option-head"><b>第 1 组样板 · 单面贴片</b><button type="button" id="toggle-parts" aria-controls="parts">取消全选</button></div>
+          <div id="parts" role="group" aria-label="选择候选替代料"></div>
+          <p id="rate-note"></p>
+        </div>
+        <div class="receipt" aria-live="polite" aria-atomic="true">
+          <div class="savings">
+            <div>预计节省换料费<strong id="estimate"></strong></div>
+            <div>已核实节省<strong id="verified"></strong></div>
+          </div>
+          <div class="fee-label">起步费 + 换料费</div>
+          <div class="fee-line"><span>原方案</span><div><i></i></div><b id="original-fee"></b></div>
+          <div class="fee-line"><span>试算方案</span><div><i id="fee-bar"></i></div><b id="next-fee"></b></div>
+          <p id="fee-note"></p>
+        </div>
+      </div>
+      <details class="guard-example" id="guard-example">
+        <summary><span class="status">已拦截</span><span>为什么这颗 22 µF 电容不能直接换？</span><svg class="icon"><use href="#plus"/></svg></summary>
+        <p>第 4 组样板的 C_OUT 是接在 U2 稳压器输出端的钽电容。换成同容量的陶瓷电容，等效串联电阻（ESR）可能过低，导致输出振荡。FabGate 拦下了这次替换，需要先核对该型号的厂商手册。此例单独展示，不计入上面的费用。<button id="show-guard" type="button" class="text-link" aria-haspopup="dialog">查看拦截记录</button></p>
+      </details>
+    </section>
+    <section class="tint" id="engineering" aria-labelledby="engineering-title">
+      <div class="wrap block split">
+        <div class="heading">
+          <div class="kicker">04 &nbsp;/&nbsp; ENGINEERING</div>
+          <h2 id="engineering-title">每个判断都有依据</h2>
+          <p>命令行和 MCP 共用一套 Python 内核。输入工程、订单和规则版本相同，就能复核同一条结论。</p>
+          <a class="text-link" href="https://github.com/HDWFAa/jlc-fabgate/tree/main/src/jlc_fabgate" target="_blank" rel="noopener">查看内核源码 <svg class="icon"><use href="#external"/></svg></a>
+        </div>
+        <div id="methods"></div>
+      </div>
+    </section>
+    <section id="validation" class="wrap block" aria-labelledby="validation-title">
+      <div class="heading">
+        <div><div class="kicker">05 &nbsp;/&nbsp; VALIDATION</div>
+          <h2 id="validation-title">三块实板工程的复测记录</h2>
+          <p>几何检查都没有阻断项，但三块板的整板审查都返回了退出码 2。原因各不相同。</p>
+        </div>
+        <a class="text-link" href="https://github.com/HDWFAa/jlc-fabgate/blob/main/ACCEPTANCE.md" target="_blank" rel="noopener">查看验收记录 <svg class="icon"><use href="#external"/></svg></a>
+      </div>
+      <table>
+        <thead><tr><th>工程 / 层数</th><th>网络连通</th><th>料号命中</th><th>几何检查</th><th>整板为什么还需复核？</th></tr></thead>
+        <tbody id="boards"></tbody>
+      </table>
+      <p class="note">三份设计文件均用内核 <code>3510210</code> 复测，检查前后的 SHA-256 一致，未做实物通电测试。验收记录保留了早期的单测统计，首屏显示本版实测数。</p>
+    </section>
+    <section id="start" class="tint" aria-labelledby="start-title">
+      <div class="wrap block split">
+        <div class="heading">
+          <div class="kicker">06 &nbsp;/&nbsp; QUICK START</div>
+          <h2 id="start-title">在本地复现这次检查</h2>
+          <p>准备 Git 和 Python 3.12 或更高版本。首次下载仓库需要联网，样例检查可离线运行。</p>
+          <a class="text-link" href="https://github.com/HDWFAa/jlc-fabgate/blob/main/docs/USAGE.md" target="_blank" rel="noopener">完整使用手册 <svg class="icon"><use href="#external"/></svg></a>
+        </div>
+        <div class="commands">
+          <div class="terminal">
+            <div class="term-head"><div id="platforms" aria-label="运行环境"></div><button type="button" id="copy-btn"><svg class="icon"><use href="#copy"/></svg><span aria-live="polite">复制</span></button></div>
+            <pre tabindex="0"><code id="command"></code></pre>
+          </div>
+          <p id="expect" aria-live="polite"></p>
+        </div>
+      </div>
+    </section>
+  </main>
+  <footer><div class="wrap"><a class="brand" href="#overview"><img src="showcase/mark.svg" alt="" width="28" height="28">JLC FabGate</a><span id="version"></span><a href="https://github.com/HDWFAa/jlc-fabgate/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a><a href="#overview">回到顶部 ↑</a></div></footer>
+  <dialog id="report" aria-labelledby="report-label">
+    <div class="dialog-bar"><h3 id="report-label">DFM 原始报告</h3><button type="button" aria-label="关闭报告" id="close"><svg class="icon"><use href="#x"/></svg></button></div>
+    <pre tabindex="0"><code id="report-json"></code></pre>
+    <div class="dialog-bar"><span id="report-source"></span><a class="text-link" id="download" download>下载 JSON <svg class="icon"><use href="#down"/></svg></a></div>
+  </dialog>
+  <dialog id="evidence-dialog" aria-labelledby="evidence-title">
+    <div class="dialog-bar"><h3 id="evidence-title"></h3><button type="button" aria-label="关闭记录"><svg class="icon"><use href="#x"/></svg></button></div>
+    <p id="evidence-note"></p>
+    <pre tabindex="0"><code id="evidence-json"></code></pre>
+  </dialog>
+</body>
+</html>

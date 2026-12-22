@@ -1,0 +1,198 @@
+/* MCP replay */
+.replay-actions,.record-head,.option-head,.replay-actions button,#show-call,#toggle-parts {
+  display: flex; align-items: center;
+}
+.replay-actions {gap: 10px; flex: none}
+.replay-actions button {height: 44px; font-size: 15px}
+#run-flow {padding: 0 19px; gap: 9px}
+#run-flow.running .start,#run-flow:not(.running) .pause {display: none}
+#run-flow .icon {font-size: 13px}
+#reset-flow {
+  justify-content: center; width: 44px; border: 1px solid #c7d2e3; border-radius: 7px;
+  background: white; color: var(--text)
+}
+#reset-flow:hover {color: var(--blue); border-color: currentColor}
+.replay,.calculator {
+  display: grid; border-radius: 12px; border: 1px solid var(--line); background: white; overflow: hidden;
+}
+.replay {grid-template-columns: 33% minmax(0,1fr)}
+#steps {display: grid; grid-template-rows: repeat(4,1fr)}
+#steps button {
+  display: flex; position: relative; align-items: center; gap: clamp(14px,1.6vw,24px);
+  font-size: 17px; font-weight: bold; text-align: left; padding: 16px 10%; min-height: 90px;
+}
+#steps small {display: block; color: var(--subtle); margin-top: 3px; font-size: 14px; font-weight: normal}
+#steps button[aria-pressed="true"] {color: var(--blue); background: #edf4ff; box-shadow: inset 3px 0 var(--blue)}
+#steps button:focus-visible {outline-offset: -4px}
+.ordinal {
+  position: relative; width: 36px; height: 36px; display: grid; place-items: center;
+  flex: none; border: 1px solid #c6d1e3; border-radius: 50%; color: var(--subtle);
+  background: white; z-index: 1; font: bold 14px var(--mono);
+}
+#steps button:not(:last-child)::after,#steps button:not(:first-child)::before {
+  content: ""; position: absolute; left: calc(10% + 17px); width: 2px; height: 50%; background: var(--rail, var(--line));
+}
+#steps button::before {top: 0}
+#steps button::after {bottom: 0}
+#steps .done .ordinal {border-color: #709af5; color: var(--blue)}
+#steps .done,#steps [aria-pressed="true"]::before {--rail: #91b3ff}
+#steps [aria-pressed="true"] .ordinal {color: white; background: var(--blue); border-color: var(--blue)}
+.record {background: #101e35; color: #f4f8ff; display: flex; flex-direction: column; min-width: 0}
+.record-head {
+  background: #1c2c45; border-bottom: 1px solid #364760; padding: 0 6%;
+  justify-content: space-between; gap: 10px; font-size: 15px;
+}
+.record-head code {display: flex; gap: 12px; align-items: center; overflow-wrap: anywhere}
+.record-head code::before {content: ">_"; color: #6de3d4; font-weight: bold}
+#show-call {height: 50px; flex: none; color: #c2d7fd; gap: 6px; font-size: 14px}
+#show-call:hover {color: white}
+#result {flex: 1; padding: 25px 6%; display: flex; flex-direction: column; justify-content: space-between; gap: 12px}
+#result h3 {font-size: clamp(19px,1.72vw,24px); line-height: 1.4}
+.readings > div {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+  color: #b5c9e9; font: 15px/1.6 var(--mono), "Microsoft YaHei", sans-serif;
+  border-bottom: 1px solid #2d405c; padding: 8px 0;
+}
+.readings b {color: #edf4ff; text-align: right; font-weight: 600}
+.readings .bad {color: #ff9b7d}
+.readings .caution {color: #ffcd7b}
+.readings .ok {color: #64e6d2}
+#result p {font-size: 15px; line-height: 1.8; color: #c7d7f0; min-height: 3.6em}
+.run-track {height: 4px; background: #304669}
+.run-track i,.fee-line i {display: block; height: 100%; background: #5fe3cf; transform-origin: left}
+
+/* BOM experiment */
+.calculator {grid-template-columns: minmax(0,56%) minmax(0,44%)}
+.options,.receipt {display: flex; flex-direction: column; justify-content: center; padding: clamp(24px,2.8vw,42px)}
+.option-head {justify-content: space-between; gap: 10px; margin-bottom: 12px; font-size: 17px}
+#toggle-parts {font-size: 14px; color: var(--blue); font-weight: bold; min-height: 36px}
+#toggle-parts:hover {text-decoration: underline}
+#parts {border-bottom: 1px solid var(--line)}
+#parts label {
+  display: grid; grid-template-columns: 20px 64px 1fr; align-items: center;
+  column-gap: 18px; cursor: pointer; padding: 19px 0; border-top: 1px solid var(--line)
+}
+#parts input {width: 19px; height: 19px; margin: 0; accent-color: var(--blue); cursor: pointer; grid-row: span 2}
+.spec,.part-codes {display: flex; align-items: center; gap: 14px; font-size: 15px}
+.spec b {font: bold 18px var(--mono)}
+.spec span {color: var(--text); font-size: 14px}
+.part-codes {margin-top: 6px; color: var(--subtle); line-height: 1.2}
+.part-codes code:last-child,.part-codes span {font-weight: bold}
+#parts input:checked ~ .part-codes code:last-child,#parts label:hover .spec b {color: var(--blue)}
+.smd {
+  position: relative; grid-row: span 2; height: 44px; border-radius: 5px;
+  background: linear-gradient(#b6c6df 0 0) center / 100% 4px no-repeat, #ebf1f9;
+}
+.smd::before,.smd::after {position: absolute; content: ""; left: 50%; top: 50%; transform: translate(-50%,-50%)}
+.smd::before {
+  width: 52px; height: 25px; background: linear-gradient(#ebc171,#f6d694 55%,#d6a34f);
+  border-radius: 2px; box-shadow: 0 1px 2px #1e35541f;
+}
+.smd::after {
+  width: 26px; height: 18px; border-radius: 2px;
+  background: linear-gradient(170deg,#334057,#131d2f 70%);
+  border-inline: 7px solid #d7dfe7; box-shadow: 0 2px 4px #0c192766, inset 0 1px #ffffff66;
+}
+#parts input:checked + .smd {
+  background: linear-gradient(#80c1ff 0 0) center / 100% 4px no-repeat, #1f54ab;
+}
+#rate-note,#fee-note {color: var(--subtle); line-height: 1.75; font-size: 14px; margin-top: 18px}
+.receipt {background: #f5f9ff; border-left: 1px solid var(--line)}
+.savings {display: grid; grid-template-columns: 1fr 1fr; gap: 16px; font-size: 14px; color: var(--text)}
+.savings > div+div {padding-left: 17%; border-left: 1px solid #cfdbed}
+.savings strong {font: bold clamp(28px,2.7vw,38px)/1.15 Arial; display: block; color: var(--ink); margin-top: 7px; font-variant-numeric: tabular-nums; letter-spacing: -.03em}
+#estimate {color: var(--blue)}
+.fee-label {font-size: 13px; color: var(--subtle); margin: 23px 0 3px}
+.fee-line {display: grid; grid-template-columns: 4em 1fr 4em; align-items: center; gap: 14px; line-height: 2; font-size: 14px}
+.fee-line b {font: bold 15px var(--mono); text-align: right}
+.fee-line > div {height: 8px; background: #dfe9fa; overflow: hidden; border-radius: 2px}
+.fee-line i {background: #91a9cc}
+#fee-bar {background: var(--blue); transition: transform .32s ease-out}
+#fee-note {min-height: 3.5em; color: #855410}
+.guard-example {margin-top: 12px}
+.guard-example .status {font: bold 14px Arial, sans-serif; white-space: nowrap}
+.guard-example p {padding-left: 0; max-width: 60em}
+.guard-example .text-link {margin-top: 6px}
+#evidence-dialog button {padding: 6px; flex: none}
+#evidence-title {font: bold 18px/1.5 var(--mono), "Microsoft YaHei", sans-serif; overflow-wrap: anywhere}
+#evidence-note {font-size: 14px; color: var(--text); padding: 0 24px 18px}
+#evidence-dialog pre {max-height: 56dvh}
+
+@media (prefers-reduced-motion: no-preference) {
+  #result > * {animation: show-output .26s ease-out}
+  @keyframes show-output {from {opacity: .35; transform: translateY(4px)}}
+}
+@media (max-width: 1140px) {
+  .lead {text-wrap: pretty}
+  .wide-break {display: none}
+  #steps button {font-size: 16px; min-height: 86px}
+  #steps small {font-size: 13px}
+  .readings > div,#result p {font-size: 14px}
+  #parts label {column-gap: 13px}
+}
+@media (max-width: 940px) {
+  .replay {grid-template-columns: 32% minmax(0,1fr)}
+  #steps button {padding-inline: 6%; gap: 10px; min-height: 90px}
+  #steps button:not(:last-child)::after,#steps button:not(:first-child)::before {left: calc(6% + 15px)}
+  .ordinal {width: 32px; height: 32px; font-size: 13px}
+  #steps small {font-size: 12px}
+  .record-head {padding: 0 5%; font-size: 14px}
+  #result {padding: 20px 5%}
+  .calculator {grid-template-columns: 52% 48%}
+  .options,.receipt {padding: 20px}
+  #parts label {grid-template-columns: 18px 1fr; column-gap: 12px}
+  .smd {display: none}
+  .spec {gap: 9px}
+  .spec span {font-size: 13px}
+  .option-head {font-size: 15px}
+  .savings {gap: 8px}
+  .savings > div+div {padding-left: 12%}
+  #rate-note,#fee-note {font-size: 13px}
+}
+@media (max-width: 740px) {
+  .replay-actions {margin-top: 14px}
+  .replay-actions button {height: 39px; font-size: 14px}
+  #reset-flow {width: 39px}
+  .replay,.calculator {grid-template-columns: minmax(0,1fr)}
+  #steps {grid-template-columns: repeat(4,minmax(0,1fr)); grid-template-rows: auto}
+  #steps button {flex-direction: column; gap: 7px; font-size: 13px; padding: 14px 0; min-height: auto}
+  #steps button[aria-pressed="true"] {box-shadow: inset 0 3px var(--blue)}
+  #steps button:not(:last-child)::after,#steps button:not(:first-child)::before {top: 29px; height: 2px; width: 50%; left: 50%}
+  #steps button:not(:first-child)::before {left: 0}
+  #steps small {display: none}
+  .record-head code {gap: 6px; font-size: 13px}
+  #show-call {font-size: 13px; height: 45px}
+  #result {gap: 10px; min-height: 284px}
+  #result h3 {font-size: 17px}
+  #result p {min-height: 5.4em}
+  .readings > div {font-size: 13px; gap: 8px}
+  .readings span {flex: none}
+  .receipt {border-left: none; border-top: 1px solid var(--line)}
+  .options,.receipt {padding: 18px 5%}
+  .option-head {margin-bottom: 7px}
+  #parts label {padding-block: 14px}
+  .savings strong {font-size: 29px}
+  .fee-label {margin-top: 16px}
+  #rate-note,#fee-note {margin-top: 13px}
+  .guard-example .status {font-size: 13px}
+  #evidence-title {font-size: 16px}
+  #evidence-note {padding: 0 12px 12px; font-size: 13px}
+}
+@media (min-width: 425px) and (max-width: 740px) {
+  #parts label {grid-template-columns: 20px 64px 1fr}
+  .smd {display: block}
+}
+@media (max-width: 370px) {
+  #agent h2,#bom h2 {font-size: 23px}
+  .record-head code::before,#show-call .icon {display: none}
+  #steps button {font-size: 12px}
+  .option-head {font-size: 14px}
+  .spec span,.readings > div {font-size: 12px}
+  .spec b {font-size: 16px}
+  .savings strong {font-size: 26px}
+  .fee-line {gap: 8px}
+}
+@media (min-width: 741px) and (max-height: 760px) {
+  #agent .block,#bom {padding-block: 46px}
+  #agent .heading,#bom .heading {margin-bottom: 22px}
+}
