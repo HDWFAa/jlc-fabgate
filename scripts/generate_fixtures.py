@@ -198,11 +198,16 @@ def _std_pcb_header(uuid: str, w_mm: float, h_mm: float, layers: int = 2, canvas
         _rec({"type": "LINE", "ticket": 1, "id": "t2"}, {"layerId": 2, "startX": 200, "startY": 300, "endX": 400, "endY": 300, "width": 12, "netName": "GND"}),
     ]
     if layers == 4:
+        p_rect = (
+            ["R", 20, round(h_mil - 20, 4), round(w_mil - 40, 4), round(h_mil - 40, 4), 0, 0]
+            if w_mil > 40 and h_mil > 40
+            else ["R", 0, h_mil, w_mil, h_mil, 0, 0]
+        )
         lines.extend([
             _rec({"type": "LAYER", "ticket": 1, "id": '["LAYER",15]'}, {"layerType": "SIGNAL", "layerName": "Inner1", "use": True}),
             _rec({"type": "LAYER", "ticket": 1, "id": '["LAYER",16]'}, {"layerType": "SIGNAL", "layerName": "Inner2", "use": True}),
-            _rec({"type": "POUR", "ticket": 1, "id": "p_in1"}, {"layerId": 15, "netName": "GND", "path": [["R", 0, h_mil, w_mil, h_mil, 0, 0]]}),
-            _rec({"type": "POUR", "ticket": 1, "id": "p_in2"}, {"layerId": 16, "netName": "+5V", "path": [["R", 0, h_mil, w_mil, h_mil, 0, 0]]}),
+            _rec({"type": "POUR", "ticket": 1, "id": "p_in1"}, {"layerId": 15, "netName": "GND", "path": [p_rect]}),
+            _rec({"type": "POUR", "ticket": 1, "id": "p_in2"}, {"layerId": 16, "netName": "+5V", "path": [p_rect]}),
         ])
     return lines
 

@@ -227,6 +227,28 @@ def _build_agent_actions(
                             },
                         )
                         continue
+                    if code == "DFM01_UNVERIFIED_TRACKS":
+                        trk_ids = [
+                            sanitize_untrusted_text(str(t.get("id")), max_len=64)
+                            for t in (ev.get("tracks") or [])
+                            if isinstance(t, dict) and t.get("id")
+                        ]
+                        add(
+                            "DFM-EDGE",
+                            "verify_unverified_geometry_drc",
+                            code,
+                            "P2_DFM_WARN",
+                            "pcb_dfm",
+                            "board",
+                            [raw_target],
+                            raw_msg,
+                            "在嘉立创 EDA 中补齐/修复缺失端点或非正线宽的异常走线并执行原生 DRC 复核",
+                            untrusted_data={
+                                "items": trk_ids[:10],
+                                "requires_native_drc": True,
+                            },
+                        )
+                        continue
                     if code == "DFM01_OPEN_OUTLINE_TRACK_CONTAINMENT_UNVERIFIED":
                         add(
                             "DFM-EDGE",
@@ -240,6 +262,66 @@ def _build_agent_actions(
                             "先修复 Layer 11 板框闭合性/自交问题，再重跑审计以完成走线板内包含判定",
                             untrusted_data={"checked_tracks": ev.get("checked_tracks")},
                         )
+                        continue
+                    if code == "DFM01_OPEN_OUTLINE_POUR_CONTAINMENT_UNVERIFIED":
+                        add(
+                            "DFM-EDGE",
+                            "fix_outline_closure",
+                            code,
+                            "P2_DFM_WARN",
+                            "pcb_dfm",
+                            "board",
+                            ["Layer11"],
+                            raw_msg,
+                            "先修复 Layer 11 板框闭合性/自交问题，再重跑审计以完成铺铜板内包含判定",
+                            untrusted_data={"checked_pours": ev.get("checked_pours")},
+                        )
+                        continue
+                    if code.startswith("POUR_"):
+                        p_net = str(ev.get("net") or "")
+                        p_prim = str(ev.get("primitive_id") or "")
+                        p_layer = ev.get("layer_id")
+                        safe_net = _safe_label(p_net or "无网络", max_len=24)
+                        safe_prim = _safe_label(p_prim or raw_target, max_len=32)
+                        scope = "net" if p_net else "board"
+                        ud_p: dict[str, Any] = {
+                            "net": sanitize_untrusted_text(p_net, max_len=64),
+                            "layer_id": p_layer,
+                            "primitive_id": sanitize_untrusted_text(p_prim, max_len=64),
+                            "coords_mm": ev.get("coords_mm"),
+                            "distance_mm": ev.get("distance_mm"),
+                        }
+                        if ev.get("out_of_board_mm") is not None:
+                            ud_p["out_of_board_mm"] = ev.get("out_of_board_mm")
+                        if ev.get("reason") is not None:
+                            ud_p["reason"] = ev.get("reason")
+                        action_targets = [p_net, p_prim] if (p_net and p_prim) else [raw_target]
+                        if sev == "fail":
+                            add(
+                                "DFM-EDGE",
+                                "repair_pour_edge_clearance",
+                                code,
+                                "P0_BLOCKER",
+                                "pcb_dfm",
+                                scope,
+                                action_targets,
+                                raw_msg,
+                                f"在 PCB 层 L{p_layer} 将越界/穿槽/贴边铺铜（见 untrusted_data；网络 {safe_net}，图元 {safe_prim}）拉回板框之内并避开内槽，确保铜边距板边/内槽 ≥ 0.30 mm（推荐 ≥ 0.50 mm）",
+                                untrusted_data=ud_p,
+                            )
+                        elif sev == "warn":
+                            add(
+                                "DFM-EDGE",
+                                "review_pour_edge_clearance",
+                                code,
+                                "P2_DFM_WARN",
+                                "pcb_dfm",
+                                scope,
+                                action_targets,
+                                raw_msg,
+                                f"若采用 V-Cut 拼板出货，建议在层 L{p_layer} 将铺铜（见 untrusted_data；网络 {safe_net}，图元 {safe_prim}）向板内收缩并避开内槽，使铜边距板边/内槽 ≥ 0.50 mm",
+                                untrusted_data=ud_p,
+                            )
                         continue
                     is_track_finding = code.startswith("TRACK_") or (
                         isinstance(ev, dict) and any(k in ev for k in ("primitive_id", "layer_id"))
@@ -414,11 +496,13 @@ def _build_agent_actions(
                         "DFM05_APPROX_PADS_UNVERIFIED",
                         "DFM05_UNKNOWN_SPAN_VIAS_UNVERIFIED",
                         "DFM05_UNVERIFIED_ARCS",
+                        "DFM05_UNVERIFIED_TRACKS",
                     ):
                         sample_ids = (
                             ev.get("pad_ids")
                             or ev.get("via_ids")
                             or [a.get("id") for a in ev.get("arcs") or [] if isinstance(a, dict) and a.get("id")]
+                            or [t.get("id") for t in ev.get("tracks") or [] if isinstance(t, dict) and t.get("id")]
                         ) or []
                         add(
                             "DFM-CLR",
@@ -429,7 +513,7 @@ def _build_agent_actions(
                             "board",
                             [raw_target],
                             raw_msg,
-                            "在嘉立创 EDA 中执行原生 DRC，人工复核未覆盖的近似焊盘/未知跨度过孔/超误差界圆弧跨网间距",
+                            "在嘉立创 EDA 中执行原生 DRC，人工复核未覆盖的近似焊盘/未知跨度过孔/超误差界圆弧/非法走线跨网间距",
                             untrusted_data={
                                 "items": [str(x) for x in sample_ids[:10]],
                                 "requires_native_drc": True,

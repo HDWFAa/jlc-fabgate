@@ -42,9 +42,34 @@ BGA_HINTS = ("BGA", "WLCSP", "FBGA", "LFBGA", "TFBGA", "VFBGA", "UFBGA", "CSP")
 TINY_PACKAGE_RE = re.compile(r"(?:^|[^0-9A-Z])(0201|01005)(?:[^0-9A-Z]|$)", re.IGNORECASE)
 
 
+_STRICT_FINITE_NUM_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
+
+
 def _is_finite_num(val: Any) -> bool:
     """Return True for finite int/float numbers while excluding booleans."""
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _parse_strict_finite_num(val: Any) -> float | None:
+    """Parse strictly finite numeric values (int/float/decimal string); reject bool/NaN/Inf/junk."""
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        try:
+            fval = float(val)
+        except OverflowError:
+            return None
+        return fval if math.isfinite(fval) else None
+    if isinstance(val, str):
+        s = val.strip()
+        if not s or not _STRICT_FINITE_NUM_RE.match(s):
+            return None
+        try:
+            fval = float(s)
+        except (ValueError, OverflowError):
+            return None
+        return fval if math.isfinite(fval) else None
+    return None
 
 
 def _parse_ticket_exact(raw_ticket: Any) -> tuple[int | Fraction, str | None]:
@@ -667,7 +692,11 @@ def _segments_from_single_path(path: list[Any], *, force_close_poly: bool = Fals
     return segs
 
 
-def _extract_outline_segments_mm(active_recs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _extract_outline_segments_mm(
+    active_recs: list[dict[str, Any]],
+    *,
+    warnings: list[str] | None = None,
+) -> list[dict[str, Any]]:
     """Extract Board Outline Layer (Layer 11) primitives as mm segments."""
     out: list[dict[str, Any]] = []
     for rec in active_recs:
@@ -690,14 +719,24 @@ def _extract_outline_segments_mm(active_recs: list[dict[str, Any]]) -> list[dict
                 else:
                     raw_segs.extend(_segments_from_single_path(path, force_close_poly=force_close))
         elif tp == "LINE":
-            if all(isinstance(d.get(k), (int, float)) for k in ("startX", "startY", "endX", "endY")):
-                raw_segs.append((float(d["startX"]), float(d["startY"]), float(d["endX"]), float(d["endY"]), "line"))
+            coords = [_parse_strict_finite_num(d.get(k)) for k in ("startX", "startY", "endX", "endY")]
+            if all(v is not None for v in coords):
+                sx, sy, ex, ey = coords  # type: ignore[misc]
+                raw_segs.append((sx, sy, ex, ey, "line"))
+            elif warnings is not None:
+                warnings.append(f"Layer 11 板框直线 {sanitize_untrusted_text(str(rec['id']), max_len=48)} 端点缺失或非有限数值，已跳过")
         elif tp in ("ARC", "CARC"):
-            if all(isinstance(d.get(k), (int, float)) for k in ("startX", "startY", "endX", "endY")):
-                ang = float(d.get("angle", 0.0) or 0.0)
-                arc_pts = _sample_arc_points(float(d["startX"]), float(d["startY"]), float(d["endX"]), float(d["endY"]), ang)
+            coords = [_parse_strict_finite_num(d.get(k)) for k in ("startX", "startY", "endX", "endY")]
+            ang = _parse_strict_finite_num(d.get("angle")) if "angle" in d else None
+            if all(v is not None for v in coords) and ang is not None and abs(ang) >= 1e-6:
+                sx, sy, ex, ey = coords  # type: ignore[misc]
+                arc_pts = _sample_arc_points(sx, sy, ex, ey, ang)
                 for k in range(len(arc_pts) - 1):
                     raw_segs.append((arc_pts[k][0], arc_pts[k][1], arc_pts[k + 1][0], arc_pts[k + 1][1], "arc"))
+            elif warnings is not None:
+                warnings.append(
+                    f"Layer 11 板框圆弧 {sanitize_untrusted_text(str(rec['id']), max_len=48)} 端点或角度缺失/非法/为零，已跳过（禁止降级为直线）"
+                )
         for x1, y1, x2, y2, kind in raw_segs:
             if math.hypot(x2 - x1, y2 - y1) > 1e-6:
                 out.append(
@@ -1894,18 +1933,18 @@ def _extract_outline_bbox_mm(active_recs: list[dict[str, Any]]) -> tuple[float |
                     pts.extend(_points_from_single_path(path))
                 outline_sources += 1
         elif tp == "LINE":
-            if all(isinstance(d.get(k), (int, float)) for k in ("startX", "startY", "endX", "endY")):
-                pts.append((float(d["startX"]), float(d["startY"])))
-                pts.append((float(d["endX"]), float(d["endY"])))
+            coords = [_parse_strict_finite_num(d.get(k)) for k in ("startX", "startY", "endX", "endY")]
+            if all(v is not None for v in coords):
+                sx, sy, ex, ey = coords  # type: ignore[misc]
+                pts.append((sx, sy))
+                pts.append((ex, ey))
                 outline_sources += 1
         elif tp in ("ARC", "CARC"):
-            if all(isinstance(d.get(k), (int, float)) for k in ("startX", "startY", "endX", "endY")):
-                ang = float(d.get("angle", 0.0) or 0.0)
-                pts.extend(
-                    _sample_arc_points(
-                        float(d["startX"]), float(d["startY"]), float(d["endX"]), float(d["endY"]), ang
-                    )
-                )
+            coords = [_parse_strict_finite_num(d.get(k)) for k in ("startX", "startY", "endX", "endY")]
+            ang = _parse_strict_finite_num(d.get("angle")) if "angle" in d else None
+            if all(v is not None for v in coords) and ang is not None and abs(ang) >= 1e-6:
+                sx, sy, ex, ey = coords  # type: ignore[misc]
+                pts.extend(_sample_arc_points(sx, sy, ex, ey, ang))
                 outline_sources += 1
     if not pts:
         return None, None, "missing_outline_layer11"
@@ -2610,7 +2649,7 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
 
     # 2. Board outline dimensions & raw outline segments (mm) for DFM engine.
     width_mm, height_mm, outline_source = _extract_outline_bbox_mm(active_recs)
-    outline_segments = _extract_outline_segments_mm(active_recs)
+    outline_segments = _extract_outline_segments_mm(active_recs, warnings=warnings)
     if width_mm is None or height_mm is None:
         warnings.append("未能从 Board Outline Layer (Layer 11) 提取闭合板框尺寸")
 
@@ -2654,6 +2693,7 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
     tracks_by_net: dict[str, list[dict[str, Any]]] = {}
     pours_by_net: dict[str, list[dict[str, Any]]] = {}
     unverified_arcs: list[dict[str, Any]] = []
+    unverified_tracks: list[dict[str, Any]] = []
 
     for rec in active_recs:
         tp = rec["type"]
@@ -2691,113 +2731,191 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
         if lid in declared_copper and tp in ("LINE", "ARC", "CARC", "POLY", "POUR", "FILL", "PAD", "COMPONENT"):
             declared_copper[lid]["primitive_count"] += 1
         if lid in declared_copper and tp in ("LINE", "ARC", "CARC"):
-            w = d.get("width")
-            w_mil = float(w) if _is_finite_num(w) and float(w) > 0 else 0.0
-            if w_mil > 0:
-                if min_trace_width_mil is None or w_mil < min_trace_width_mil:
-                    min_trace_width_mil = w_mil
-            if all(_is_finite_num(d.get(k)) for k in ("startX", "startY", "endX", "endY")):
-                net_name = str(d.get("netName") or "").strip()
-                ltype = declared_copper[lid]["layer_type"]
-                track_id = str(rec["id"])
-                if tp == "LINE":
-                    bucket = tracks_by_net.setdefault(net_name, [])
-                    bucket.append(
+            net_name = str(d.get("netName") or "").strip()
+            ltype = declared_copper[lid]["layer_type"]
+            track_id = str(rec["id"])
+            sx_mil = _parse_strict_finite_num(d.get("startX"))
+            sy_mil = _parse_strict_finite_num(d.get("startY"))
+            ex_mil = _parse_strict_finite_num(d.get("endX"))
+            ey_mil = _parse_strict_finite_num(d.get("endY"))
+            endpoints_ok = all(v is not None for v in (sx_mil, sy_mil, ex_mil, ey_mil))
+            w_mil = _parse_strict_finite_num(d.get("width")) if "width" in d else None
+            width_ok = w_mil is not None and w_mil > 0.0
+            if tp == "LINE":
+                if not endpoints_ok:
+                    unverified_tracks.append(
                         {
                             "id": track_id,
                             "parent_id": track_id,
                             "layer_id": lid,
-                            "layer_type": ltype,
-                            "x1_mm": round(float(d["startX"]) * MIL_TO_MM, 5),
-                            "y1_mm": round(float(d["startY"]) * MIL_TO_MM, 5),
-                            "x2_mm": round(float(d["endX"]) * MIL_TO_MM, 5),
-                            "y2_mm": round(float(d["endY"]) * MIL_TO_MM, 5),
-                            "width_mil": round(w_mil, 4),
-                            "width_mm": round(w_mil * MIL_TO_MM, 5),
+                            "net": net_name,
                             "kind": "line",
+                            "reason": "invalid_or_missing_track_endpoints",
                         }
                     )
-                else:
-                    sx_mil = float(d["startX"])
-                    sy_mil = float(d["startY"])
-                    ex_mil = float(d["endX"])
-                    ey_mil = float(d["endY"])
-                    ang = float(d.get("angle", 0.0) or 0.0) if _is_finite_num(d.get("angle")) else 0.0
-                    arc_tail, chord_err_mm, arc_err_reason, arc_geom = _sample_arc_adaptive_mil_info(
-                        sx_mil,
-                        sy_mil,
-                        ex_mil,
-                        ey_mil,
-                        ang,
-                        max_sag_mm=POUR_ARC_MAX_SAG_MM,
-                        max_segs=TRACK_ARC_MAX_SEGMENTS,
-                        allow_over_sag=True,
-                    )
-                    if arc_tail is None:
-                        unverified_arcs.append(
-                            {
-                                "id": track_id,
-                                "parent_id": track_id,
-                                "layer_id": lid,
-                                "net": net_name,
-                                "reason": arc_err_reason or "invalid_arc_track",
-                                "angle_deg": ang,
-                                "chord_error_mm": None,
-                            }
-                        )
-                        continue
-                    arc_pts = [(sx_mil, sy_mil), *arc_tail]
-                    n_segs = len(arc_pts) - 1
-                    is_over_sag = arc_err_reason == "arc_chord_error_exceeds_limit"
-                    if is_over_sag:
-                        unverified_arcs.append(
-                            {
-                                "id": track_id,
-                                "parent_id": track_id,
-                                "layer_id": lid,
-                                "net": net_name,
-                                "reason": "arc_chord_error_exceeds_limit",
-                                "angle_deg": ang,
-                                "chord_error_mm": round(math.ceil(chord_err_mm * 1e6) / 1e6, 6),
-                            }
-                        )
-                    # Upper-bound rounding guard when coordinates are rounded to 5 decimals (0.00001 mm).
-                    eff_chord_err_mm = (
-                        round(math.ceil((chord_err_mm + 1.5e-5) * 1e6) / 1e6, 6)
-                        if chord_err_mm > 0.0
-                        else 0.0
-                    )
-                    bucket = tracks_by_net.setdefault(net_name, [])
-                    for seg_idx in range(n_segs):
-                        x1, y1 = arc_pts[seg_idx]
-                        x2, y2 = arc_pts[seg_idx + 1]
-                        seg_rec: dict[str, Any] = {
-                            "id": track_id if n_segs == 1 else f"{track_id}#{seg_idx}",
+                    continue
+                if not width_ok or w_mil is None:
+                    unverified_tracks.append(
+                        {
+                            "id": track_id,
                             "parent_id": track_id,
                             "layer_id": lid,
-                            "layer_type": ltype,
-                            "x1_mm": round(x1 * MIL_TO_MM, 5),
-                            "y1_mm": round(y1 * MIL_TO_MM, 5),
-                            "x2_mm": round(x2 * MIL_TO_MM, 5),
-                            "y2_mm": round(y2 * MIL_TO_MM, 5),
-                            "width_mil": round(w_mil, 4),
-                            "width_mm": round(w_mil * MIL_TO_MM, 5),
-                            "kind": "arc",
-                            "chord_error_mm": eff_chord_err_mm,
-                            "arc_unverified": is_over_sag,
+                            "net": net_name,
+                            "kind": "line",
+                            "reason": "invalid_or_missing_track_width",
                         }
-                        if arc_geom is not None and chord_err_mm > 0.0:
-                            cx_m, cy_m, r_m, a0_r, sw_r = arc_geom
-                            seg_sw = sw_r / n_segs
-                            seg_a0 = a0_r + seg_sw * seg_idx
-                            seg_rec["arc_spec"] = [
-                                round(cx_m * MIL_TO_MM, 6),
-                                round(cy_m * MIL_TO_MM, 6),
-                                round(r_m * MIL_TO_MM, 6),
-                                round(seg_a0, 9),
-                                round(seg_sw, 9),
-                            ]
-                        bucket.append(seg_rec)
+                    )
+                    continue
+                if min_trace_width_mil is None or w_mil < min_trace_width_mil:
+                    min_trace_width_mil = w_mil
+                assert sx_mil is not None and sy_mil is not None and ex_mil is not None and ey_mil is not None
+                bucket = tracks_by_net.setdefault(net_name, [])
+                bucket.append(
+                    {
+                        "id": track_id,
+                        "parent_id": track_id,
+                        "layer_id": lid,
+                        "layer_type": ltype,
+                        "x1_mm": round(sx_mil * MIL_TO_MM, 5),
+                        "y1_mm": round(sy_mil * MIL_TO_MM, 5),
+                        "x2_mm": round(ex_mil * MIL_TO_MM, 5),
+                        "y2_mm": round(ey_mil * MIL_TO_MM, 5),
+                        "width_mil": round(w_mil, 4),
+                        "width_mm": round(w_mil * MIL_TO_MM, 5),
+                        "kind": "line",
+                    }
+                )
+            else:
+                if not endpoints_ok:
+                    unverified_arcs.append(
+                        {
+                            "id": track_id,
+                            "parent_id": track_id,
+                            "layer_id": lid,
+                            "net": net_name,
+                            "reason": "invalid_or_missing_arc_endpoints",
+                            "angle_deg": None,
+                            "chord_error_mm": None,
+                        }
+                    )
+                    continue
+                ang = _parse_strict_finite_num(d.get("angle")) if "angle" in d else None
+                if not width_ok or w_mil is None:
+                    unverified_arcs.append(
+                        {
+                            "id": track_id,
+                            "parent_id": track_id,
+                            "layer_id": lid,
+                            "net": net_name,
+                            "reason": "invalid_or_missing_arc_width",
+                            "angle_deg": ang,
+                            "chord_error_mm": None,
+                        }
+                    )
+                    continue
+                if ang is None:
+                    unverified_arcs.append(
+                        {
+                            "id": track_id,
+                            "parent_id": track_id,
+                            "layer_id": lid,
+                            "net": net_name,
+                            "reason": "invalid_or_missing_arc_angle",
+                            "angle_deg": None,
+                            "chord_error_mm": None,
+                        }
+                    )
+                    continue
+                if abs(ang) < 1e-6:
+                    unverified_arcs.append(
+                        {
+                            "id": track_id,
+                            "parent_id": track_id,
+                            "layer_id": lid,
+                            "net": net_name,
+                            "reason": "degenerate_zero_angle_arc",
+                            "angle_deg": ang,
+                            "chord_error_mm": None,
+                        }
+                    )
+                    continue
+                if min_trace_width_mil is None or w_mil < min_trace_width_mil:
+                    min_trace_width_mil = w_mil
+                assert sx_mil is not None and sy_mil is not None and ex_mil is not None and ey_mil is not None
+                arc_tail, chord_err_mm, arc_err_reason, arc_geom = _sample_arc_adaptive_mil_info(
+                    sx_mil,
+                    sy_mil,
+                    ex_mil,
+                    ey_mil,
+                    ang,
+                    max_sag_mm=POUR_ARC_MAX_SAG_MM,
+                    max_segs=TRACK_ARC_MAX_SEGMENTS,
+                    allow_over_sag=True,
+                )
+                if arc_tail is None or arc_geom is None:
+                    unverified_arcs.append(
+                        {
+                            "id": track_id,
+                            "parent_id": track_id,
+                            "layer_id": lid,
+                            "net": net_name,
+                            "reason": arc_err_reason or "invalid_arc_track",
+                            "angle_deg": ang,
+                            "chord_error_mm": None,
+                        }
+                    )
+                    continue
+                arc_pts = [(sx_mil, sy_mil), *arc_tail]
+                n_segs = len(arc_pts) - 1
+                is_over_sag = arc_err_reason == "arc_chord_error_exceeds_limit"
+                if is_over_sag:
+                    unverified_arcs.append(
+                        {
+                            "id": track_id,
+                            "parent_id": track_id,
+                            "layer_id": lid,
+                            "net": net_name,
+                            "reason": "arc_chord_error_exceeds_limit",
+                            "angle_deg": ang,
+                            "chord_error_mm": round(math.ceil(chord_err_mm * 1e6) / 1e6, 6),
+                        }
+                    )
+                # Upper-bound rounding guard when coordinates are rounded to 5 decimals (0.00001 mm).
+                eff_chord_err_mm = (
+                    round(math.ceil((chord_err_mm + 1.5e-5) * 1e6) / 1e6, 6)
+                    if chord_err_mm > 0.0
+                    else 0.0
+                )
+                cx_m, cy_m, r_m, a0_r, sw_r = arc_geom
+                seg_sw = sw_r / n_segs
+                bucket = tracks_by_net.setdefault(net_name, [])
+                for seg_idx in range(n_segs):
+                    x1, y1 = arc_pts[seg_idx]
+                    x2, y2 = arc_pts[seg_idx + 1]
+                    seg_a0 = a0_r + seg_sw * seg_idx
+                    seg_rec: dict[str, Any] = {
+                        "id": track_id if n_segs == 1 else f"{track_id}#{seg_idx}",
+                        "parent_id": track_id,
+                        "layer_id": lid,
+                        "layer_type": ltype,
+                        "x1_mm": round(x1 * MIL_TO_MM, 5),
+                        "y1_mm": round(y1 * MIL_TO_MM, 5),
+                        "x2_mm": round(x2 * MIL_TO_MM, 5),
+                        "y2_mm": round(y2 * MIL_TO_MM, 5),
+                        "width_mil": round(w_mil, 4),
+                        "width_mm": round(w_mil * MIL_TO_MM, 5),
+                        "kind": "arc",
+                        "chord_error_mm": eff_chord_err_mm,
+                        "arc_unverified": is_over_sag,
+                        "arc_spec": [
+                            round(cx_m * MIL_TO_MM, 6),
+                            round(cy_m * MIL_TO_MM, 6),
+                            round(r_m * MIL_TO_MM, 6),
+                            round(seg_a0, 9),
+                            round(seg_sw, 9),
+                        ],
+                    }
+                    bucket.append(seg_rec)
         elif lid in declared_copper and tp == "POUR":
             net_name = str(d.get("netName") or "").strip()
             if not net_name:
@@ -3154,6 +3272,7 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
             "tracks_by_net": tracks_by_net,
             "pours_by_net": pours_by_net,
             "unverified_arcs": unverified_arcs,
+            "unverified_tracks": unverified_tracks,
             "copper_stack_order": copper_stack,
         },
         "untrusted_comments": untrusted_comments[:50],
