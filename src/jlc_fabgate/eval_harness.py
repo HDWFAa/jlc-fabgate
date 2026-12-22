@@ -55,6 +55,31 @@ _EXIT_CODE_ALLOWED_STATUSES: dict[int, frozenset[str]] = {
     3: frozenset({"error", "readonly_violation"}),
 }
 _FATAL_AUDIT_STATUSES: frozenset[str] = frozenset({"error", "readonly_violation"})
+ALLOWED_COMPARISON_MODES: frozenset[str] = frozenset({"revision", "cross_project"})
+SUPPORTED_REPORT_SCHEMA_MAJORS: frozenset[str] = frozenset({"1"})
+BOARD_IDENTITY_FIELDS: tuple[str, ...] = (
+    "project_uuid",
+    "project_name",
+    "board_uuid",
+    "selected_board_id",
+    "board_name",
+    "pcb_title",
+    "pcb_file",
+)
+_WEAK_BOARD_KEY_FIELDS: tuple[str, ...] = (
+    "board_uuid",
+    "board_name",
+    "pcb_title",
+    "pcb_file",
+)
+EVALUATION_CONTEXT_FIELDS: tuple[str, ...] = (
+    "rules_version",
+    "rules_sha256",
+    "catalog_snapshot_sha256",
+    "order_config_sha256",
+    "override_sha256",
+)
+_SCHEMA_VERSION_RE = re.compile(r"^(\d+)(?:\.\d+)*$")
 DFM_RULE_IDS: tuple[str, ...] = ("DFM-01", "DFM-02", "DFM-03", "DFM-04", "DFM-05")
 
 PROJECT_TEXT_EXTENSIONS: frozenset[str] = frozenset(
@@ -197,6 +222,18 @@ def _validate_audit_report(report: Any, label: str = "report") -> dict[str, Any]
         raise ValueError(f"{label} 必须是 JSON 对象，当前类型：{type(report).__name__}")
     if "tool" in report and report["tool"] != "jlc-fabgate":
         raise ValueError(f"{label}.tool 必须为 'jlc-fabgate'，当前值：{report['tool']!r}")
+    if "report_schema_version" in report:
+        rsv = report["report_schema_version"]
+        if not isinstance(rsv, str) or not rsv.strip():
+            raise ValueError(f"{label}.report_schema_version 必须是非空字符串，当前值：{rsv!r}")
+    if "board_identity" in report:
+        bi = report["board_identity"]
+        if bi is not None and not isinstance(bi, dict):
+            raise ValueError(f"{label}.board_identity 必须是对象或 null，当前类型：{type(bi).__name__}")
+    if "evaluation_context" in report:
+        ec = report["evaluation_context"]
+        if ec is not None and not isinstance(ec, dict):
+            raise ValueError(f"{label}.evaluation_context 必须是对象或 null，当前类型：{type(ec).__name__}")
     if "exit_code" not in report or not _is_strict_int(report["exit_code"]) or report["exit_code"] not in ALLOWED_EXIT_CODES:
         raise ValueError(f"{label}.exit_code 必须是严格整数（0/2/3），禁止 bool 或非法码：{report.get('exit_code')!r}")
     if "status" not in report or not isinstance(report["status"], str) or not report["status"].strip():
@@ -293,8 +330,287 @@ def _extract_dfm_checks_map(report: dict[str, Any]) -> dict[str, str | None]:
     return out
 
 
-def diff_gate_reports(before_report: dict[str, Any], after_report: dict[str, Any]) -> dict[str, Any]:
-    """Compare two `audit_board` JSON reports and produce a deterministic integer-fen diff."""
+def _clean_opt_str(value: Any) -> str | None:
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped or None
+    return None
+
+
+def _parse_report_schema_version(report: dict[str, Any]) -> tuple[str, str | None, bool]:
+    """Return `(version_label, major_str_or_none, supported)` for report schema compatibility checks."""
+    if "report_schema_version" not in report:
+        return "legacy", "1", True
+    raw = str(report["report_schema_version"]).strip()
+    m = _SCHEMA_VERSION_RE.match(raw)
+    if not m:
+        return raw, None, False
+    major = m.group(1)
+    return raw, major, (major in SUPPORTED_REPORT_SCHEMA_MAJORS)
+
+
+def _extract_identity_from_inspection(insp: dict[str, Any]) -> dict[str, str | None]:
+    """Extract the 7 board identity fields from `inspection` matching `audit._build_board_identity`."""
+    sb = insp.get("selected_board") if isinstance(insp.get("selected_board"), dict) else None
+    project_uuid = _clean_opt_str(insp.get("project_uuid"))
+    project_name = _clean_opt_str(insp.get("project_name"))
+    if sb is None:
+        return {
+            "project_uuid": project_uuid,
+            "project_name": project_name,
+            "board_uuid": None,
+            "selected_board_id": None,
+            "board_name": None,
+            "pcb_title": None,
+            "pcb_file": None,
+        }
+    board_title = _clean_opt_str(sb.get("board_title"))
+    pcb_title = _clean_opt_str(sb.get("pcb_title"))
+    return {
+        "project_uuid": project_uuid,
+        "project_name": project_name,
+        "board_uuid": _clean_opt_str(sb.get("pcb_uuid")),
+        "selected_board_id": _clean_opt_str(sb.get("board_id")),
+        "board_name": board_title or pcb_title,
+        "pcb_title": pcb_title,
+        "pcb_file": _clean_opt_str(sb.get("pcb_file")),
+    }
+
+
+def _extract_board_identity(report: dict[str, Any]) -> tuple[dict[str, str | None], str, bool]:
+    """Extract normalized board identity and detect top-level `board_identity` vs `inspection` conflicts."""
+    raw_bi = report.get("board_identity")
+    insp = report.get("inspection")
+    if isinstance(raw_bi, dict):
+        bi_ident = {k: _clean_opt_str(raw_bi.get(k)) for k in BOARD_IDENTITY_FIELDS}
+        internal_conflict = False
+        if isinstance(insp, dict):
+            insp_ident = _extract_identity_from_inspection(insp)
+            if bi_ident != insp_ident:
+                internal_conflict = True
+            elif insp.get("status") == "needs_board_selection" and _has_board_identity(bi_ident):
+                internal_conflict = True
+        return bi_ident, "board_identity", internal_conflict
+    if isinstance(insp, dict):
+        return _extract_identity_from_inspection(insp), "inspection_fallback", False
+    return {k: None for k in BOARD_IDENTITY_FIELDS}, "missing", False
+
+
+def _has_project_identity(ident: dict[str, str | None]) -> bool:
+    return bool(ident["project_uuid"] or ident["project_name"])
+
+
+def _has_board_identity(ident: dict[str, str | None]) -> bool:
+    return any(ident[k] for k in ("board_uuid", "selected_board_id", "board_name", "pcb_title", "pcb_file"))
+
+
+def _compare_board_identities(
+    before_ident: dict[str, str | None],
+    after_ident: dict[str, str | None],
+) -> tuple[bool, str, list[str], list[str], bool]:
+    """Compare two normalized board identities.
+
+    Returns `(match, confidence, reasons, notes, explicit_conflict)`.
+    Never compares filesystem paths (`project_root`).
+    """
+    reasons: list[str] = []
+    notes: list[str] = []
+    explicit_conflict = False
+
+    def _add_reason(code: str, *, conflict: bool = False) -> None:
+        if code not in reasons:
+            reasons.append(code)
+        nonlocal explicit_conflict
+        if conflict:
+            explicit_conflict = True
+
+    b_pu, a_pu = before_ident["project_uuid"], after_ident["project_uuid"]
+    b_pn, a_pn = before_ident["project_name"], after_ident["project_name"]
+    b_bu, a_bu = before_ident["board_uuid"], after_ident["board_uuid"]
+    b_bid, a_bid = before_ident["selected_board_id"], after_ident["selected_board_id"]
+    has_strong_uuid = bool(b_pu and a_pu and b_pu == a_pu and b_bu and a_bu and b_bu == a_bu)
+
+    # Detect explicit conflicts on fields present on both sides (used even when after enters fatal state).
+    if b_pu and a_pu:
+        if b_pu != a_pu:
+            _add_reason("project_uuid_mismatch", conflict=True)
+    else:
+        if b_pn and a_pn:
+            if b_pn != a_pn:
+                _add_reason("project_name_mismatch", conflict=True)
+        else:
+            _add_reason("project_name_mismatch", conflict=False)
+
+    if b_bu and a_bu and b_bu != a_bu:
+        _add_reason("board_uuid_mismatch", conflict=True)
+
+    if b_bid and a_bid and b_bid != a_bid:
+        _add_reason("selected_board_id_mismatch", conflict=True)
+
+    if not has_strong_uuid:
+        for field_key, err_code in (
+            ("board_name", "board_name_mismatch"),
+            ("pcb_title", "pcb_title_mismatch"),
+            ("pcb_file", "pcb_file_mismatch"),
+        ):
+            bv, av = before_ident[field_key], after_ident[field_key]
+            if bv and av and bv != av:
+                _add_reason(err_code, conflict=True)
+        has_shared_weak_key = any(
+            before_ident[k] and after_ident[k] and before_ident[k] == after_ident[k]
+            for k in _WEAK_BOARD_KEY_FIELDS
+        )
+        has_one_sided_weak_key = any(
+            bool(before_ident[k]) != bool(after_ident[k])
+            for k in _WEAK_BOARD_KEY_FIELDS
+        )
+        if not has_shared_weak_key or has_one_sided_weak_key:
+            _add_reason("insufficient_board_identity", conflict=False)
+
+    sufficient = (
+        _has_project_identity(before_ident)
+        and _has_project_identity(after_ident)
+        and _has_board_identity(before_ident)
+        and _has_board_identity(after_ident)
+    )
+    if not sufficient:
+        _add_reason("insufficient_board_identity", conflict=False)
+
+    if reasons:
+        return False, "none", reasons, [], explicit_conflict
+
+    if has_strong_uuid:
+        if b_pn and a_pn and b_pn != a_pn:
+            notes.append(
+                sanitize_untrusted_text(f"工程显示名变更（强 UUID 一致）：{b_pn} → {a_pn}", max_len=160)
+            )
+        for field_key, label in (
+            ("board_name", "板卡显示名"),
+            ("pcb_title", "PCB 标题"),
+            ("pcb_file", "PCB 文件"),
+        ):
+            bv, av = before_ident[field_key], after_ident[field_key]
+            if bv and av and bv != av:
+                notes.append(
+                    sanitize_untrusted_text(f"{label}变更（强 UUID 一致）：{bv} → {av}", max_len=160)
+                )
+        return True, "strong", [], notes, False
+
+    if b_pu and a_pu and b_pu == a_pu and b_pn and a_pn and b_pn != a_pn:
+        notes.append(
+            sanitize_untrusted_text(
+                f"工程显示名变更（仅 project_uuid 一致，当前为弱身份匹配）：{b_pn} → {a_pn}",
+                max_len=160,
+            )
+        )
+    return True, "weak", [], notes, False
+
+
+def _fmt_ctx_value(value: Any) -> str:
+    if value is None:
+        return "null"
+    s = sanitize_untrusted_text(value, max_len=80)
+    if len(s) == 64 and all(ch in "0123456789abcdefABCDEF" for ch in s):
+        return f"{s[:12]}…"
+    return s
+
+
+def _compare_evaluation_contexts(
+    before: dict[str, Any],
+    after: dict[str, Any],
+) -> tuple[bool | None, list[dict[str, Any]], str, dict[str, dict[str, Any] | None]]:
+    """Compare `evaluation_context` across the 5 deterministic fields without fabricating consistency."""
+    raw_b = before.get("evaluation_context")
+    raw_a = after.get("evaluation_context")
+    b_ctx = dict(raw_b) if isinstance(raw_b, dict) else None
+    a_ctx = dict(raw_a) if isinstance(raw_a, dict) else None
+    comparison = {"before": b_ctx, "after": a_ctx}
+
+    if b_ctx is None or a_ctx is None:
+        missing_sides: list[str] = []
+        if b_ctx is None:
+            missing_sides.append("before_report")
+        if a_ctx is None:
+            missing_sides.append("after_report")
+        notice = f"{'、'.join(missing_sides)} 缺失 evaluation_context，无法核验评估上下文一致性（不视为一致）"
+        return None, [], notice, comparison
+
+    changes: list[dict[str, Any]] = []
+    for field in EVALUATION_CONTEXT_FIELDS:
+        bv = b_ctx.get(field)
+        av = a_ctx.get(field)
+        if type(bv) is not type(av) or bv != av:
+            changes.append(
+                {
+                    "field": field,
+                    "before": bv,
+                    "after": av,
+                    "message": sanitize_untrusted_text(
+                        f"评估上下文 {field} 已变更（{_fmt_ctx_value(bv)} → {_fmt_ctx_value(av)}）",
+                        max_len=240,
+                    ),
+                }
+            )
+    if changes:
+        changed_names = ", ".join(c["field"] for c in changes)
+        notice = f"评估上下文已变更（{changed_names}），差异可能来源于配置/规则/料库变化而非改板本身"
+        return False, changes, notice, comparison
+    return True, [], "", comparison
+
+
+_INCOMPARABLE_REASON_LABELS: dict[str, str] = {
+    "unsupported_report_schema_version": "报告 Schema 主版本不受支持或两侧不兼容",
+    "board_identity_inspection_conflict": "报告内 board_identity 与 inspection 关键身份字段冲突",
+    "unselected_board": "存在未选定目标板卡的多板报告（needs_board_selection）",
+    "insufficient_board_identity": "工程或板卡身份标识不足，无法确认是否为同一块板",
+    "project_uuid_mismatch": "工程 project_uuid 不一致",
+    "project_name_mismatch": "工程 project_name 不一致或缺失",
+    "board_uuid_mismatch": "板卡 board_uuid（pcb_uuid）不一致",
+    "selected_board_id_mismatch": "板卡 selected_board_id 不一致",
+    "board_name_mismatch": "板卡 board_name 不一致",
+    "pcb_title_mismatch": "PCB 标题 pcb_title 不一致",
+    "pcb_file_mismatch": "PCB 文件路径 pcb_file 不一致",
+    "before_fatal_status": "基准报告处于异常或只读校验失败态",
+    "after_fatal_status": "对照报告处于异常或只读校验失败态",
+}
+
+
+def _describe_incomparable_reasons(reasons: list[str]) -> str:
+    return "；".join(_INCOMPARABLE_REASON_LABELS.get(r, sanitize_untrusted_text(r, max_len=64)) for r in reasons)
+
+
+def _format_identity_pair_snippet(
+    before_ident: dict[str, str | None],
+    after_ident: dict[str, str | None],
+) -> str:
+    def _lbl(ident: dict[str, str | None]) -> str:
+        proj = sanitize_untrusted_text(ident.get("project_name") or ident.get("project_uuid") or "未知工程", max_len=40)
+        brd = sanitize_untrusted_text(
+            ident.get("board_name")
+            or ident.get("pcb_title")
+            or ident.get("board_uuid")
+            or ident.get("selected_board_id")
+            or "未知板卡",
+            max_len=40,
+        )
+        return f"{proj}/{brd}"
+
+    return f"({_lbl(before_ident)} vs {_lbl(after_ident)})"
+
+
+def diff_gate_reports(
+    before_report: dict[str, Any],
+    after_report: dict[str, Any],
+    *,
+    comparison_mode: str = "revision",
+) -> dict[str, Any]:
+    """Compare two `audit_board` JSON reports with identity/context gates and strict integer-fen deltas."""
+    if not isinstance(comparison_mode, str) or comparison_mode not in ALLOWED_COMPARISON_MODES:
+        raise ValueError(
+            f"comparison_mode 必须是 {sorted(ALLOWED_COMPARISON_MODES)} 之一，当前值：{comparison_mode!r}"
+        )
+    mode = comparison_mode
+
     before = _validate_audit_report(before_report, label="before_report")
     after = _validate_audit_report(after_report, label="after_report")
 
@@ -303,12 +619,26 @@ def diff_gate_reports(before_report: dict[str, Any], after_report: dict[str, Any
     before_status = str(before["status"]).strip()
     after_status = str(after["status"]).strip()
 
+    b_ver, b_major, b_ver_ok = _parse_report_schema_version(before)
+    a_ver, a_major, a_ver_ok = _parse_report_schema_version(after)
+    schema_incompatible = (not b_ver_ok) or (not a_ver_ok) or (b_major != a_major)
+
     before_fatal = before_exit == 3 or before_status in _FATAL_AUDIT_STATUSES
     after_fatal = after_exit == 3 or after_status in _FATAL_AUDIT_STATUSES
     after_entered_fatal = (after_exit == 3 and before_exit != 3) or (
         after_status in _FATAL_AUDIT_STATUSES and before_status not in _FATAL_AUDIT_STATUSES
     )
-    comparable = not (before_fatal or after_fatal)
+    any_unselected = before_status == "needs_board_selection" or after_status == "needs_board_selection"
+
+    b_ident, b_ident_src, b_ident_conflict = _extract_board_identity(before)
+    a_ident, a_ident_src, a_ident_conflict = _extract_board_identity(after)
+    internal_identity_conflict = b_ident_conflict or a_ident_conflict
+    ident_match_raw, ident_conf_raw, ident_reasons, ident_notes, ident_explicit_conflict = (
+        _compare_board_identities(b_ident, a_ident)
+    )
+    context_consistent, context_changes, context_notice, eval_ctx_cmp = _compare_evaluation_contexts(
+        before, after
+    )
 
     before_actions_map: dict[str, dict[str, Any]] = {
         str(a["action_id"]).strip(): a for a in before["agent_actions"]
@@ -316,16 +646,109 @@ def diff_gate_reports(before_report: dict[str, Any], after_report: dict[str, Any
     after_actions_map: dict[str, dict[str, Any]] = {
         str(a["action_id"]).strip(): a for a in after["agent_actions"]
     }
-
     before_ids = set(before_actions_map)
     after_ids = set(after_actions_map)
-    if comparable:
-        resolved_ids = sorted(before_ids - after_ids)
+
+    # Decide gate outcome before computing any deltas.
+    incomparable_reasons: list[str] = []
+    identity_match = bool(ident_match_raw and not any_unselected)
+    identity_confidence = ident_conf_raw if identity_match else "none"
+    is_not_comparable = False
+    is_cross_project = False
+    is_fatal_e01_path = False
+
+    if schema_incompatible:
+        is_not_comparable = True
+        comparable = False
+        identity_match = False
+        identity_confidence = "none"
+        incomparable_reasons = ["unsupported_report_schema_version"]
+    elif internal_identity_conflict:
+        is_not_comparable = True
+        comparable = False
+        identity_match = False
+        identity_confidence = "none"
+        incomparable_reasons = ["board_identity_inspection_conflict"]
+    elif mode == "cross_project":
+        if before_fatal or after_fatal:
+            is_not_comparable = True
+            comparable = False
+            if before_fatal:
+                incomparable_reasons.append("before_fatal_status")
+            if after_fatal:
+                incomparable_reasons.append("after_fatal_status")
+        elif any_unselected:
+            is_not_comparable = True
+            comparable = False
+            identity_match = False
+            identity_confidence = "none"
+            incomparable_reasons = ["unselected_board"]
+        else:
+            is_cross_project = True
+            comparable = True
+    else:
+        # revision mode (default)
+        if any_unselected:
+            is_not_comparable = True
+            comparable = False
+            identity_match = False
+            identity_confidence = "none"
+            incomparable_reasons = ["unselected_board"]
+        elif after_entered_fatal:
+            if ident_explicit_conflict:
+                is_not_comparable = True
+                comparable = False
+                identity_match = False
+                identity_confidence = "none"
+                incomparable_reasons = list(ident_reasons)
+            else:
+                # Preserve E01 fatal regression semantics (never treat missing actions as resolved).
+                is_fatal_e01_path = True
+                comparable = False
+                incomparable_reasons = ["after_fatal_status"]
+        elif before_fatal and after_fatal:
+            if ident_explicit_conflict:
+                is_not_comparable = True
+                comparable = False
+                identity_match = False
+                identity_confidence = "none"
+                incomparable_reasons = list(ident_reasons)
+            else:
+                is_fatal_e01_path = True
+                comparable = False
+                incomparable_reasons = ["before_fatal_status", "after_fatal_status"]
+        elif before_fatal and not after_fatal:
+            if ident_explicit_conflict:
+                is_not_comparable = True
+                comparable = False
+                identity_match = False
+                identity_confidence = "none"
+                incomparable_reasons = list(ident_reasons)
+            else:
+                is_fatal_e01_path = True
+                comparable = False
+                incomparable_reasons = ["before_fatal_status"]
+        elif not ident_match_raw:
+            is_not_comparable = True
+            comparable = False
+            identity_match = False
+            identity_confidence = "none"
+            incomparable_reasons = list(ident_reasons)
+        else:
+            comparable = True
+
+    # Compute actions deltas respecting safe zeroing for not_comparable and disabled repair semantics for cross_project.
+    if is_not_comparable or is_cross_project:
+        resolved_ids: list[str] = []
+        remaining_ids: list[str] = []
+        new_ids: list[str] = []
+    elif is_fatal_e01_path:
+        # Never treat missing actions from an error / readonly_violation report as resolved!
+        resolved_ids = []
         remaining_ids = sorted(before_ids & after_ids)
         new_ids = sorted(after_ids - before_ids)
     else:
-        # Never treat missing actions from an error / readonly_violation report as resolved!
-        resolved_ids = []
+        resolved_ids = sorted(before_ids - after_ids)
         remaining_ids = sorted(before_ids & after_ids)
         new_ids = sorted(after_ids - before_ids)
 
@@ -390,6 +813,9 @@ def diff_gate_reports(before_report: dict[str, Any], after_report: dict[str, Any
     def _get_int(d: dict[str, Any], key: str) -> int | None:
         return d.get(key) if _is_strict_int(d.get(key)) else None
 
+    def _maybe_int_delta(bv: int | None, av: int | None) -> int | None:
+        return None if not comparable else _int_delta(bv, av)
+
     b_fail = _get_int(b_ds, "fail_count")
     a_fail = _get_int(a_ds, "fail_count")
     b_warn = _get_int(b_ds, "warn_count")
@@ -399,7 +825,11 @@ def diff_gate_reports(before_report: dict[str, Any], after_report: dict[str, Any
 
     b_edge = float(b_ds["min_edge_clearance_mm"]) if _is_finite_real(b_ds.get("min_edge_clearance_mm")) else None
     a_edge = float(a_ds["min_edge_clearance_mm"]) if _is_finite_real(a_ds.get("min_edge_clearance_mm")) else None
-    edge_delta = round(a_edge - b_edge, 5) if (b_edge is not None and a_edge is not None) else None
+    edge_delta = (
+        round(a_edge - b_edge, 5)
+        if (comparable and b_edge is not None and a_edge is not None)
+        else None
+    )
 
     b_xshort = _get_int(b_ds, "cross_net_short_count")
     a_xshort = _get_int(a_ds, "cross_net_short_count")
@@ -415,7 +845,11 @@ def diff_gate_reports(before_report: dict[str, Any], after_report: dict[str, Any
     a_xraw_fail = _get_int(a_ds, "raw_fail_pair_count")
     b_xclr = float(b_ds["min_cross_net_clearance_mm"]) if _is_finite_real(b_ds.get("min_cross_net_clearance_mm")) else None
     a_xclr = float(a_ds["min_cross_net_clearance_mm"]) if _is_finite_real(a_ds.get("min_cross_net_clearance_mm")) else None
-    xclr_delta = round(a_xclr - b_xclr, 5) if (b_xclr is not None and a_xclr is not None) else None
+    xclr_delta = (
+        round(a_xclr - b_xclr, 5)
+        if (comparable and b_xclr is not None and a_xclr is not None)
+        else None
+    )
 
     b_routed = _get_int(b_ds, "routed_net_count")
     a_routed = _get_int(a_ds, "routed_net_count")
@@ -429,12 +863,12 @@ def diff_gate_reports(before_report: dict[str, Any], after_report: dict[str, Any
         rid: {
             "before": b_checks.get(rid),
             "after": a_checks.get(rid),
-            "changed": b_checks.get(rid) != a_checks.get(rid),
+            "changed": None if not comparable else (b_checks.get(rid) != a_checks.get(rid)),
         }
         for rid in all_rule_ids
     }
 
-    # Cost delta (100% strict integer fen; None if either side is None)
+    # Cost delta (100% strict integer fen; None if either side is None or not_comparable)
     b_bs = (before["bom_cost"].get("summary") or {}) if isinstance(before.get("bom_cost"), dict) else {}
     a_bs = (after["bom_cost"].get("summary") or {}) if isinstance(after.get("bom_cost"), dict) else {}
 
@@ -448,18 +882,18 @@ def diff_gate_reports(before_report: dict[str, Any], after_report: dict[str, Any
     cost_delta_fen: dict[str, int | None] = {
         "eco_subtotal_before_fen": b_eco,
         "eco_subtotal_after_fen": a_eco,
-        "eco_subtotal_delta_fen": _int_delta(b_eco, a_eco),
+        "eco_subtotal_delta_fen": _maybe_int_delta(b_eco, a_eco),
         "eco_after_safe_swap_before_fen": b_eco_swap,
         "eco_after_safe_swap_after_fen": a_eco_swap,
-        "eco_after_safe_swap_delta_fen": _int_delta(b_eco_swap, a_eco_swap),
+        "eco_after_safe_swap_delta_fen": _maybe_int_delta(b_eco_swap, a_eco_swap),
         "total_safe_saving_before_fen": b_saving,
         "total_safe_saving_after_fen": a_saving,
-        "total_safe_saving_delta_fen": _int_delta(b_saving, a_saving),
+        "total_safe_saving_delta_fen": _maybe_int_delta(b_saving, a_saving),
     }
 
     # Quality / physical metric regressions (kept strictly distinct from blocker state)
     quality_regressions: list[str] = []
-    if comparable:
+    if comparable and not is_cross_project:
         if b_warn is not None and a_warn is not None and a_warn > b_warn:
             quality_regressions.append(f"DFM warn_count 由 {b_warn} 增至 {a_warn}")
         if b_edge is not None and a_edge is not None and a_edge < b_edge - 1e-6:
@@ -477,13 +911,36 @@ def diff_gate_reports(before_report: dict[str, Any], after_report: dict[str, Any
     # Verdict logic
     p0_before = int(by_priority["P0_BLOCKER"]["before"] or 0)
     p0_after = int(by_priority["P0_BLOCKER"]["after"] or 0)
-    dfm_fail_increased = comparable and b_fail is not None and a_fail is not None and a_fail > b_fail
-    dfm_fail_decreased = comparable and b_fail is not None and a_fail is not None and a_fail < b_fail
-    xshort_increased = comparable and b_xshort is not None and a_xshort is not None and a_xshort > b_xshort
-    xfail_increased = comparable and b_xfail is not None and a_xfail is not None and a_xfail > b_xfail
+    dfm_fail_increased = comparable and not is_cross_project and b_fail is not None and a_fail is not None and a_fail > b_fail
+    dfm_fail_decreased = comparable and not is_cross_project and b_fail is not None and a_fail is not None and a_fail < b_fail
+    xshort_increased = comparable and not is_cross_project and b_xshort is not None and a_xshort is not None and a_xshort > b_xshort
+    xfail_increased = comparable and not is_cross_project and b_xfail is not None and a_xfail is not None and a_xfail > b_xfail
     exit_regressed = after_exit > before_exit
 
-    if (
+    if is_not_comparable:
+        verdict = "not_comparable"
+        detail = _describe_incomparable_reasons(incomparable_reasons)
+        pair_txt = _format_identity_pair_snippet(b_ident, a_ident)
+        if schema_incompatible:
+            safe_bv = sanitize_untrusted_text(b_ver, max_len=32)
+            safe_av = sanitize_untrusted_text(a_ver, max_len=32)
+            verdict_reason = f"报告不可比：{detail}（schema {safe_bv} vs {safe_av}）"
+        else:
+            verdict_reason = f"报告不可比：{detail} {pair_txt}"
+            if mode == "revision" and not internal_identity_conflict and not any_unselected and not before_fatal and not after_fatal:
+                verdict_reason += "；若确需跨工程横向对照，请显式传入 comparison_mode='cross_project' / --mode cross_project"
+    elif is_cross_project:
+        verdict = "cross_project_comparison"
+        pair_txt = _format_identity_pair_snippet(b_ident, a_ident)
+        verdict_reason = (
+            f"显式跨工程横向对照模式 {pair_txt}（identity_match={identity_match}）；"
+            "已禁用修板进度语义，仅保留数量、DFM 指标与整数分成本横向差值"
+        )
+        if context_consistent is False:
+            verdict_reason += f"；注意：{context_notice}"
+        elif context_consistent is None and context_notice:
+            verdict_reason += f"；说明：{context_notice}"
+    elif (
         after_entered_fatal
         or exit_regressed
         or new_p0_ids
@@ -513,7 +970,10 @@ def diff_gate_reports(before_report: dict[str, Any], after_report: dict[str, Any
         verdict_reason = "；".join(reasons)
     elif not comparable:
         verdict = "unchanged"
-        verdict_reason = f"两份报告均含审计异常或只读失败态（exit_code {before_exit}→{after_exit}，status {before_status}→{after_status}），不可比较阻断修复进度"
+        if before_fatal and after_fatal:
+            verdict_reason = f"两份报告均含审计异常或只读失败态（exit_code {before_exit}→{after_exit}，status {before_status}→{after_status}），不可比较阻断修复进度"
+        else:
+            verdict_reason = f"基准报告含审计异常或只读失败态（exit_code {before_exit}→{after_exit}，status {before_status}→{after_status}），基准结果不完整，不可比较阻断修复进度"
     elif before_exit != 0 and after_exit == 0 and not new_p0_ids and not escalated_to_p0_ids:
         verdict = "improved_to_pass"
         verdict_reason = (
@@ -557,9 +1017,27 @@ def diff_gate_reports(before_report: dict[str, Any], after_report: dict[str, Any
         else:
             verdict_reason = f"两份报告关键门禁指标一致（exit_code={after_exit}）"
 
+    if comparable and not is_cross_project and context_consistent is False:
+        verdict_reason += f"；⚠ {context_notice}"
+
     return {
         "tool": "jlc-fabgate",
+        "comparison_mode": mode,
         "comparable": comparable,
+        "identity_match": identity_match,
+        "identity_confidence": identity_confidence,
+        "incomparable_reasons": incomparable_reasons,
+        "board_identity_comparison": {
+            "before": b_ident,
+            "after": a_ident,
+            "before_source": b_ident_src,
+            "after_source": a_ident_src,
+            "notes": ident_notes,
+        },
+        "context_consistent": context_consistent,
+        "context_changes": context_changes,
+        "context_notice": context_notice,
+        "evaluation_context_comparison": eval_ctx_cmp,
         "verdict": verdict,
         "verdict_reason": verdict_reason,
         "quality_regressions": quality_regressions,
@@ -585,21 +1063,21 @@ def diff_gate_reports(before_report: dict[str, Any], after_report: dict[str, Any
                 "before": b_dfm.get("status") if b_dfm else None,
                 "after": a_dfm.get("status") if a_dfm else None,
             },
-            "fail_count": {"before": b_fail, "after": a_fail, "delta": _int_delta(b_fail, a_fail)},
-            "warn_count": {"before": b_warn, "after": a_warn, "delta": _int_delta(b_warn, a_warn)},
-            "pass_count": {"before": b_pass, "after": a_pass, "delta": _int_delta(b_pass, a_pass)},
+            "fail_count": {"before": b_fail, "after": a_fail, "delta": _maybe_int_delta(b_fail, a_fail)},
+            "warn_count": {"before": b_warn, "after": a_warn, "delta": _maybe_int_delta(b_warn, a_warn)},
+            "pass_count": {"before": b_pass, "after": a_pass, "delta": _maybe_int_delta(b_pass, a_pass)},
             "checks": checks_delta,
             "min_edge_clearance_mm": {
                 "before": b_edge,
                 "after": a_edge,
                 "delta_mm": edge_delta,
             },
-            "cross_net_short_count": {"before": b_xshort, "after": a_xshort, "delta": _int_delta(b_xshort, a_xshort)},
-            "cross_net_clearance_fail_count": {"before": b_xfail, "after": a_xfail, "delta": _int_delta(b_xfail, a_xfail)},
-            "cross_net_clearance_warn_count": {"before": b_xwarn, "after": a_xwarn, "delta": _int_delta(b_xwarn, a_xwarn)},
-            "cross_net_raw_warn_pair_count": {"before": b_xraw_warn, "after": a_xraw_warn, "delta": _int_delta(b_xraw_warn, a_xraw_warn)},
-            "cross_net_grouped_warn_count": {"before": b_xgrp_warn, "after": a_xgrp_warn, "delta": _int_delta(b_xgrp_warn, a_xgrp_warn)},
-            "cross_net_raw_fail_pair_count": {"before": b_xraw_fail, "after": a_xraw_fail, "delta": _int_delta(b_xraw_fail, a_xraw_fail)},
+            "cross_net_short_count": {"before": b_xshort, "after": a_xshort, "delta": _maybe_int_delta(b_xshort, a_xshort)},
+            "cross_net_clearance_fail_count": {"before": b_xfail, "after": a_xfail, "delta": _maybe_int_delta(b_xfail, a_xfail)},
+            "cross_net_clearance_warn_count": {"before": b_xwarn, "after": a_xwarn, "delta": _maybe_int_delta(b_xwarn, a_xwarn)},
+            "cross_net_raw_warn_pair_count": {"before": b_xraw_warn, "after": a_xraw_warn, "delta": _maybe_int_delta(b_xraw_warn, a_xraw_warn)},
+            "cross_net_grouped_warn_count": {"before": b_xgrp_warn, "after": a_xgrp_warn, "delta": _maybe_int_delta(b_xgrp_warn, a_xgrp_warn)},
+            "cross_net_raw_fail_pair_count": {"before": b_xraw_fail, "after": a_xraw_fail, "delta": _maybe_int_delta(b_xraw_fail, a_xraw_fail)},
             "min_cross_net_clearance_mm": {
                 "before": b_xclr,
                 "after": a_xclr,
@@ -608,12 +1086,12 @@ def diff_gate_reports(before_report: dict[str, Any], after_report: dict[str, Any
             "routed_net_count": {
                 "before": b_routed,
                 "after": a_routed,
-                "delta": _int_delta(b_routed, a_routed),
+                "delta": _maybe_int_delta(b_routed, a_routed),
             },
             "total_net_count": {
                 "before": b_total_net,
                 "after": a_total_net,
-                "delta": _int_delta(b_total_net, a_total_net),
+                "delta": _maybe_int_delta(b_total_net, a_total_net),
             },
         },
         "cost_delta_fen": cost_delta_fen,
@@ -629,78 +1107,167 @@ def _fmt_signed_fen(val: int | None) -> str:
     return money(val)
 
 
+def _md_table_code(value: Any, max_len: int = 64) -> str:
+    if value is None:
+        return "—"
+    cleaned = sanitize_markdown_code(value, max_len=max_len)
+    if not cleaned:
+        return "—"
+    escaped = re.sub(r"(\\*)\|", lambda m: ("\\" * (len(m.group(1)) * 2 + 1)) + "|", cleaned)
+    return "`" + escaped + "`"
+
+
 def render_diff_markdown(diff_result: dict[str, Any]) -> str:
     """Render structured `diff_gate_reports` result as safe Chinese Markdown."""
+    mode = str(diff_result.get("comparison_mode") or "revision")
+    verdict = str(diff_result.get("verdict") or "")
+    is_not_comparable = verdict == "not_comparable"
+    not_comparable_deltas = not bool(diff_result.get("comparable", True))
+    is_cross_project = mode == "cross_project" or verdict == "cross_project_comparison"
+    non_revision_wording = is_not_comparable or is_cross_project
+
+    if is_not_comparable:
+        title = "# JLC FabGate 审计报告不可比说明（not_comparable）"
+        col_before, col_after = "基准报告", "对照报告"
+    elif is_cross_project:
+        title = "# JLC FabGate 跨工程横向对照报告（cross_project_comparison）"
+        col_before, col_after = "工程 A", "工程 B"
+    else:
+        title = "# JLC FabGate 修板前后差异评估报告（diff_gate_reports）"
+        col_before, col_after = "修板前", "修板后"
+
     et = diff_result["exit_code_transition"]
     ad = diff_result["actions_delta"]
     dd = diff_result["dfm_delta"]
     cd = diff_result["cost_delta_fen"]
+    bic = diff_result.get("board_identity_comparison") or {}
+    b_ident = bic.get("before") or {}
+    a_ident = bic.get("after") or {}
+
+    st_before = diff_result["status_transition"]["before"]
+    st_after = diff_result["status_transition"]["after"]
     lines: list[str] = [
-        "# JLC FabGate 修板前后差异评估报告（diff_gate_reports）",
+        title,
         "",
         f"> **{DATA_TRUST_NOTICE}**",
         "",
-        f"- **综合结论（verdict）**：`{diff_result['verdict']}` — {ensure_markdown_escaped(diff_result.get('verdict_reason', ''), 240)}",
-        f"- **退出码跃迁**：`{et['before']}` → `{et['after']}`（状态 `{diff_result['status_transition']['before']}` → `{diff_result['status_transition']['after']}`）",
-        "",
-        "## 一、agent_actions 演进统计",
-        f"- 已消除 `{ad['resolved_count']}` 项 · 留存 `{ad['remaining_count']}` 项 · 新增 `{ad['newly_introduced_count']}` 项",
-        "",
-        "| 优先级 | 修板前 | 修板后 | 变化 |",
-        "| --- | :---: | :---: | :---: |",
+        f"- **比较模式（comparison_mode）**：`{sanitize_markdown_code(mode, 32)}`",
+        f"- **综合结论（verdict）**：`{sanitize_markdown_code(verdict, 48)}` — {ensure_markdown_escaped(diff_result.get('verdict_reason', ''), 320)}",
+        f"- **退出码对比**：`{et['before']}` → `{et['after']}`"
+        f"（状态 `{sanitize_markdown_code('None' if st_before is None else st_before, 32)}` → "
+        f"`{sanitize_markdown_code('None' if st_after is None else st_after, 32)}`）",
+        f"- **身份匹配**：`identity_match={str(bool(diff_result.get('identity_match'))).lower()}`"
+        f"（`identity_confidence={sanitize_markdown_code(diff_result.get('identity_confidence', 'none'), 16)}`）",
     ]
+    inc_reasons = diff_result.get("incomparable_reasons") or []
+    if inc_reasons:
+        safe_reasons = ", ".join(f"`{sanitize_markdown_code(r, 48)}`" for r in inc_reasons)
+        lines.append(f"- **不可比原因**：{safe_reasons}")
+
+    ctx_consistent = diff_result.get("context_consistent")
+    ctx_notice = str(diff_result.get("context_notice") or "")
+    if ctx_consistent is True:
+        ctx_label = "一致（5 项核心哈希与版本均相等）"
+    elif ctx_consistent is False:
+        ctx_label = "已变更（差异可能来源于配置/规则/料库变化）"
+    else:
+        ctx_label = "无法核验（存在缺失 evaluation_context 的报告）"
+    lines.append(f"- **评估上下文一致性**：`{ctx_consistent}` — {ctx_label}")
+    if ctx_notice:
+        lines.append(f"  - **上下文提醒**：{ensure_markdown_escaped(ctx_notice, 260)}")
+    for chg in diff_result.get("context_changes") or []:
+        lines.append(
+            f"  - `{sanitize_markdown_code(chg.get('field', ''), 40)}`："
+            f"{_md_table_code(chg.get('before'), 72)} → {_md_table_code(chg.get('after'), 72)}"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## 身份核对表（board_identity）",
+            f"- 身份来源：{col_before} `{sanitize_markdown_code(bic.get('before_source', 'missing'), 32)}` · "
+            f"{col_after} `{sanitize_markdown_code(bic.get('after_source', 'missing'), 32)}`",
+            "",
+            f"| 身份字段 | {col_before} | {col_after} |",
+            "| --- | --- | --- |",
+        ]
+    )
+    for fk in BOARD_IDENTITY_FIELDS:
+        lines.append(f"| `{fk}` | {_md_table_code(b_ident.get(fk), 64)} | {_md_table_code(a_ident.get(fk), 64)} |")
+    for note in bic.get("notes") or []:
+        lines.append(f"- 备注：{ensure_markdown_escaped(note, 200)}")
+
+    lines.extend(["", "## 一、agent_actions 统计"])
+    if is_not_comparable:
+        lines.append("- **不可比安全归零**：不计算消除、留存、新增动作及差值。")
+    elif is_cross_project:
+        lines.append("- **跨工程横向对照**：已禁用修板进度语义，不判定消除、留存、新增或升级动作；下表仅展示动作数量横向差值。")
+    else:
+        lines.append(f"- 已消除 `{ad['resolved_count']}` 项 · 留存 `{ad['remaining_count']}` 项 · 新增 `{ad['newly_introduced_count']}` 项")
+    lines.extend(
+        [
+            "",
+            f"| 优先级 | {col_before} | {col_after} | 变化 |",
+            "| --- | :---: | :---: | :---: |",
+        ]
+    )
     for prio in PRIORITIES:
         row = ad["by_priority"][prio]
         delta_v = row["delta"]
         delta_s = "不可比" if delta_v is None else (f"+{delta_v}" if delta_v > 0 else str(delta_v))
         lines.append(f"| `{prio}` | {row['before']} | {row['after']} | `{delta_s}` |")
 
-    if diff_result.get("quality_regressions"):
-        lines.append("")
-        lines.append("### 质量/物理指标恶化提示")
-        for qr in diff_result["quality_regressions"]:
-            lines.append(f"- {ensure_markdown_escaped(qr, 220)}")
+    if not non_revision_wording:
+        if diff_result.get("quality_regressions"):
+            lines.append("")
+            lines.append("### 质量/物理指标恶化提示")
+            for qr in diff_result["quality_regressions"]:
+                lines.append(f"- {ensure_markdown_escaped(qr, 220)}")
 
-    if ad.get("escalated_actions"):
-        lines.append("")
-        lines.append("### 优先级升级动作")
-        for item in ad["escalated_actions"][:20]:
-            lines.append(
-                f"- `{sanitize_markdown_code(item['action_id'], 48)}` "
-                f"`{item['before_priority']}` → `{item['after_priority']}` "
-                f"(`{sanitize_markdown_code(item['before_rule_code'], 32)}` → `{sanitize_markdown_code(item['after_rule_code'], 32)}`)"
-            )
+        if ad.get("escalated_actions"):
+            lines.append("")
+            lines.append("### 优先级升级动作")
+            for item in ad["escalated_actions"][:20]:
+                lines.append(
+                    f"- `{sanitize_markdown_code(item['action_id'], 48)}` "
+                    f"`{item['before_priority']}` → `{item['after_priority']}` "
+                    f"(`{sanitize_markdown_code(item['before_rule_code'], 32)}` → `{sanitize_markdown_code(item['after_rule_code'], 32)}`)"
+                )
 
-    if ad.get("resolved_details"):
-        lines.append("")
-        lines.append("### 已消除动作")
-        for item in ad["resolved_details"][:20]:
-            lines.append(
-                f"- [{item['priority']}] `{sanitize_markdown_code(item['action_id'], 48)}` "
-                f"(`{sanitize_markdown_code(item['rule_code'], 48)}`): {ensure_markdown_escaped(item['summary'], 220)}"
-            )
-    if ad.get("newly_introduced_details"):
-        lines.append("")
-        lines.append("### 新增动作")
-        for item in ad["newly_introduced_details"][:20]:
-            lines.append(
-                f"- [{item['priority']}] `{sanitize_markdown_code(item['action_id'], 48)}` "
-                f"(`{sanitize_markdown_code(item['rule_code'], 48)}`): {ensure_markdown_escaped(item['summary'], 220)}"
-            )
+        if ad.get("resolved_details"):
+            lines.append("")
+            lines.append("### 已消除动作")
+            for item in ad["resolved_details"][:20]:
+                lines.append(
+                    f"- [{item['priority']}] `{sanitize_markdown_code(item['action_id'], 48)}` "
+                    f"(`{sanitize_markdown_code(item['rule_code'], 48)}`): {ensure_markdown_escaped(item['summary'], 220)}"
+                )
+        if ad.get("newly_introduced_details"):
+            lines.append("")
+            lines.append("### 新增动作")
+            for item in ad["newly_introduced_details"][:20]:
+                lines.append(
+                    f"- [{item['priority']}] `{sanitize_markdown_code(item['action_id'], 48)}` "
+                    f"(`{sanitize_markdown_code(item['rule_code'], 48)}`): {ensure_markdown_escaped(item['summary'], 220)}"
+                )
 
+    edge_delta_s = (
+        f"（Δ `{dd['min_edge_clearance_mm']['delta_mm']:+.5f}` mm）"
+        if dd["min_edge_clearance_mm"]["delta_mm"] is not None
+        else ("（不可比）" if not_comparable_deltas else "")
+    )
+    dfm_st_before = dd["status_transition"]["before"]
+    dfm_st_after = dd["status_transition"]["after"]
     lines.extend(
         [
             "",
-            "## 二、PCB DFM 状态跃迁",
-            f"- **总体状态**：`{dd['status_transition']['before']}` → `{dd['status_transition']['after']}`"
+            "## 二、PCB DFM 状态对照",
+            f"- **总体状态**：`{sanitize_markdown_code('None' if dfm_st_before is None else dfm_st_before, 32)}` → "
+            f"`{sanitize_markdown_code('None' if dfm_st_after is None else dfm_st_after, 32)}`"
             f"（FAIL `{dd['fail_count']['before']}`→`{dd['fail_count']['after']}`，"
             f"WARN `{dd['warn_count']['before']}`→`{dd['warn_count']['after']}`）",
             f"- **最小板边铜距**：`{dd['min_edge_clearance_mm']['before']}` → `{dd['min_edge_clearance_mm']['after']}` mm"
-            + (
-                f"（Δ `{dd['min_edge_clearance_mm']['delta_mm']:+.5f}` mm）"
-                if dd["min_edge_clearance_mm"]["delta_mm"] is not None
-                else ""
-            ),
+            + edge_delta_s,
             f"- **DFM-05 跨网指标**：短路 `{dd['cross_net_short_count']['before']}`→`{dd['cross_net_short_count']['after']}`，"
             f"FAIL `{dd['cross_net_clearance_fail_count']['before']}`→`{dd['cross_net_clearance_fail_count']['after']}`，"
             f"WARN（聚合）`{dd['cross_net_clearance_warn_count']['before']}`→`{dd['cross_net_clearance_warn_count']['after']}`，"
@@ -708,20 +1275,26 @@ def render_diff_markdown(diff_result: dict[str, Any]) -> str:
             f"最小跨网距 `{dd['min_cross_net_clearance_mm']['before']}`→`{dd['min_cross_net_clearance_mm']['after']}` mm",
             f"- **连通网络数**：`{dd['routed_net_count']['before']}` → `{dd['routed_net_count']['after']}`",
             "",
-            "| 规则 | 修板前 | 修板后 | 是否变化 |",
+            f"| 规则 | {col_before} | {col_after} | 是否变化 |",
             "| --- | :---: | :---: | :---: |",
         ]
     )
     for rid, info in sorted(dd["checks"].items()):
-        lines.append(f"| `{rid}` | `{info['before']}` | `{info['after']}` | `{'是' if info['changed'] else '否'}` |")
+        chg_s = "不可比" if info["changed"] is None else ("是" if info["changed"] else "否")
+        lines.append(
+            f"| {_md_table_code(rid, 32)} | {_md_table_code(info['before'], 32)} | {_md_table_code(info['after'], 32)} | `{chg_s}` |"
+        )
+
+    def _cost_line(val: int | None) -> str:
+        return "不可比（None）" if (not_comparable_deltas and val is None) else _fmt_signed_fen(val)
 
     lines.extend(
         [
             "",
             "## 三、整数分成本变化（cost_delta_fen）",
-            f"- 经济型起步+换料小计变化：`{_fmt_signed_fen(cd['eco_subtotal_delta_fen'])}`",
-            f"- 安全平替后小计变化：`{_fmt_signed_fen(cd['eco_after_safe_swap_delta_fen'])}`",
-            f"- 可安全省钱金额变化：`{_fmt_signed_fen(cd['total_safe_saving_delta_fen'])}`",
+            f"- 经济型起步+换料小计差值：`{_cost_line(cd['eco_subtotal_delta_fen'])}`",
+            f"- 安全平替后小计差值：`{_cost_line(cd['eco_after_safe_swap_delta_fen'])}`",
+            f"- 可安全省钱金额差值：`{_cost_line(cd['total_safe_saving_delta_fen'])}`",
         ]
     )
     return "\n".join(lines)

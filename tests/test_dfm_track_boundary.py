@@ -201,7 +201,7 @@ class DfmTrackBoundaryTest(unittest.TestCase):
                     _line_track_mm("t2", "NET_A", turn_x_mm, 25.0, turn_x_mm, 15.0, width_mm=0.25),
                     _line_track_mm("t3", "NET_A", turn_x_mm, 15.0, 20.0, 15.0, width_mm=0.25),
                 ]
-                return _write_eprj3(root, pcb, name=label)
+                return _write_eprj3(root, pcb, name="f01_track_board")
 
             inside_root = build_case("f01_inside", 500.0 * MIL_TO_MM)   # +12.70 mm
             outside_root = build_case("f01_outside", -100.0 * MIL_TO_MM)  # -2.54 mm

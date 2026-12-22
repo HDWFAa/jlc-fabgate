@@ -279,8 +279,8 @@ class PolicyCrossEntryTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             order_path = self._write_order(td_path, "order_eco.json", order)
-            p_999 = _make_clean_board(td_path / "b_999", "b_999", 9.99, 50.0)
-            p_100 = _make_clean_board(td_path / "b_100", "b_100", 10.00, 50.0)
+            p_999 = _make_clean_board(td_path / "b_999", "small_board_f02", 9.99, 50.0)
+            p_100 = _make_clean_board(td_path / "b_100", "small_board_f02", 10.00, 50.0)
 
             h_999 = compute_dir_sha256(p_999)
             h_100 = compute_dir_sha256(p_100)

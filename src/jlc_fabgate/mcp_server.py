@@ -166,8 +166,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "diff_gate_reports",
         "description": (
-            "对比修板前后两份 audit_board JSON 报告（JSON 对象或本地 JSON 文件路径），"
-            "精确量化 exit_code 跃迁、agent_actions 消除/新增/留存、DFM-01–DFM-05 子项变化与整数分费用差值（绝不浮点除法）。"
+            "对比两份 audit_board JSON 报告（JSON 对象或本地 JSON 文件路径），"
+            "默认 comparison_mode='revision' 强制校验同一工程与同一板卡身份并核验评估上下文变更（异工程/异板返回 not_comparable）；"
+            "如需跨工程横向对照请显式传入 comparison_mode='cross_project'（禁用修板语义，仅保留数量、DFM 指标与整数分成本横向差值）。"
         ),
         "inputSchema": {
             "type": "object",
@@ -179,6 +180,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "after_report": {
                     "oneOf": [{"type": "object"}, {"type": "string"}],
                     "description": "修板后的 audit_board 报告 JSON 对象或本地 JSON 文件路径",
+                },
+                "comparison_mode": {
+                    "type": "string",
+                    "enum": ["revision", "cross_project"],
+                    "default": "revision",
+                    "description": "比较模式：revision（默认，同工程同板修订校验）或 cross_project（显式跨工程横向对照，禁用修板语义）",
                 },
                 "format": {
                     "type": "string",
@@ -226,7 +233,9 @@ def _dispatch_with_exit_code(name: str, arguments: Any) -> tuple[Any, bool, int]
             raise ValueError("缺少必填参数：after_report")
         before = load_gate_report_input(args["before_report"], label="before_report")
         after = load_gate_report_input(args["after_report"], label="after_report")
-        res = _diff_gate_reports(before, after)
+        raw_mode = args.get("comparison_mode")
+        comparison_mode = "revision" if raw_mode is None else raw_mode
+        res = _diff_gate_reports(before, after, comparison_mode=comparison_mode)
         if fmt == "md":
             return render_diff_markdown(res), False, EXIT_OK
         return res, False, EXIT_OK

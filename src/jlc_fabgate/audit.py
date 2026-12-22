@@ -9,14 +9,14 @@ from typing import Any
 
 from . import EXIT_ERROR, __version__
 from .bom import load_catalog_overrides
-from .catalog import OfflineCatalog
+from .catalog import DEFAULT_CATALOG_PATH, OfflineCatalog
 from .cost import analyze_bom_cost, load_rates, money
 from .dfm import check_pcb_dfm
 from .eval_harness import compute_eval_metrics, evaluate_electrical_margins, finalize_eval_metrics
 from .guardrails import check_safety_guardrails
 from .parser import compute_dir_sha256, inspect_eprj3
 from .policy import GateDecision, GateReason, decide_audit
-from .rules import check_fab_gates
+from .rules import DEFAULT_RULES_PATH, check_fab_gates
 from .validation import (
     DATA_TRUST_NOTICE,
     NATIVE_DRC_REQUIRED_NOTICE,
@@ -30,6 +30,8 @@ from .validation import (
     validate_override_path,
     validate_project_path,
 )
+
+REPORT_SCHEMA_VERSION = "1.2"
 
 _PRIORITY_RANK = {
     "P0_BLOCKER": 0,
@@ -863,6 +865,104 @@ def _reconcile_guardrails_with_cost(guardrails: dict[str, Any], bom_cost: dict[s
     guardrails["summary"]["savings_reconciled_by_cost_engine"] = True
 
 
+def _clean_identity_value(value: Any) -> str | None:
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped or None
+    return None
+
+
+def _build_board_identity(inspection: dict[str, Any] | None) -> dict[str, str | None]:
+    """Extract deterministic board identity header without filesystem paths or timestamps."""
+    insp = inspection if isinstance(inspection, dict) else {}
+    sb = insp.get("selected_board") if isinstance(insp.get("selected_board"), dict) else None
+    project_uuid = _clean_identity_value(insp.get("project_uuid"))
+    project_name = _clean_identity_value(insp.get("project_name"))
+    if sb is None:
+        return {
+            "project_uuid": project_uuid,
+            "project_name": project_name,
+            "board_uuid": None,
+            "selected_board_id": None,
+            "board_name": None,
+            "pcb_title": None,
+            "pcb_file": None,
+        }
+    board_title = _clean_identity_value(sb.get("board_title"))
+    pcb_title = _clean_identity_value(sb.get("pcb_title"))
+    return {
+        "project_uuid": project_uuid,
+        "project_name": project_name,
+        "board_uuid": _clean_identity_value(sb.get("pcb_uuid")),
+        "selected_board_id": _clean_identity_value(sb.get("board_id")),
+        "board_name": board_title or pcb_title,
+        "pcb_title": pcb_title,
+        "pcb_file": _clean_identity_value(sb.get("pcb_file")),
+    }
+
+
+def _sha256_file(path: Path | None, *, normalize_lf: bool = False) -> str | None:
+    if path is None:
+        return None
+    try:
+        if not path.is_file():
+            return None
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    if normalize_lf:
+        raw = raw.replace(b"\r\n", b"\n")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _build_evaluation_context(
+    validated_order: dict[str, Any],
+    *,
+    rules_path: Path | None,
+    catalog_path: Path | None,
+    override_path: Path | None,
+    fab_gates: dict[str, Any] | None = None,
+) -> dict[str, str | None]:
+    """Compute deterministic evaluation context hashes (called strictly before `_check_readonly_after`)."""
+    eff_rules_path = rules_path or DEFAULT_RULES_PATH
+    eff_catalog_path = catalog_path or DEFAULT_CATALOG_PATH
+    rules_raw_lf: bytes | None = None
+    rules_sha256: str | None = None
+    try:
+        if eff_rules_path.is_file():
+            rules_raw_lf = eff_rules_path.read_bytes().replace(b"\r\n", b"\n")
+            rules_sha256 = hashlib.sha256(rules_raw_lf).hexdigest()
+    except OSError:
+        rules_raw_lf = None
+        rules_sha256 = None
+
+    rules_version = _clean_identity_value(fab_gates.get("rules_version")) if isinstance(fab_gates, dict) else None
+    if rules_version is None and rules_raw_lf is not None:
+        try:
+            rules_data = json.loads(rules_raw_lf.decode("utf-8-sig"))
+            if isinstance(rules_data, dict):
+                rules_version = _clean_identity_value(rules_data.get("version")) or _clean_identity_value(
+                    rules_data.get("rules_version")
+                )
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            rules_version = None
+
+    order_canonical = json.dumps(
+        validated_order,
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        default=str,
+    ).encode("utf-8")
+    return {
+        "rules_version": rules_version,
+        "rules_sha256": rules_sha256,
+        "catalog_snapshot_sha256": _sha256_file(eff_catalog_path, normalize_lf=False),
+        "order_config_sha256": hashlib.sha256(order_canonical).hexdigest(),
+        "override_sha256": _sha256_file(override_path, normalize_lf=True) if override_path is not None else None,
+    }
+
+
 def _check_readonly_after(
     p: Path, sha_before: str | None, verify_readonly_sha256: bool
 ) -> tuple[str | None, bool | None]:
@@ -893,10 +993,13 @@ def audit_board(
     sha_before = compute_dir_sha256(p) if (verify_readonly_sha256 and p.exists()) else None
 
     inspection = inspect_eprj3(p, board_id=validated_board)
+    board_identity = _build_board_identity(inspection)
 
     common_meta = {
         "tool": "jlc-fabgate",
         "version": __version__,
+        "report_schema_version": REPORT_SCHEMA_VERSION,
+        "board_identity": board_identity,
         "uncovered_checks": list(UNCOVERED_CHECKS),
         "requires_native_drc": True,
         "coverage_notice": NATIVE_DRC_REQUIRED_NOTICE,
@@ -904,10 +1007,17 @@ def audit_board(
     }
 
     if inspection["status"] == "error":
+        evaluation_context = _build_evaluation_context(
+            validated_order,
+            rules_path=rules_path,
+            catalog_path=catalog_path,
+            override_path=validated_override,
+        )
         sha_after, readonly_ok = _check_readonly_after(p, sha_before, verify_readonly_sha256)
         if readonly_ok is False:
             return {
                 **common_meta,
+                "evaluation_context": evaluation_context,
                 "exit_code": EXIT_ERROR,
                 "status": "readonly_violation",
                 "gate_decision": _readonly_violation_decision(sha_before, sha_after),
@@ -927,6 +1037,7 @@ def audit_board(
         actions = _build_agent_actions(inspection, None, None, None, None)
         return {
             **common_meta,
+            "evaluation_context": evaluation_context,
             "exit_code": early_decision.exit_code,
             "status": early_decision.status,
             "gate_decision": early_decision.to_dict(),
@@ -944,10 +1055,17 @@ def audit_board(
         }
 
     if inspection["status"] == "needs_board_selection":
+        evaluation_context = _build_evaluation_context(
+            validated_order,
+            rules_path=rules_path,
+            catalog_path=catalog_path,
+            override_path=validated_override,
+        )
         sha_after, readonly_ok = _check_readonly_after(p, sha_before, verify_readonly_sha256)
         if readonly_ok is False:
             return {
                 **common_meta,
+                "evaluation_context": evaluation_context,
                 "exit_code": EXIT_ERROR,
                 "status": "readonly_violation",
                 "gate_decision": _readonly_violation_decision(sha_before, sha_after),
@@ -967,6 +1085,7 @@ def audit_board(
         actions = _build_agent_actions(inspection, None, None, None, None)
         return {
             **common_meta,
+            "evaluation_context": evaluation_context,
             "exit_code": early_decision.exit_code,
             "status": early_decision.status,
             "gate_decision": early_decision.to_dict(),
@@ -1034,9 +1153,17 @@ def audit_board(
     # Unified release decision via policy.py (single source of truth):
     # - electrical_margins is advisory-only and MUST NOT alter exit_code.
     decision = decide_audit(inspection, fab_gates, pcb_dfm, guardrails, bom_cost)
+    evaluation_context = _build_evaluation_context(
+        validated_order,
+        rules_path=rules_path,
+        catalog_path=catalog_path,
+        override_path=validated_override,
+        fab_gates=fab_gates,
+    )
 
     result: dict[str, Any] = {
         **common_meta,
+        "evaluation_context": evaluation_context,
         "uncovered_checks": list(pcb_dfm.get("uncovered_checks") or UNCOVERED_CHECKS),
         "exit_code": decision.exit_code,
         "status": decision.status,
@@ -1064,6 +1191,7 @@ def audit_board(
         # P0-08: halt all swap/modification suggestions immediately when input directory changed.
         return {
             **common_meta,
+            "evaluation_context": evaluation_context,
             "exit_code": EXIT_ERROR,
             "status": "readonly_violation",
             "gate_decision": _readonly_violation_decision(sha_before, sha_after),

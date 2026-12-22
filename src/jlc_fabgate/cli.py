@@ -184,7 +184,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
 def _cmd_diff(args: argparse.Namespace) -> int:
     before = load_gate_report_input(args.before, label="before_report")
     after = load_gate_report_input(args.after, label="after_report")
-    diff_res = diff_gate_reports(before, after)
+    diff_res = diff_gate_reports(before, after, comparison_mode=args.mode)
     if args.format == "md":
         print(render_diff_markdown(diff_res))
     else:
@@ -326,6 +326,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_diff.add_argument("before", type=Path, help="修板前 audit JSON 报告路径")
     p_diff.add_argument("after", type=Path, help="修板后 audit JSON 报告路径")
+    p_diff.add_argument(
+        "--mode",
+        choices=["revision", "cross_project"],
+        default="revision",
+        help="比较模式：revision（默认，校验同工程同板身份与上下文）或 cross_project（显式跨工程横向对照）",
+    )
     p_diff.add_argument("--format", choices=["json", "md"], default="json", help="输出格式（默认 json，与 MCP 对齐）")
     p_diff.set_defaults(func=_cmd_diff)
 

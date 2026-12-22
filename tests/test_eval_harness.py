@@ -32,6 +32,9 @@ from jlc_fabgate.parser import compute_dir_sha256
 from test_parser import _make_minimal_eprj3, _rec
 
 
+_DEFAULT_BOARD_SENTINEL = object()
+
+
 def _sample_report(
     *,
     exit_code: int = 0,
@@ -48,15 +51,28 @@ def _sample_report(
     eco_subtotal_fen: int | None = 9000,
     eco_after_fen: int | None = 5000,
     saving_fen: int | None = 4000,
+    project_name: str = "demo_proj",
+    selected_board: dict | None | object = _DEFAULT_BOARD_SENTINEL,
 ) -> dict:
     checks_map = dfm_checks or {f"DFM-0{i}": "PASS" for i in range(1, 6)}
+    insp: dict = {"project_name": project_name}
+    if selected_board is _DEFAULT_BOARD_SENTINEL:
+        insp["selected_board"] = {
+            "board_id": "b1",
+            "board_title": "DemoBoard",
+            "pcb_uuid": "uuid-DemoBoard",
+            "pcb_title": "PCB1",
+            "pcb_file": "pcb/PCB1.epcb2",
+        }
+    elif selected_board is not None:
+        insp["selected_board"] = selected_board
     return {
         "tool": "jlc-fabgate",
         "version": "1.1.0",
         "exit_code": exit_code,
         "status": status,
         "readonly_sha256_verified": True,
-        "inspection": {"project_name": "demo_proj"},
+        "inspection": insp,
         "pcb_dfm": {
             "status": dfm_status,
             "summary": {
@@ -269,10 +285,14 @@ class EvalHarnessTest(unittest.TestCase):
             self.assertTrue(mcp_bad["result"]["isError"])
             self.assertEqual(mcp_bad["result"]["_meta"]["exit_code"], 3)
 
-            # CLI vs MCP exact 1-to-1 JSON parity (both path mode and dict mode)
-            cli_ok = self._run_cli("diff", str(b_path), str(a_path), "--format", "json")
-            self.assertEqual(cli_ok.returncode, 0, cli_ok.stderr)
-            cli_json = json.loads(cli_ok.stdout)
+            # CLI vs MCP exact 1-to-1 JSON parity: default revision mode blocks fixture6 vs fixture1 (F03)
+            cli_nc = self._run_cli("diff", str(b_path), str(a_path), "--format", "json")
+            self.assertEqual(cli_nc.returncode, 0, cli_nc.stderr)
+            cli_nc_json = json.loads(cli_nc.stdout)
+            self.assertFalse(cli_nc_json["comparable"])
+            self.assertFalse(cli_nc_json["identity_match"])
+            self.assertEqual(cli_nc_json["verdict"], "not_comparable")
+            self.assertEqual(cli_nc_json["actions_delta"]["resolved"], [])
 
             mcp_dict = handle_jsonrpc_message(
                 {
@@ -287,7 +307,7 @@ class EvalHarnessTest(unittest.TestCase):
             )
             self.assertFalse(mcp_dict["result"]["isError"])
             self.assertEqual(mcp_dict["result"]["_meta"]["exit_code"], 0)
-            self.assertEqual(cli_json, json.loads(mcp_dict["result"]["content"][0]["text"]))
+            self.assertEqual(cli_nc_json, json.loads(mcp_dict["result"]["content"][0]["text"]))
 
             mcp_path = handle_jsonrpc_message(
                 {
@@ -301,7 +321,7 @@ class EvalHarnessTest(unittest.TestCase):
                 }
             )
             self.assertFalse(mcp_path["result"]["isError"])
-            self.assertEqual(cli_json, json.loads(mcp_path["result"]["content"][0]["text"]))
+            self.assertEqual(cli_nc_json, json.loads(mcp_path["result"]["content"][0]["text"]))
 
             mcp_md = handle_jsonrpc_message(
                 {
@@ -315,7 +335,87 @@ class EvalHarnessTest(unittest.TestCase):
                 }
             )
             self.assertFalse(mcp_md["result"]["isError"])
-            self.assertIn("improved_to_pass", mcp_md["result"]["content"][0]["text"])
+            self.assertIn("not_comparable", mcp_md["result"]["content"][0]["text"])
+            self.assertNotIn("improved_to_pass", mcp_md["result"]["content"][0]["text"])
+
+            # Explicit cross_project mode: CLI --mode cross_project vs MCP comparison_mode="cross_project"
+            cli_xp = self._run_cli("diff", str(b_path), str(a_path), "--mode", "cross_project", "--format", "json")
+            self.assertEqual(cli_xp.returncode, 0, cli_xp.stderr)
+            cli_xp_json = json.loads(cli_xp.stdout)
+            self.assertTrue(cli_xp_json["comparable"])
+            self.assertFalse(cli_xp_json["identity_match"])
+            self.assertEqual(cli_xp_json["verdict"], "cross_project_comparison")
+            self.assertEqual(cli_xp_json["actions_delta"]["resolved"], [])
+
+            mcp_xp = handle_jsonrpc_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "diff_gate_reports",
+                        "arguments": {
+                            "before_report": str(b_path),
+                            "after_report": str(a_path),
+                            "comparison_mode": "cross_project",
+                            "format": "json",
+                        },
+                    },
+                }
+            )
+            self.assertFalse(mcp_xp["result"]["isError"])
+            self.assertEqual(mcp_xp["result"]["_meta"]["exit_code"], 0)
+            self.assertEqual(cli_xp_json, json.loads(mcp_xp["result"]["content"][0]["text"]))
+
+            # Same-project revision before/after: CLI vs MCP 1-to-1 parity returns improved_to_pass
+            proj_rev = _make_minimal_eprj3(tmp / "rev_parity")
+            pcb_rev = proj_rev / "pcb" / "PCB1.epcb2"
+            orig_pcb = pcb_rev.read_text(encoding="utf-8")
+            pcb_rev.write_text(
+                orig_pcb
+                + "\n"
+                + _rec(
+                    {"type": "VIA", "ticket": 900, "id": "via-edge"},
+                    {"layerId": 1, "centerX": 5, "centerY": 500, "diameter": 24, "drill": 12, "net": "GND"},
+                ),
+                encoding="utf-8",
+            )
+            rev_before = audit_board(proj_rev, order_config={"full_reel_coupon_k": 0})
+            pcb_rev.write_text(
+                orig_pcb
+                + "\n"
+                + _rec(
+                    {"type": "VIA", "ticket": 901, "id": "via-edge"},
+                    {"layerId": 1, "centerX": 400, "centerY": 500, "diameter": 24, "drill": 12, "net": "GND"},
+                ),
+                encoding="utf-8",
+            )
+            rev_after = audit_board(proj_rev, order_config={"full_reel_coupon_k": 0})
+            rb_path = tmp / "rev_before.json"
+            ra_path = tmp / "rev_after.json"
+            rb_path.write_text(json.dumps(rev_before, ensure_ascii=False), encoding="utf-8")
+            ra_path.write_text(json.dumps(rev_after, ensure_ascii=False), encoding="utf-8")
+
+            cli_rev = self._run_cli("diff", str(rb_path), str(ra_path), "--format", "json")
+            self.assertEqual(cli_rev.returncode, 0, cli_rev.stderr)
+            cli_rev_json = json.loads(cli_rev.stdout)
+            self.assertTrue(cli_rev_json["comparable"])
+            self.assertTrue(cli_rev_json["identity_match"])
+            self.assertEqual(cli_rev_json["verdict"], "improved_to_pass")
+
+            mcp_rev = handle_jsonrpc_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "diff_gate_reports",
+                        "arguments": {"before_report": str(rb_path), "after_report": str(ra_path), "format": "json"},
+                    },
+                }
+            )
+            self.assertFalse(mcp_rev["result"]["isError"])
+            self.assertEqual(cli_rev_json, json.loads(mcp_rev["result"]["content"][0]["text"]))
 
     def test_e2e_temp_project_fail_to_pass_evolution(self):
         """Construct a real .eprj3 board with an edge-clearance FAIL, fix the pad in-place on temp copy, assert improved_to_pass."""

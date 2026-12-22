@@ -2375,6 +2375,8 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
 
     project_name = str(idx.get("name") or index_path.stem)
     profile = idx.get("profile") if isinstance(idx.get("profile"), dict) else {}
+    raw_proj_uuid = idx.get("uuid") if isinstance(idx.get("uuid"), str) and idx.get("uuid").strip() else profile.get("uuid")
+    project_uuid = raw_proj_uuid.strip() if isinstance(raw_proj_uuid, str) and raw_proj_uuid.strip() else None
 
     # Scan all source files under root.
     doc_files = sorted(
@@ -2383,6 +2385,8 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
     if not doc_files:
         return {
             "status": "error",
+            "project_uuid": project_uuid,
+            "project_name": project_name,
             "error": ".eprj3 仅是工程索引，请提供包含 pcb/ 与 sch/ 源码文件的完整工程文件夹",
             "parse_errors": [],
             "warnings": [],
@@ -2459,6 +2463,8 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
     if not pcb_targets:
         return {
             "status": "error",
+            "project_uuid": project_uuid,
+            "project_name": project_name,
             "error": "工程中未找到任何 .epcb2 PCB 源码文件",
             "parse_errors": [],
             "warnings": [],
@@ -2469,6 +2475,7 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
     if len(pcb_targets) > 1 and not board_id:
         return {
             "status": "needs_board_selection",
+            "project_uuid": project_uuid,
             "project_name": project_name,
             "project_root": str(root),
             "message": f"检测到多板工程（共 {len(pcb_targets)} 个 PCB），请通过 --board / board_id 指定目标板卡",
@@ -2495,6 +2502,8 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
         if selected is None:
             return {
                 "status": "error",
+                "project_uuid": project_uuid,
+                "project_name": project_name,
                 "error": f"未找到指定的板卡 '{board_id}'，可选板卡：{[t['pcb_title'] for t in pcb_targets]}",
                 "available_boards": [
                     {"board_id": t["board_id"], "pcb_uuid": t["pcb_uuid"], "pcb_title": t["pcb_title"]}
@@ -2514,6 +2523,7 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
     if pcb_seg is None:
         return {
             "status": "error",
+            "project_uuid": project_uuid,
             "project_name": project_name,
             "error": f"文件 {selected['pcb_rel']} 中未找到有效 PCB 文档段",
             "parse_errors": parse_errors,
@@ -3079,6 +3089,7 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
 
     return {
         "status": status,
+        "project_uuid": project_uuid,
         "project_name": project_name,
         "project_root": str(root),
         "selected_board": {
