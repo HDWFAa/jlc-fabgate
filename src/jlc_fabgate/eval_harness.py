@@ -55,6 +55,7 @@ _EXIT_CODE_ALLOWED_STATUSES: dict[int, frozenset[str]] = {
     3: frozenset({"error", "readonly_violation"}),
 }
 _FATAL_AUDIT_STATUSES: frozenset[str] = frozenset({"error", "readonly_violation"})
+_NORMAL_SINGLE_BOARD_STATUSES: frozenset[str] = frozenset({"ok", "needs_attention"})
 ALLOWED_COMPARISON_MODES: frozenset[str] = frozenset({"revision", "cross_project"})
 SUPPORTED_REPORT_SCHEMA_MAJORS: frozenset[str] = frozenset({"1"})
 BOARD_IDENTITY_FIELDS: tuple[str, ...] = (
@@ -80,6 +81,7 @@ EVALUATION_CONTEXT_FIELDS: tuple[str, ...] = (
     "override_sha256",
 )
 _SCHEMA_VERSION_RE = re.compile(r"^(\d+)(?:\.\d+)*$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 DFM_RULE_IDS: tuple[str, ...] = ("DFM-01", "DFM-02", "DFM-03", "DFM-04", "DFM-05")
 
 PROJECT_TEXT_EXTENSIONS: frozenset[str] = frozenset(
@@ -349,6 +351,133 @@ def _parse_report_schema_version(report: dict[str, Any]) -> tuple[str, str | Non
     return raw, major, (major in SUPPORTED_REPORT_SCHEMA_MAJORS)
 
 
+def _schema_version_tuple(report: dict[str, Any]) -> tuple[int, int] | None:
+    """Parse declared `report_schema_version` into `(major, minor)` integer tuple, or `None` if absent/invalid."""
+    if "report_schema_version" not in report:
+        return None
+    raw = str(report["report_schema_version"]).strip()
+    if not _SCHEMA_VERSION_RE.match(raw):
+        return None
+    parts = [int(p) for p in raw.split(".")]
+    return (parts[0], parts[1] if len(parts) > 1 else 0)
+
+
+def _check_report_integrity(
+    report: dict[str, Any],
+    *,
+    is_v12_plus: bool,
+    exit_code: int,
+    status: str,
+) -> list[str]:
+    """Validate identity-source completeness and internal decision/evidence consistency (P1-02 & P1-03)."""
+    reasons: list[str] = []
+
+    def _add(code: str) -> None:
+        if code not in reasons:
+            reasons.append(code)
+
+    raw_bi = report.get("board_identity")
+    has_insp_key = "inspection" in report
+    insp = report.get("inspection")
+    has_non_empty_bi = isinstance(raw_bi, dict) and bool(raw_bi)
+    is_normal_single_board = status in _NORMAL_SINGLE_BOARD_STATUSES
+
+    # P1-02: identity source completeness & cross-check
+    if has_insp_key and insp is not None and not isinstance(insp, dict):
+        _add("missing_or_invalid_inspection")
+
+    if is_v12_plus or has_non_empty_bi:
+        if is_normal_single_board:
+            if not isinstance(raw_bi, dict):
+                _add("missing_board_identity")
+            if not isinstance(insp, dict):
+                _add("missing_or_invalid_inspection")
+            elif not isinstance(insp.get("selected_board"), dict):
+                _add("missing_or_invalid_selected_board")
+        elif is_v12_plus and not isinstance(insp, dict):
+            _add("missing_or_invalid_inspection")
+
+    if isinstance(raw_bi, dict) and isinstance(insp, dict):
+        bi_ident = {k: _clean_opt_str(raw_bi.get(k)) for k in BOARD_IDENTITY_FIELDS}
+        insp_ident = _extract_identity_from_inspection(insp)
+        if bi_ident != insp_ident:
+            _add("board_identity_inspection_conflict")
+        elif insp.get("status") == "needs_board_selection" and _has_board_identity(bi_ident):
+            _add("board_identity_inspection_conflict")
+
+    # P1-03: internal gate_decision & blocking-evidence consistency
+    is_pass = exit_code == 0 or status == "ok"
+    has_gd_key = "gate_decision" in report
+    gd = report.get("gate_decision")
+
+    if is_v12_plus and not isinstance(gd, dict):
+        _add("missing_or_invalid_gate_decision")
+    elif has_gd_key and gd is not None:
+        if not isinstance(gd, dict):
+            _add("report_internal_inconsistency")
+        else:
+            gd_exit = gd.get("exit_code")
+            gd_status = gd.get("status")
+            if (
+                not _is_strict_int(gd_exit)
+                or gd_exit != exit_code
+                or not isinstance(gd_status, str)
+                or gd_status.strip() != status
+            ):
+                _add("report_internal_inconsistency")
+            elif is_pass:
+                for rk in ("blocking_reasons", "review_reasons"):
+                    rval = gd.get(rk)
+                    if rval is not None and (not isinstance(rval, list) or len(rval) > 0):
+                        _add("report_internal_inconsistency")
+
+    if report.get("readonly_sha256_verified") is False and (status != "readonly_violation" or exit_code != 3):
+        _add("report_internal_inconsistency")
+
+    if is_pass:
+        pcb_dfm = report.get("pcb_dfm")
+        if isinstance(pcb_dfm, dict):
+            dfm_st = pcb_dfm.get("status")
+            if isinstance(dfm_st, str) and dfm_st.strip() == "FAIL":
+                _add("report_internal_inconsistency")
+            ds = pcb_dfm.get("summary")
+            if isinstance(ds, dict):
+                fc = ds.get("fail_count")
+                if _is_strict_int(fc) and fc > 0:
+                    _add("report_internal_inconsistency")
+            checks = pcb_dfm.get("checks")
+            if isinstance(checks, list):
+                for chk in checks:
+                    if isinstance(chk, dict):
+                        chk_st = chk.get("status")
+                        if isinstance(chk_st, str) and chk_st.strip() == "FAIL":
+                            _add("report_internal_inconsistency")
+                            break
+
+        fab_gates = report.get("fab_gates")
+        if isinstance(fab_gates, dict):
+            manuf = fab_gates.get("fab_manufacturability")
+            if isinstance(manuf, dict) and manuf.get("manufacturable") in ("ineligible", "needs_review"):
+                _add("report_internal_inconsistency")
+            fg_gd = fab_gates.get("gate_decision")
+            if isinstance(fg_gd, dict):
+                fg_exit = fg_gd.get("exit_code")
+                if not _is_strict_int(fg_exit) or fg_exit != 0:
+                    _add("report_internal_inconsistency")
+
+        for act in report.get("agent_actions") or []:
+            if isinstance(act, dict):
+                prio = act.get("priority")
+                if isinstance(prio, str) and prio.strip() == "P0_BLOCKER":
+                    _add("report_internal_inconsistency")
+                    break
+
+        if isinstance(insp, dict) and insp.get("status") in ("error", "needs_board_selection", "warning"):
+            _add("report_internal_inconsistency")
+
+    return reasons
+
+
 def _extract_identity_from_inspection(insp: dict[str, Any]) -> dict[str, str | None]:
     """Extract the 7 board identity fields from `inspection` matching `audit._build_board_identity`."""
     sb = insp.get("selected_board") if isinstance(insp.get("selected_board"), dict) else None
@@ -515,6 +644,14 @@ def _fmt_ctx_value(value: Any) -> str:
     return s
 
 
+def _is_valid_context_field(field: str, value: Any) -> bool:
+    if field == "rules_version":
+        return isinstance(value, str) and bool(value.strip())
+    if field == "override_sha256":
+        return value is None or (isinstance(value, str) and bool(_SHA256_HEX_RE.fullmatch(value)))
+    return isinstance(value, str) and bool(_SHA256_HEX_RE.fullmatch(value))
+
+
 def _compare_evaluation_contexts(
     before: dict[str, Any],
     after: dict[str, Any],
@@ -536,31 +673,62 @@ def _compare_evaluation_contexts(
         return None, [], notice, comparison
 
     changes: list[dict[str, Any]] = []
+    missing_fields: list[str] = []
+    invalid_fields: list[str] = []
     for field in EVALUATION_CONTEXT_FIELDS:
-        bv = b_ctx.get(field)
-        av = a_ctx.get(field)
-        if type(bv) is not type(av) or bv != av:
-            changes.append(
-                {
-                    "field": field,
-                    "before": bv,
-                    "after": av,
-                    "message": sanitize_untrusted_text(
-                        f"评估上下文 {field} 已变更（{_fmt_ctx_value(bv)} → {_fmt_ctx_value(av)}）",
-                        max_len=240,
-                    ),
-                }
-            )
+        b_has = field in b_ctx
+        a_has = field in a_ctx
+        if not b_has or not a_has:
+            missing_fields.append(field)
+        if b_has and not _is_valid_context_field(field, b_ctx[field]):
+            if field not in invalid_fields:
+                invalid_fields.append(field)
+        if a_has and not _is_valid_context_field(field, a_ctx[field]):
+            if field not in invalid_fields:
+                invalid_fields.append(field)
+        if b_has and a_has:
+            bv = b_ctx[field]
+            av = a_ctx[field]
+            if type(bv) is not type(av) or bv != av:
+                changes.append(
+                    {
+                        "field": field,
+                        "before": bv,
+                        "after": av,
+                        "message": sanitize_untrusted_text(
+                            f"评估上下文 {field} 已变更（{_fmt_ctx_value(bv)} → {_fmt_ctx_value(av)}）",
+                            max_len=240,
+                        ),
+                    }
+                )
+
+    incomplete_parts: list[str] = []
+    if missing_fields:
+        incomplete_parts.append(f"缺失字段：{', '.join(missing_fields)}")
+    if invalid_fields:
+        incomplete_parts.append(f"无效字段：{', '.join(invalid_fields)}")
+    incomplete_txt = "；".join(incomplete_parts)
+
     if changes:
         changed_names = ", ".join(c["field"] for c in changes)
         notice = f"评估上下文已变更（{changed_names}），差异可能来源于配置/规则/料库变化而非改板本身"
+        if incomplete_txt:
+            notice += f"；另存在无法核验项（{incomplete_txt}）"
         return False, changes, notice, comparison
+    if missing_fields or invalid_fields:
+        notice = f"evaluation_context 不完整或含无效字段，无法核验评估上下文一致性（{incomplete_txt}）"
+        return None, [], notice, comparison
     return True, [], "", comparison
 
 
 _INCOMPARABLE_REASON_LABELS: dict[str, str] = {
     "unsupported_report_schema_version": "报告 Schema 主版本不受支持或两侧不兼容",
+    "missing_board_identity": "报告缺少有效的顶层 board_identity 对象",
+    "missing_or_invalid_inspection": "报告缺少有效的 inspection 对象或字段类型损坏",
+    "missing_or_invalid_selected_board": "正常单板报告的 inspection.selected_board 缺失或类型损坏",
     "board_identity_inspection_conflict": "报告内 board_identity 与 inspection 关键身份字段冲突",
+    "missing_or_invalid_gate_decision": "1.2+ 报告缺少有效的内部 gate_decision 对象",
+    "report_internal_inconsistency": "报告顶层状态/退出码与内部决策、DFM 或只读校验结果自相矛盾",
     "unselected_board": "存在未选定目标板卡的多板报告（needs_board_selection）",
     "insufficient_board_identity": "工程或板卡身份标识不足，无法确认是否为同一块板",
     "project_uuid_mismatch": "工程 project_uuid 不一致",
@@ -622,6 +790,10 @@ def diff_gate_reports(
     b_ver, b_major, b_ver_ok = _parse_report_schema_version(before)
     a_ver, a_major, a_ver_ok = _parse_report_schema_version(after)
     schema_incompatible = (not b_ver_ok) or (not a_ver_ok) or (b_major != a_major)
+    b_ver_tuple = _schema_version_tuple(before)
+    a_ver_tuple = _schema_version_tuple(after)
+    b_is_v12_plus = b_ver_tuple is not None and b_ver_tuple >= (1, 2)
+    a_is_v12_plus = a_ver_tuple is not None and a_ver_tuple >= (1, 2)
 
     before_fatal = before_exit == 3 or before_status in _FATAL_AUDIT_STATUSES
     after_fatal = after_exit == 3 or after_status in _FATAL_AUDIT_STATUSES
@@ -630,9 +802,23 @@ def diff_gate_reports(
     )
     any_unselected = before_status == "needs_board_selection" or after_status == "needs_board_selection"
 
+    integrity_reasons: list[str] = []
+    if not schema_incompatible:
+        for rc in _check_report_integrity(
+            before, is_v12_plus=b_is_v12_plus, exit_code=before_exit, status=before_status
+        ):
+            if rc not in integrity_reasons:
+                integrity_reasons.append(rc)
+        for rc in _check_report_integrity(
+            after, is_v12_plus=a_is_v12_plus, exit_code=after_exit, status=after_status
+        ):
+            if rc not in integrity_reasons:
+                integrity_reasons.append(rc)
+
     b_ident, b_ident_src, b_ident_conflict = _extract_board_identity(before)
     a_ident, a_ident_src, a_ident_conflict = _extract_board_identity(after)
-    internal_identity_conflict = b_ident_conflict or a_ident_conflict
+    if (b_ident_conflict or a_ident_conflict) and "board_identity_inspection_conflict" not in integrity_reasons:
+        integrity_reasons.append("board_identity_inspection_conflict")
     ident_match_raw, ident_conf_raw, ident_reasons, ident_notes, ident_explicit_conflict = (
         _compare_board_identities(b_ident, a_ident)
     )
@@ -663,12 +849,12 @@ def diff_gate_reports(
         identity_match = False
         identity_confidence = "none"
         incomparable_reasons = ["unsupported_report_schema_version"]
-    elif internal_identity_conflict:
+    elif integrity_reasons:
         is_not_comparable = True
         comparable = False
         identity_match = False
         identity_confidence = "none"
-        incomparable_reasons = ["board_identity_inspection_conflict"]
+        incomparable_reasons = list(integrity_reasons)
     elif mode == "cross_project":
         if before_fatal or after_fatal:
             is_not_comparable = True
@@ -927,7 +1113,7 @@ def diff_gate_reports(
             verdict_reason = f"报告不可比：{detail}（schema {safe_bv} vs {safe_av}）"
         else:
             verdict_reason = f"报告不可比：{detail} {pair_txt}"
-            if mode == "revision" and not internal_identity_conflict and not any_unselected and not before_fatal and not after_fatal:
+            if mode == "revision" and not integrity_reasons and not any_unselected and not before_fatal and not after_fatal:
                 verdict_reason += "；若确需跨工程横向对照，请显式传入 comparison_mode='cross_project' / --mode cross_project"
     elif is_cross_project:
         verdict = "cross_project_comparison"
@@ -1171,7 +1357,7 @@ def render_diff_markdown(diff_result: dict[str, Any]) -> str:
     elif ctx_consistent is False:
         ctx_label = "已变更（差异可能来源于配置/规则/料库变化）"
     else:
-        ctx_label = "无法核验（存在缺失 evaluation_context 的报告）"
+        ctx_label = "无法核验（evaluation_context 缺失、不完整或含无效字段）"
     lines.append(f"- **评估上下文一致性**：`{ctx_consistent}` — {ctx_label}")
     if ctx_notice:
         lines.append(f"  - **上下文提醒**：{ensure_markdown_escaped(ctx_notice, 260)}")

@@ -635,8 +635,21 @@ class DiffIdentityAndContextTest(unittest.TestCase):
 
     def test_09_p1_1_weak_fallback_rejects_shared_board_id_and_partial_keys(self) -> None:
         def _rep_with_bi(bi: dict, *, exit_code: int = 0, status: str = "ok") -> dict:
-            rep = _legacy_v11_report(project_name="p_weak", selected_board=None, exit_code=exit_code, status=status)
-            rep.pop("inspection", None)
+            sb = {
+                "board_id": bi.get("selected_board_id"),
+                "board_title": bi.get("board_name"),
+                "pcb_uuid": bi.get("board_uuid"),
+                "pcb_title": bi.get("pcb_title"),
+                "pcb_file": bi.get("pcb_file"),
+            }
+            rep = _legacy_v11_report(
+                project_name=bi.get("project_name") or "p_weak",
+                selected_board=sb,
+                exit_code=exit_code,
+                status=status,
+            )
+            if bi.get("project_uuid") is not None:
+                rep["inspection"]["project_uuid"] = bi["project_uuid"]
             rep["board_identity"] = bi
             return rep
 
@@ -689,6 +702,13 @@ class DiffIdentityAndContextTest(unittest.TestCase):
         v12["report_schema_version"] = REPORT_SCHEMA_VERSION
         v12["board_identity"] = {**full_bi, "project_uuid": "pu-v12"}
         v12["inspection"]["project_uuid"] = "pu-v12"
+        v12["gate_decision"] = {
+            "exit_code": v12["exit_code"],
+            "status": v12["status"],
+            "blocking_reasons": [],
+            "review_reasons": [],
+            "advisory_reasons": [],
+        }
         d_v11_v12 = diff_gate_reports(v11, v12)
         self.assertTrue(d_v11_v12["comparable"])
         self.assertTrue(d_v11_v12["identity_match"])
@@ -696,8 +716,16 @@ class DiffIdentityAndContextTest(unittest.TestCase):
 
     def test_10_p1_2_strong_uuid_note_accuracy(self) -> None:
         def _rep(bi: dict) -> dict:
-            rep = _legacy_v11_report(project_name=bi["project_name"] or "p", selected_board=None)
-            rep.pop("inspection", None)
+            sb = {
+                "board_id": bi.get("selected_board_id"),
+                "board_title": bi.get("board_name"),
+                "pcb_uuid": bi.get("board_uuid"),
+                "pcb_title": bi.get("pcb_title"),
+                "pcb_file": bi.get("pcb_file"),
+            }
+            rep = _legacy_v11_report(project_name=bi["project_name"] or "p", selected_board=sb)
+            if bi.get("project_uuid") is not None:
+                rep["inspection"]["project_uuid"] = bi["project_uuid"]
             rep["board_identity"] = bi
             return rep
 
@@ -800,7 +828,13 @@ class DiffIdentityAndContextTest(unittest.TestCase):
     def test_12_p1_4_fatal_e01_zeroes_all_dfm_and_cost_deltas(self) -> None:
         before = _legacy_v11_report(
             project_name="e01_proj",
-            selected_board=None,
+            selected_board={
+                "board_id": "b1",
+                "board_title": "Main",
+                "pcb_uuid": "bu-1",
+                "pcb_title": "PCB1",
+                "pcb_file": "pcb/PCB1.epcb2",
+            },
             exit_code=2,
             status="needs_attention",
             actions=[_make_action("ACT-P0-1", "P0_BLOCKER")],
@@ -811,7 +845,6 @@ class DiffIdentityAndContextTest(unittest.TestCase):
             eco_after_fen=5000,
             saving_fen=3000,
         )
-        before.pop("inspection", None)
         before["board_identity"] = {
             "project_uuid": None,
             "project_name": "e01_proj",

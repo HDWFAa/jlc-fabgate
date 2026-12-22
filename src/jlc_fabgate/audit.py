@@ -16,7 +16,7 @@ from .eval_harness import compute_eval_metrics, evaluate_electrical_margins, fin
 from .guardrails import check_safety_guardrails
 from .parser import compute_dir_sha256, inspect_eprj3
 from .policy import GateDecision, GateReason, decide_audit
-from .rules import DEFAULT_RULES_PATH, check_fab_gates
+from .rules import DEFAULT_RULES_PATH, _fmt_dim_mm, check_fab_gates
 from .validation import (
     DATA_TRUST_NOTICE,
     NATIVE_DRC_REQUIRED_NOTICE,
@@ -1390,8 +1390,24 @@ def render_audit_markdown(result: dict[str, Any]) -> str:
         f"- **工程 / 板卡**：`{sanitize_markdown_code(insp['project_name'], 64)}` / "
         f"`{sanitize_markdown_code(sb['board_title'], 48)}`（`{sanitize_markdown_code(sb['pcb_file'], 80)}`）"
     )
+    raw_w = geom.get("raw_width_mm")
+    raw_h = geom.get("raw_height_mm")
+    disp_w, disp_h = geom.get("width_mm"), geom.get("height_mm")
+    geom_raw_note = ""
+    if raw_w is not None and raw_h is not None:
+        _dim_thresholds = (10.0, 15.0, 30.0, 70.0, 100.0, 600.0)
+        crosses_threshold = any(
+            (r != t and (d == t or (r < t) != (d < t)))
+            for r, d in ((raw_w, disp_w), (raw_h, disp_h))
+            if d is not None
+            for t in _dim_thresholds
+        )
+        if crosses_threshold:
+            raw_w_t = min(_dim_thresholds, key=lambda t: abs(float(raw_w) - t))
+            raw_h_t = min(_dim_thresholds, key=lambda t: abs(float(raw_h) - t))
+            geom_raw_note = f"（未舍入精确值 `{_fmt_dim_mm(float(raw_w), raw_w_t)} × {_fmt_dim_mm(float(raw_h), raw_h_t)} mm`）"
     lines.append(
-        f"- **板框尺寸与板厚**：`{geom['width_mm']} × {geom['height_mm']} mm`，板厚 `{geom['thickness_mm']} mm`（{sanitize_markdown_text(geom['thickness_source'], 64)}）"
+        f"- **板框尺寸与板厚**：`{disp_w} × {disp_h} mm`{geom_raw_note}，板厚 `{geom['thickness_mm']} mm`（{sanitize_markdown_text(geom['thickness_source'], 64)}）"
     )
     empty_names = [sanitize_markdown_text(e["layer_name"], 32) for e in ly["empty_copper_layers"]]
     lines.append(

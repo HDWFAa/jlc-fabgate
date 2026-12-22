@@ -11,14 +11,13 @@ Migrated from the v0.1.0 integer-fen arithmetic baseline and extended for v3.0:
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import asdict, dataclass
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 from .catalog import is_part_fresh_verified, is_part_verified
-from .validation import validate_order_config
+from .validation import parse_yuan_to_fen, validate_order_config
 
 
 def _require_int_fen(val: Any, field: str, *, allow_none: bool = False, non_negative: bool = False) -> int | None:
@@ -131,21 +130,7 @@ def compare(counts: Counts, x_fen: int | None = None, rates: Rates = EXAMPLE) ->
 
 def parse_yuan(raw: str | Decimal) -> int:
     """Parse exact decimal yuan string or finite Decimal (<= 2 decimal places) into integer fen."""
-    if isinstance(raw, Decimal):
-        if not raw.is_finite():
-            raise ValueError(f"金额必须是有限 Decimal，当前值：{raw!r}")
-        scaled = raw * 100
-        if scaled != int(scaled):
-            raise ValueError("请输入元，最多两位小数，可为负数")
-        return int(scaled)
-    if not isinstance(raw, str):
-        raise ValueError("金额必须是字符串或 Decimal 形式的元（禁止 float/bool/int）")
-    match = re.fullmatch(r"([+-]?)([0-9]+)(?:[.]([0-9]{1,2}))?", raw.strip())
-    if not match:
-        raise ValueError("请输入元，最多两位小数，可为负数")
-    sign, yuan, fraction = match.groups()
-    fen = int(yuan) * 100 + int((fraction or "").ljust(2, "0"))
-    return -fen if sign == "-" else fen
+    return parse_yuan_to_fen(raw, allow_negative=True, field="金额")
 
 
 def money(fen: int | None) -> str:

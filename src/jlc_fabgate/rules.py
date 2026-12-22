@@ -74,6 +74,52 @@ def _normalize_finish(raw: Any) -> str | None:
     return aliases.get(val, val)
 
 
+def _resolve_dim_mm(
+    order: dict[str, Any],
+    geom: dict[str, Any],
+    override_key: str,
+    raw_key: str,
+    display_key: str,
+) -> float | None:
+    """Resolve exact unrounded board dimension in mm (override > raw > display fallback)."""
+    override_val = order.get(override_key)
+    if override_val is not None:
+        return float(override_val)
+    raw_val = geom.get(raw_key)
+    if raw_val is not None:
+        return float(raw_val)
+    disp_val = geom.get(display_key)
+    return float(disp_val) if disp_val is not None else None
+
+
+def _fmt_dim_mm(val: float, threshold: float | None = None) -> str:
+    """Format a board dimension in mm without contradicting comparisons against `threshold`."""
+    rounded = round(val, 3)
+    if rounded == 0.0:
+        rounded = 0.0
+    if threshold is not None and val != threshold:
+        crosses_or_hits = (
+            rounded == threshold
+            or (val < threshold and rounded > threshold)
+            or (val > threshold and rounded < threshold)
+        )
+        if crosses_or_hits:
+            for fmt_spec in (".6f", ".9f", ".12f", ".15g"):
+                s = f"{val:{fmt_spec}}"
+                if "." in s and "e" not in s and "E" not in s:
+                    s = s.rstrip("0").rstrip(".")
+                try:
+                    parsed = float(s)
+                except ValueError:
+                    continue
+                if parsed != threshold and ((val < threshold) == (parsed < threshold)):
+                    return s
+            return repr(val)
+    if abs(rounded - round(rounded)) < 1e-12:
+        return f"{rounded:.1f}"
+    return f"{rounded:.3f}".rstrip("0").rstrip(".")
+
+
 def check_fab_gates(
     board_inspection: dict[str, Any],
     order_config: dict[str, Any] | None = None,
@@ -91,8 +137,8 @@ def check_fab_gates(
     asm = board_inspection.get("assembly", {})
     feat = board_inspection.get("process_features", {})
 
-    width_mm = order.get("override_width_mm", geom.get("width_mm"))
-    height_mm = order.get("override_height_mm", geom.get("height_mm"))
+    width_mm = _resolve_dim_mm(order, geom, "override_width_mm", "raw_width_mm", "width_mm")
+    height_mm = _resolve_dim_mm(order, geom, "override_height_mm", "raw_height_mm", "height_mm")
     thickness_mm = order.get("thickness_mm", geom.get("thickness_mm"))
     declared_layers = order.get("copper_layers", layers.get("declared_copper_count"))
     effective_layers = layers.get("effective_copper_count", declared_layers)
@@ -168,14 +214,14 @@ def check_fab_gates(
             add_coupon(
                 "SIZE_BELOW_MIN_10MM",
                 "error",
-                f"板框尺寸 {width_mm} × {height_mm} mm 存在小于 {min_s} mm 的边，触发最小单片边长红线，无法使用免费打样券",
+                f"板框尺寸 {_fmt_dim_mm(width_mm, min_s)} × {_fmt_dim_mm(height_mm, min_s)} mm 存在小于 {min_s} mm 的边，触发最小单片边长红线，无法使用免费打样券",
                 {"width_mm": width_mm, "height_mm": height_mm, "min_side_mm": min_s},
             )
         if width_mm > max_s or height_mm > max_s:
             add_coupon(
                 "SIZE_ABOVE_MAX_100MM",
                 "error",
-                f"板框尺寸 {width_mm} × {height_mm} mm 超出 {max_s} × {max_s} mm 免费券上限",
+                f"板框尺寸 {_fmt_dim_mm(width_mm, max_s)} × {_fmt_dim_mm(height_mm, max_s)} mm 超出 {max_s} × {max_s} mm 免费券上限",
                 {"width_mm": width_mm, "height_mm": height_mm, "max_side_mm": max_s},
             )
 
@@ -424,13 +470,14 @@ def check_fab_gates(
             {"mounting_sides": mounting_sides},
         )
 
+    smt_min_s = float(smt_r["min_side_mm"])
     if width_mm is None or height_mm is None:
         add_smt("UNKNOWN_DIMENSIONS", "warning", "缺少板框尺寸，无法核验经济型 SMT ≥ 10 × 10 mm 要求")
-    elif width_mm < float(smt_r["min_side_mm"]) or height_mm < float(smt_r["min_side_mm"]):
+    elif width_mm < smt_min_s or height_mm < smt_min_s:
         add_smt(
             "SMT_SIZE_BELOW_10MM",
             "error",
-            f"板框 {width_mm} × {height_mm} mm 存在小于 {smt_r['min_side_mm']} mm 的边，不满足经济型 SMT 最小尺寸",
+            f"板框 {_fmt_dim_mm(width_mm, smt_min_s)} × {_fmt_dim_mm(height_mm, smt_min_s)} mm 存在小于 {smt_min_s} mm 的边，不满足经济型 SMT 最小尺寸",
             {"width_mm": width_mm, "height_mm": height_mm},
         )
 
@@ -554,7 +601,7 @@ def check_fab_gates(
                 "triggered": True,
                 "severity": "error",
                 "message": (
-                    f"【小板拼板耦合陷阱】当前板框 {width_mm} × {height_mm} mm 存在边长 < {std_min_s:.0f} mm，"
+                    f"【小板拼板耦合陷阱】当前板框 {_fmt_dim_mm(width_mm, std_min_s)} × {_fmt_dim_mm(height_mm, std_min_s)} mm 存在边长 < {std_min_s:.0f} mm，"
                     "但因上述工艺原因已被踢出经济型 SMT，必须升级标准型 SMT（要求长宽均 ≥ 70 mm，可加工艺边或拼板）。"
                     f"若采用客户拼板补足 70 × 70 mm，将同步击穿 2026 PCB 免费打样券“单片出货”条款！{conflict_suffix}"
                 ),
@@ -567,7 +614,7 @@ def check_fab_gates(
                 "triggered": True,
                 "severity": "info",
                 "message": (
-                    f"【小板 70×70 边界提示】当前板框 {width_mm} × {height_mm} mm 小于标准型 SMT 最小边长 {std_min_s:.0f} mm。"
+                    f"【小板 70×70 边界提示】当前板框 {_fmt_dim_mm(width_mm, std_min_s)} × {_fmt_dim_mm(height_mm, std_min_s)} mm 小于标准型 SMT 最小边长 {std_min_s:.0f} mm。"
                     "当前满足经济型 SMT 无需拼板；若后续改为双面贴片或特殊工艺被迫升级标准型并采用客户拼板，"
                     f"将同步失去免费打样券资格。{conflict_suffix}"
                 ),
@@ -580,7 +627,7 @@ def check_fab_gates(
                 "triggered": True,
                 "severity": "warning",
                 "message": (
-                    f"【小板 70×70 边界待核实】当前板框 {width_mm} × {height_mm} mm 小于标准型 SMT 最小边长 {std_min_s:.0f} mm，"
+                    f"【小板 70×70 边界待核实】当前板框 {_fmt_dim_mm(width_mm, std_min_s)} × {_fmt_dim_mm(height_mm, std_min_s)} mm 小于标准型 SMT 最小边长 {std_min_s:.0f} mm，"
                     "且经济型 SMT 准入尚未确认，不能承诺免拼板或经济型放行；"
                     "请先核实表面处理/板厚等缺失或未识别参数后，再判断是否须升级标准型、加工艺边或拼板。"
                     f"{conflict_suffix}"
@@ -643,7 +690,7 @@ def check_fab_gates(
                     "code": "OVERSIZE_BOARD_GE_600MM",
                     "severity": "warning",
                     "message": (
-                        f"板长 {max_dim:g} mm ≥ {oversize_mm:g} mm，样板每款加收 ¥200 超大工程费（server_guide_53841.html 2026-09-15）"
+                        f"板长 {_fmt_dim_mm(max_dim, oversize_mm)} mm ≥ {oversize_mm:g} mm，样板每款加收 ¥200 超大工程费（server_guide_53841.html 2026-09-15）"
                     ),
                     "evidence": {"max_side_mm": max_dim, "sample_surcharge_fen": sur_r.get("oversize_sample_surcharge_fen", 20000)},
                 }
@@ -655,7 +702,7 @@ def check_fab_gates(
                     "code": "MICRO_VCUT_LT_15MM",
                     "severity": "warning",
                     "message": (
-                        f"单边尺寸 {min_dim:g} mm < {micro_mm:g} mm，触发微割费条件（具体费表属官网图片表，待登录核实）"
+                        f"单边尺寸 {_fmt_dim_mm(min_dim, micro_mm)} mm < {micro_mm:g} mm，触发微割费条件（具体费表属官网图片表，待登录核实）"
                     ),
                     "evidence": {"min_side_mm": min_dim, "threshold_mm": micro_mm},
                 }
@@ -667,7 +714,7 @@ def check_fab_gates(
                     "code": "SMALL_BOARD_SINGLE_SHIP_LE_30MM",
                     "severity": "warning",
                     "message": (
-                        f"非 5 片订单且单片最大边 {max_dim:g} mm ≤ {small_ship_mm:g} mm，批量单片出货可能触发小板出货加价"
+                        f"非 5 片订单且单片最大边 {_fmt_dim_mm(max_dim, small_ship_mm)} mm ≤ {small_ship_mm:g} mm，批量单片出货可能触发小板出货加价"
                     ),
                     "evidence": {"max_side_mm": max_dim, "pcb_quantity": quantity, "threshold_mm": small_ship_mm},
                 }

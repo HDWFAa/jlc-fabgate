@@ -174,7 +174,8 @@ _QUOTE_STR_FIELDS: tuple[str, ...] = tuple(
     k for k, s in ACTUAL_QUOTE_SCHEMA.items() if s.kind == "nullable_str"
 )
 
-_YUAN_RE = re.compile(r"^[+-]?[0-9]+(?:\.[0-9]{1,2})?$")
+_YUAN_RE = re.compile(r"^([+-]?)([0-9]+)(?:\.([0-9]{1,2}))?$")
+_MAX_YUAN_DECIMAL_SHIFT = 1000
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _MULTI_SPACE_RE = re.compile(r" {2,}")
 _MD_ESCAPE_RE = re.compile(r"([\\`*_\[\]#\|~<>])")
@@ -319,6 +320,56 @@ def validate_format(raw: Any, allowed: tuple[str, ...], default: str) -> str:
     return val
 
 
+def parse_yuan_to_fen(
+    raw: str | Decimal,
+    *,
+    allow_negative: bool = True,
+    field: str = "金额",
+) -> int:
+    """Convert an exact yuan string or finite Decimal (<= 2 decimal places) to integer fen.
+
+    Context-independent: the Decimal branch uses only `is_finite()`, `as_tuple()`, and native
+    Python `int` arithmetic so caller `decimal.localcontext()` precision/rounding cannot affect
+    validation or conversion.
+    """
+    if isinstance(raw, Decimal):
+        if not raw.is_finite():
+            raise ValueError(f"{field} 必须是有限 Decimal 金额，当前值：{raw!r}")
+        sign, digits, exp = raw.as_tuple()
+        if not allow_negative and sign:
+            raise ValueError(f"{field} 必须是非负 Decimal 金额（禁止负号或负数），当前值：{raw!r}")
+        if not digits or all(d == 0 for d in digits):
+            return 0
+        if not isinstance(exp, int):
+            raise ValueError(f"{field} 必须是有限 Decimal 金额，当前值：{raw!r}")
+        shift = exp + 2
+        if shift >= 0:
+            if shift > _MAX_YUAN_DECIMAL_SHIFT:
+                raise ValueError(
+                    f"{field} 金额指数过大（超出安全上限 10^{_MAX_YUAN_DECIMAL_SHIFT - 2} 元），当前值：{raw!r}"
+                )
+            fen_abs = int("".join(str(d) for d in digits)) * (10 ** shift)
+        else:
+            cut = len(digits) + shift
+            if cut < 0 or any(digits[cut:]):
+                raise ValueError(f"{field} 最多支持两位小数，当前值：{raw!r}")
+            fen_abs = int("".join(str(d) for d in digits[:cut])) if cut > 0 else 0
+        return -fen_abs if sign else fen_abs
+
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        match = _YUAN_RE.fullmatch(stripped)
+        if not match:
+            raise ValueError(f"{field} 必须是字符串/Decimal 形式的元（最多两位小数），当前值：{raw!r}")
+        sign_str, yuan_str, frac_str = match.groups()
+        if not allow_negative and sign_str == "-":
+            raise ValueError(f"{field} 必须是非负金额（禁止负号或负数），当前值：{raw!r}")
+        fen_abs = int(yuan_str) * 100 + int((frac_str or "").ljust(2, "0"))
+        return -fen_abs if sign_str == "-" else fen_abs
+
+    raise ValueError(f"{field} 必须是字符串或 Decimal 形式的元（禁止 float/bool/int/null），当前值：{raw!r}")
+
+
 def validate_order_config(order_config: Any, *, strict: bool = True) -> dict[str, Any]:
     """Strictly validate order_config shared by CLI, MCP, and core engine functions.
 
@@ -397,20 +448,11 @@ def validate_order_config(order_config: Any, *, strict: bool = True) -> dict[str
         if key in out:
             val = out[key]
             if val is not None:
-                if isinstance(val, Decimal):
-                    if not val.is_finite():
-                        raise ValueError(f"order_config.{key} 必须是有限 Decimal 金额，当前值：{val!r}")
-                    scaled = val * 100
-                    if scaled != int(scaled):
-                        raise ValueError(f"order_config.{key} 最多支持两位小数，当前值：{val!r}")
-                    if key in _NON_NEG_YUAN_FIELDS and (val < 0 or val.is_signed()):
-                        raise ValueError(f"order_config.{key} 必须是非负 Decimal 金额（禁止负号或负数）或 null，当前值：{val!r}")
-                elif not isinstance(val, str) or not _YUAN_RE.fullmatch(val.strip()):
-                    raise ValueError(
-                        f"order_config.{key} 必须是字符串/Decimal 形式的元（最多两位小数）或 null，当前值：{val!r}"
-                    )
-                elif key in _NON_NEG_YUAN_FIELDS and val.strip().startswith("-"):
-                    raise ValueError(f"order_config.{key} 必须是非负金额（禁止负号或负数）或 null，当前值：{val!r}")
+                parse_yuan_to_fen(
+                    val,
+                    allow_negative=(key not in _NON_NEG_YUAN_FIELDS),
+                    field=f"order_config.{key}",
+                )
 
     # P1-04: mutual exclusion between *_fen and *_yuan, and between total other-cost diff and diff-fee.
     has_other_fen = out.get("std_minus_eco_other_fen") is not None

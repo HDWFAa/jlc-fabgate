@@ -1950,9 +1950,9 @@ def _extract_outline_bbox_mm(active_recs: list[dict[str, Any]]) -> tuple[float |
         return None, None, "missing_outline_layer11"
     xs = [p[0] for p in pts]
     ys = [p[1] for p in pts]
-    w_mm = round((max(xs) - min(xs)) * MIL_TO_MM, 3)
-    h_mm = round((max(ys) - min(ys)) * MIL_TO_MM, 3)
-    return w_mm, h_mm, f"layer11_bbox ({outline_sources} primitives, mil->mm)"
+    raw_width_mm = (max(xs) - min(xs)) * MIL_TO_MM
+    raw_height_mm = (max(ys) - min(ys)) * MIL_TO_MM
+    return raw_width_mm, raw_height_mm, f"layer11_bbox ({outline_sources} primitives, mil->mm)"
 
 
 def _calibrate_thickness_mm(active_recs: list[dict[str, Any]]) -> tuple[float | None, str]:
@@ -2648,9 +2648,11 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
                 )
 
     # 2. Board outline dimensions & raw outline segments (mm) for DFM engine.
-    width_mm, height_mm, outline_source = _extract_outline_bbox_mm(active_recs)
+    raw_width_mm, raw_height_mm, outline_source = _extract_outline_bbox_mm(active_recs)
+    width_mm = round(raw_width_mm, 3) if raw_width_mm is not None else None
+    height_mm = round(raw_height_mm, 3) if raw_height_mm is not None else None
     outline_segments = _extract_outline_segments_mm(active_recs, warnings=warnings)
-    if width_mm is None or height_mm is None:
+    if raw_width_mm is None or raw_height_mm is None:
         warnings.append("未能从 Board Outline Layer (Layer 11) 提取闭合板框尺寸")
 
     # 3. Copper layers & empty inner layer detection.
@@ -3182,7 +3184,11 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
     else:
         mounting_sides = "none"
 
-    area_m2 = (width_mm * height_mm) / 1_000_000.0 if (width_mm and height_mm) else None
+    area_m2 = (
+        (raw_width_mm * raw_height_mm) / 1_000_000.0
+        if (raw_width_mm is not None and raw_height_mm is not None and raw_width_mm > 0 and raw_height_mm > 0)
+        else None
+    )
     total_drills = via_count + tht_hole_total
     drill_density = round(total_drills / area_m2, 1) if (area_m2 and area_m2 > 0) else None
 
@@ -3227,6 +3233,8 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
         "geometry": {
             "width_mm": width_mm,
             "height_mm": height_mm,
+            "raw_width_mm": raw_width_mm,
+            "raw_height_mm": raw_height_mm,
             "area_m2": round(area_m2, 6) if area_m2 is not None else None,
             "outline_source": outline_source,
             "thickness_mm": thickness_mm,
