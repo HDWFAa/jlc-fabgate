@@ -29,6 +29,13 @@ from .eval_harness import diff_gate_reports as _diff_gate_reports
 from .eval_harness import load_gate_report_input, render_diff_markdown
 from .guardrails import check_safety_guardrails as _check_safety_guardrails
 from .parser import inspect_eprj3 as _inspect_eprj3
+from .policy import (
+    decide_bom_cost,
+    decide_dfm,
+    decide_fab_gates,
+    decide_guardrails,
+    decide_inspection,
+)
 from .rules import check_fab_gates as _check_fab_gates
 from .validation import (
     validate_board_id,
@@ -231,63 +238,51 @@ def _dispatch_with_exit_code(name: str, arguments: Any) -> tuple[Any, bool, int]
 
     if name == "inspect_eprj3":
         res = _inspect_eprj3(project_path, board_id=board_id)
-        if res.get("status") == "error":
-            return res, True, EXIT_ERROR
-        code = EXIT_UNKNOWN if res.get("status") in ("needs_board_selection", "warning") else EXIT_OK
-        return res, False, code
+        dec = decide_inspection(res)
+        return res, dec.exit_code == EXIT_ERROR, dec.exit_code
 
     order = validate_order_config(args.get("order_config"))
 
     if name == "check_fab_gates":
         insp = _inspect_eprj3(project_path, board_id=board_id)
-        if insp.get("status") == "error":
+        insp_dec = decide_inspection(insp)
+        if insp_dec.exit_code == EXIT_ERROR:
             return insp, True, EXIT_ERROR
-        if insp.get("status") == "needs_board_selection":
+        if insp_dec.status == "needs_board_selection":
             return insp, False, EXIT_UNKNOWN
         res = _check_fab_gates(insp, order_config=order)
-        code = (
-            EXIT_UNKNOWN
-            if (
-                res["free_pcb_coupon_2026"]["status"] == "needs_review"
-                or res["free_pcb_coupon_2026"]["review_count"] > 0
-                or res["economic_smt_2026"]["status"] == "needs_review"
-                or res["economic_smt_2026"]["review_count"] > 0
-                or res["fab_manufacturability"]["manufacturable"] == "needs_review"
-                or insp.get("status") == "warning"
-            )
-            else EXIT_OK
-        )
-        return res, False, code
+        return res, False, decide_fab_gates(insp, res).exit_code
 
     if name == "check_pcb_dfm":
         insp = _inspect_eprj3(project_path, board_id=board_id)
-        if insp.get("status") == "error":
+        insp_dec = decide_inspection(insp)
+        if insp_dec.exit_code == EXIT_ERROR:
             return insp, True, EXIT_ERROR
-        if insp.get("status") == "needs_board_selection":
+        if insp_dec.status == "needs_board_selection":
             return insp, False, EXIT_UNKNOWN
         res = _check_pcb_dfm(insp, order_config=order)
-        code = EXIT_UNKNOWN if (res["status"] == "FAIL" or insp.get("status") == "warning") else EXIT_OK
-        return res, False, code
+        return res, False, decide_dfm(insp, res).exit_code
 
     override_path = validate_override_path(args.get("override_path"))
 
     if name == "check_safety_guardrails":
         insp = _inspect_eprj3(project_path, board_id=board_id)
-        if insp.get("status") == "error":
+        insp_dec = decide_inspection(insp)
+        if insp_dec.exit_code == EXIT_ERROR:
             return insp, True, EXIT_ERROR
-        if insp.get("status") == "needs_board_selection":
+        if insp_dec.status == "needs_board_selection":
             return insp, False, EXIT_UNKNOWN
         ov = load_catalog_overrides(override_path) if override_path else None
         with OfflineCatalog() as cat:
             res = _check_safety_guardrails(insp, cat, order_config=order, overrides=ov)
-        code = EXIT_UNKNOWN if res["summary"]["needs_review_count"] > 0 else EXIT_OK
-        return res, False, code
+        return res, False, decide_guardrails(res).exit_code
 
     if name == "analyze_bom_cost":
         insp = _inspect_eprj3(project_path, board_id=board_id)
-        if insp.get("status") == "error":
+        insp_dec = decide_inspection(insp)
+        if insp_dec.exit_code == EXIT_ERROR:
             return insp, True, EXIT_ERROR
-        if insp.get("status") == "needs_board_selection":
+        if insp_dec.status == "needs_board_selection":
             return insp, False, EXIT_UNKNOWN
         ov = load_catalog_overrides(override_path) if override_path else None
         fg = _check_fab_gates(insp, order_config=order)
@@ -303,8 +298,7 @@ def _dispatch_with_exit_code(name: str, arguments: Any) -> tuple[Any, bool, int]
                 rates=rates,
                 overrides=ov,
             )
-        code = EXIT_UNKNOWN if res["status"] == "unknown" else EXIT_OK
-        return res, False, code
+        return res, False, decide_bom_cost(res).exit_code
 
     # audit_board
     res = _audit_board(

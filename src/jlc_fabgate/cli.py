@@ -33,6 +33,13 @@ from .eval_harness import (
 )
 from .guardrails import check_safety_guardrails
 from .parser import inspect_eprj3
+from .policy import (
+    decide_bom_cost,
+    decide_dfm,
+    decide_fab_gates,
+    decide_guardrails,
+    decide_inspection,
+)
 from .rules import check_fab_gates
 from .validation import validate_order_config
 
@@ -58,50 +65,31 @@ def _print_json(data: Any) -> None:
 def _cmd_inspect(args: argparse.Namespace) -> int:
     res = inspect_eprj3(args.project, board_id=args.board)
     _print_json(res)
-    if res["status"] == "error":
-        return EXIT_ERROR
-    if res["status"] in ("needs_board_selection", "warning"):
-        return EXIT_UNKNOWN
-    return EXIT_OK
+    return decide_inspection(res).exit_code
 
 
 def _cmd_fab_gates(args: argparse.Namespace) -> int:
     order = _load_order_json(args.order)
     insp = inspect_eprj3(args.project, board_id=args.board)
-    if insp["status"] == "error":
+    insp_dec = decide_inspection(insp)
+    if insp_dec.exit_code == EXIT_ERROR or insp_dec.status == "needs_board_selection":
         _print_json(insp)
-        return EXIT_ERROR
-    if insp["status"] == "needs_board_selection":
-        _print_json(insp)
-        return EXIT_UNKNOWN
+        return insp_dec.exit_code
     res = check_fab_gates(insp, order_config=order)
     _print_json(res)
-    if (
-        res["free_pcb_coupon_2026"]["status"] == "needs_review"
-        or res["free_pcb_coupon_2026"]["review_count"] > 0
-        or res["economic_smt_2026"]["status"] == "needs_review"
-        or res["economic_smt_2026"]["review_count"] > 0
-        or res["fab_manufacturability"]["manufacturable"] == "needs_review"
-        or insp["status"] == "warning"
-    ):
-        return EXIT_UNKNOWN
-    return EXIT_OK
+    return decide_fab_gates(insp, res).exit_code
 
 
 def _cmd_dfm(args: argparse.Namespace) -> int:
     order = _load_order_json(args.order)
     insp = inspect_eprj3(args.project, board_id=args.board)
-    if insp["status"] == "error":
+    insp_dec = decide_inspection(insp)
+    if insp_dec.exit_code == EXIT_ERROR or insp_dec.status == "needs_board_selection":
         _print_json(insp)
-        return EXIT_ERROR
-    if insp["status"] == "needs_board_selection":
-        _print_json(insp)
-        return EXIT_UNKNOWN
+        return insp_dec.exit_code
     res = check_pcb_dfm(insp, order_config=order)
     _print_json(res)
-    if res["status"] == "FAIL" or insp["status"] == "warning":
-        return EXIT_UNKNOWN
-    return EXIT_OK
+    return decide_dfm(insp, res).exit_code
 
 
 def _cmd_bom_cost(args: argparse.Namespace) -> int:
@@ -142,12 +130,10 @@ def _cmd_bom_cost(args: argparse.Namespace) -> int:
     order = _load_order_json(args.order)
     overrides = load_catalog_overrides(args.override) if args.override else None
     insp = inspect_eprj3(args.project, board_id=args.board)
-    if insp["status"] == "error":
+    insp_dec = decide_inspection(insp)
+    if insp_dec.exit_code == EXIT_ERROR or insp_dec.status == "needs_board_selection":
         _print_json(insp)
-        return EXIT_ERROR
-    if insp["status"] == "needs_board_selection":
-        _print_json(insp)
-        return EXIT_UNKNOWN
+        return insp_dec.exit_code
 
     fg = check_fab_gates(insp, order_config=order)
     rates = load_rates()
@@ -163,23 +149,21 @@ def _cmd_bom_cost(args: argparse.Namespace) -> int:
             overrides=overrides,
         )
     _print_json(res)
-    return EXIT_UNKNOWN if res["status"] == "unknown" else EXIT_OK
+    return decide_bom_cost(res).exit_code
 
 
 def _cmd_guardrails(args: argparse.Namespace) -> int:
     order = _load_order_json(args.order)
     overrides = load_catalog_overrides(args.override) if args.override else None
     insp = inspect_eprj3(args.project, board_id=args.board)
-    if insp["status"] == "error":
+    insp_dec = decide_inspection(insp)
+    if insp_dec.exit_code == EXIT_ERROR or insp_dec.status == "needs_board_selection":
         _print_json(insp)
-        return EXIT_ERROR
-    if insp["status"] == "needs_board_selection":
-        _print_json(insp)
-        return EXIT_UNKNOWN
+        return insp_dec.exit_code
     with OfflineCatalog() as cat:
         res = check_safety_guardrails(insp, cat, order_config=order, overrides=overrides)
     _print_json(res)
-    return EXIT_UNKNOWN if res["summary"]["needs_review_count"] > 0 else EXIT_OK
+    return decide_guardrails(res).exit_code
 
 
 def _cmd_audit(args: argparse.Namespace) -> int:

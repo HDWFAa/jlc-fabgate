@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .policy import decide_fab_gates
 from .validation import validate_order_config
 
 DEFAULT_RULES_PATH = Path(__file__).resolve().parents[2] / "data" / "rules_2026_cn.json"
@@ -774,7 +775,7 @@ def check_fab_gates(
     if boundary_70_notice and boundary_70_notice["hit_exact_boundary"]:
         manuf_notes.append(boundary_70_notice["note"])
 
-    return {
+    result = {
         "rules_version": rules["version"],
         "rules_verified_date": rules["verified_date"],
         "region": rules["region"],
@@ -817,3 +818,5 @@ def check_fab_gates(
         "standard_smt_70mm_boundary_notice": boundary_70_notice,
         "hidden_surcharges": surcharges,
     }
+    result["gate_decision"] = decide_fab_gates(board_inspection, result).to_dict()
+    return result

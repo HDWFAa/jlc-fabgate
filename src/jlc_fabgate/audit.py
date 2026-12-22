@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from . import EXIT_ERROR, EXIT_OK, EXIT_UNKNOWN, __version__
+from . import EXIT_ERROR, __version__
 from .bom import load_catalog_overrides
 from .catalog import OfflineCatalog
 from .cost import analyze_bom_cost, load_rates, money
@@ -15,6 +15,7 @@ from .dfm import check_pcb_dfm
 from .eval_harness import compute_eval_metrics, evaluate_electrical_margins, finalize_eval_metrics
 from .guardrails import check_safety_guardrails
 from .parser import compute_dir_sha256, inspect_eprj3
+from .policy import GateDecision, GateReason, decide_audit
 from .rules import check_fab_gates
 from .validation import (
     DATA_TRUST_NOTICE,
@@ -405,6 +406,22 @@ def _build_agent_actions(
 
     # 2. Fab gates (2026 coupon / Economic SMT / surcharges)
     if fab_gates:
+        manuf = fab_gates.get("fab_manufacturability") or {}
+        if manuf.get("manufacturable") == "ineligible":
+            manuf_notes = [str(n) for n in (manuf.get("notes") or []) if n]
+            rec_tier = str(manuf.get("recommended_smt_tier") or "needs_panelization")
+            notes_text = "；".join(manuf_notes) if manuf_notes else "单片边长不满足产线最小尺寸要求，需加工艺边或拼板后方可生产"
+            add(
+                "FAB-MANUF",
+                "add_panelization_or_rails",
+                "FAB_MANUFACTURABILITY_INELIGIBLE",
+                "P0_BLOCKER",
+                "fab_gates",
+                "board",
+                ["board_outline"],
+                f"当前单片方案不可直接生产（recommended_smt_tier={rec_tier}）：{notes_text}",
+                "请加工艺边或拼板使板框尺寸满足产线最小边长要求（≥ 10 × 10 mm；若需走标准型 SMT 则须 ≥ 70 × 70 mm）后重跑 jlc-fabgate audit 复检（注意客户拼板会失去 2026 免费打样券资格）",
+            )
         order_scope_codes = {
             "QUANTITY_NOT_5",
             "CUSTOMER_PANELIZE_BREAKS_COUPON",
@@ -662,6 +679,21 @@ def _build_agent_actions(
     return actions
 
 
+def _readonly_violation_decision(sha_before: str | None, sha_after: str | None) -> dict[str, Any]:
+    return GateDecision(
+        exit_code=EXIT_ERROR,
+        status="readonly_violation",
+        blocking_reasons=(
+            GateReason(
+                code="READONLY_SHA256_MISMATCH",
+                pillar="integrity",
+                severity="blocker",
+                message=f"源工程只读 SHA-256 校验失败（before={sha_before} vs after={sha_after}）",
+            ),
+        ),
+    ).to_dict()
+
+
 def _readonly_violation_action(sha_before: str | None, sha_after: str | None, proj_name: str) -> dict[str, Any]:
     return {
         "action_id": _stable_action_id("RO-FAIL", "halt_readonly_violation", "READONLY_SHA256_MISMATCH", [proj_name], {}),
@@ -791,6 +823,7 @@ def audit_board(
                 **common_meta,
                 "exit_code": EXIT_ERROR,
                 "status": "readonly_violation",
+                "gate_decision": _readonly_violation_decision(sha_before, sha_after),
                 "readonly_sha256_before": sha_before,
                 "readonly_sha256": sha_after,
                 "readonly_sha256_verified": False,
@@ -803,11 +836,13 @@ def audit_board(
                 "eval_metrics": None,
                 "agent_actions": [_readonly_violation_action(sha_before, sha_after, inspection.get("project_name") or p.name)],
             }
+        early_decision = decide_audit(inspection, None, None, None, None)
         actions = _build_agent_actions(inspection, None, None, None, None)
         return {
             **common_meta,
-            "exit_code": EXIT_ERROR,
-            "status": "error",
+            "exit_code": early_decision.exit_code,
+            "status": early_decision.status,
+            "gate_decision": early_decision.to_dict(),
             "readonly_sha256_before": sha_before,
             "readonly_sha256": sha_after,
             "readonly_sha256_verified": readonly_ok,
@@ -828,6 +863,7 @@ def audit_board(
                 **common_meta,
                 "exit_code": EXIT_ERROR,
                 "status": "readonly_violation",
+                "gate_decision": _readonly_violation_decision(sha_before, sha_after),
                 "readonly_sha256_before": sha_before,
                 "readonly_sha256": sha_after,
                 "readonly_sha256_verified": False,
@@ -840,11 +876,13 @@ def audit_board(
                 "eval_metrics": None,
                 "agent_actions": [_readonly_violation_action(sha_before, sha_after, inspection.get("project_name") or p.name)],
             }
+        early_decision = decide_audit(inspection, None, None, None, None)
         actions = _build_agent_actions(inspection, None, None, None, None)
         return {
             **common_meta,
-            "exit_code": EXIT_UNKNOWN,
-            "status": "needs_board_selection",
+            "exit_code": early_decision.exit_code,
+            "status": early_decision.status,
+            "gate_decision": early_decision.to_dict(),
             "readonly_sha256_before": sha_before,
             "readonly_sha256": sha_after,
             "readonly_sha256_verified": readonly_ok,
@@ -906,30 +944,16 @@ def audit_board(
 
     agent_actions = _build_agent_actions(inspection, fab_gates, pcb_dfm, guardrails, bom_cost)
 
-    # Exit code determination:
-    # 3 = parse error / unreadable / invalid config / readonly SHA-256 violation
-    # 2 = any unknown unit, unknown library/quote, DFM FAIL blocker, or pending manual review
-    # 0 = clean complete deterministic pass (DFM WARN still exits 0 with P2_DFM_WARN actions)
-    # Note: electrical_margins is advisory-only and MUST NOT alter existing exit_code contracts.
-    has_unknown_or_review = (
-        inspection["status"] == "warning"
-        or not inspection["canvas"]["unit_valid"]
-        or pcb_dfm["status"] == "FAIL"
-        or bom_cost["status"] == "unknown"
-        or fab_gates["free_pcb_coupon_2026"]["status"] == "needs_review"
-        or fab_gates["free_pcb_coupon_2026"]["review_count"] > 0
-        or fab_gates["economic_smt_2026"]["status"] == "needs_review"
-        or fab_gates["economic_smt_2026"]["review_count"] > 0
-        or fab_gates["fab_manufacturability"]["manufacturable"] == "needs_review"
-        or guardrails["summary"]["needs_review_count"] > 0
-    )
-    exit_code = EXIT_UNKNOWN if has_unknown_or_review else EXIT_OK
+    # Unified release decision via policy.py (single source of truth):
+    # - electrical_margins is advisory-only and MUST NOT alter exit_code.
+    decision = decide_audit(inspection, fab_gates, pcb_dfm, guardrails, bom_cost)
 
     result: dict[str, Any] = {
         **common_meta,
         "uncovered_checks": list(pcb_dfm.get("uncovered_checks") or UNCOVERED_CHECKS),
-        "exit_code": exit_code,
-        "status": "needs_attention" if exit_code == EXIT_UNKNOWN else "ok",
+        "exit_code": decision.exit_code,
+        "status": decision.status,
+        "gate_decision": decision.to_dict(),
         "readonly_sha256_before": sha_before,
         "readonly_sha256": None,
         "readonly_sha256_verified": None,
@@ -955,6 +979,7 @@ def audit_board(
             **common_meta,
             "exit_code": EXIT_ERROR,
             "status": "readonly_violation",
+            "gate_decision": _readonly_violation_decision(sha_before, sha_after),
             "readonly_sha256_before": sha_before,
             "readonly_sha256": sha_after,
             "readonly_sha256_verified": False,
@@ -1097,6 +1122,9 @@ def render_audit_markdown(result: dict[str, Any]) -> str:
     lines.append(
         f"- **产线可行性**：{manuf_cn}（建议 SMT 产线：`{fg['fab_manufacturability']['recommended_smt_tier']}`）"
     )
+    if manuf_val == "ineligible":
+        for note in fg["fab_manufacturability"].get("notes") or []:
+            lines.append(f"  - [BLOCKER] `FAB_MANUFACTURABILITY_INELIGIBLE`：{sanitize_markdown_text(note, max_len=_REASON_MAX)}")
     if fg.get("standard_smt_70mm_boundary_notice"):
         b70 = fg["standard_smt_70mm_boundary_notice"]
         if b70.get("hit_exact_boundary"):
