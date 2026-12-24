@@ -202,6 +202,93 @@ def _build_agent_actions(
                 safe_t = _safe_label(raw_target)
                 raw_msg = str(f.get("message") or "")
                 if cid == "DFM-01":
+                    ev = f.get("evidence") or {}
+                    if code == "DFM01_UNVERIFIED_ARCS":
+                        arc_ids = [
+                            sanitize_untrusted_text(str(a.get("id")), max_len=64)
+                            for a in (ev.get("arcs") or [])
+                            if isinstance(a, dict) and a.get("id")
+                        ]
+                        add(
+                            "DFM-EDGE",
+                            "verify_unverified_geometry_drc",
+                            code,
+                            "P2_DFM_WARN",
+                            "pcb_dfm",
+                            "board",
+                            [raw_target],
+                            raw_msg,
+                            "在嘉立创 EDA 中执行原生 DRC，人工复核无法精确验证板边安全距的圆弧走线",
+                            untrusted_data={
+                                "items": arc_ids[:10],
+                                "requires_native_drc": True,
+                            },
+                        )
+                        continue
+                    if code == "DFM01_OPEN_OUTLINE_TRACK_CONTAINMENT_UNVERIFIED":
+                        add(
+                            "DFM-EDGE",
+                            "fix_outline_closure",
+                            code,
+                            "P2_DFM_WARN",
+                            "pcb_dfm",
+                            "board",
+                            ["Layer11"],
+                            raw_msg,
+                            "先修复 Layer 11 板框闭合性/自交问题，再重跑审计以完成走线板内包含判定",
+                            untrusted_data={"checked_tracks": ev.get("checked_tracks")},
+                        )
+                        continue
+                    is_track_finding = code.startswith("TRACK_") or (
+                        isinstance(ev, dict) and any(k in ev for k in ("primitive_id", "layer_id"))
+                    )
+                    if is_track_finding:
+                        t_net = str(ev.get("net") or "")
+                        t_prim = str(ev.get("primitive_id") or "")
+                        t_layer = ev.get("layer_id")
+                        safe_net = _safe_label(t_net or "无网络", max_len=24)
+                        safe_prim = _safe_label(t_prim or raw_target, max_len=32)
+                        scope = "net" if t_net else "board"
+                        ud_t: dict[str, Any] = {
+                            "net": sanitize_untrusted_text(t_net, max_len=64),
+                            "layer_id": t_layer,
+                            "primitive_id": sanitize_untrusted_text(t_prim, max_len=64),
+                            "coords_mm": ev.get("coords_mm"),
+                            "width_mm": ev.get("width_mm"),
+                            "distance_mm": ev.get("distance_mm"),
+                        }
+                        if ev.get("out_of_board_mm") is not None:
+                            ud_t["out_of_board_mm"] = ev.get("out_of_board_mm")
+                        if ev.get("reason") is not None:
+                            ud_t["reason"] = ev.get("reason")
+                        action_targets = [t_net, t_prim] if (t_net and t_prim) else [raw_target]
+                        if sev == "fail":
+                            add(
+                                "DFM-EDGE",
+                                "repair_track_edge_clearance",
+                                code,
+                                "P0_BLOCKER",
+                                "pcb_dfm",
+                                scope,
+                                action_targets,
+                                raw_msg,
+                                f"在 PCB 层 L{t_layer} 将越界/贴边走线（见 untrusted_data；网络 {safe_net}，图元 {safe_prim}）拉回板框之内并避开内槽，确保铜边距板边/内槽 ≥ 0.30 mm（推荐 ≥ 0.50 mm）",
+                                untrusted_data=ud_t,
+                            )
+                        elif sev == "warn":
+                            add(
+                                "DFM-EDGE",
+                                "review_track_edge_clearance",
+                                code,
+                                "P2_DFM_WARN",
+                                "pcb_dfm",
+                                scope,
+                                action_targets,
+                                raw_msg,
+                                f"若采用 V-Cut 拼板出货，建议在层 L{t_layer} 将走线（见 untrusted_data；网络 {safe_net}，图元 {safe_prim}）向板内调整，使铜边距板边/内槽 ≥ 0.50 mm",
+                                untrusted_data=ud_t,
+                            )
+                        continue
                     if sev == "fail":
                         scope = "board" if code == "EDGE_CLEARANCE_NO_OUTLINE" else "component"
                         ud = {} if scope == "board" else {"designators": [raw_target]}

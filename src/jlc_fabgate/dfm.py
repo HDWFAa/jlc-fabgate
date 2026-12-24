@@ -835,10 +835,348 @@ def _check_dfm_02_outline(outline_info: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _parse_arc_spec(raw_spec: Any) -> tuple[float, float, float, float, float] | None:
+    if (
+        isinstance(raw_spec, (list, tuple))
+        and len(raw_spec) == 5
+        and all(_is_finite_num(v) for v in raw_spec)
+    ):
+        cx, cy, r, a0, sw = (float(raw_spec[i]) for i in range(5))
+        if r > 0.0:
+            return (cx, cy, r, a0, sw)
+    return None
+
+
+def _is_track_arc_unverified(t: dict[str, Any], sag: float) -> bool:
+    arc_unv_flag = t.get("arc_unverified")
+    return (
+        arc_unv_flag is True
+        or (arc_unv_flag is False and sag > POUR_ARC_MAX_SAG_MM + 2e-5)
+        or (arc_unv_flag is None and sag > POUR_ARC_MAX_SAG_MM + 1e-6)
+    )
+
+
+def _clip_segment_to_closed_outline(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    closed_segs: list[tuple[float, float, float, float]],
+) -> tuple[list[tuple[float, float, float, float]], bool]:
+    """Clip a 2D line segment to the strict interior of `closed_segs` (even-odd rule).
+
+    Returns `(inside_subsegments, was_clipped_or_excluded)`.
+    """
+    dx, dy = x2 - x1, y2 - y1
+    len_sq = dx * dx + dy * dy
+    len_p = math.sqrt(len_sq)
+    if len_p <= 1e-9:
+        mx, my = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+        inside = _point_in_segments_even_odd(mx, my, closed_segs) and all(
+            _point_to_segment_dist(mx, my, *s) > EPS for s in closed_segs
+        )
+        return ([(x1, y1, x2, y2)], False) if inside else ([], True)
+
+    ts: list[float] = [0.0, 1.0]
+    t_tol = min(1e-6, max(1e-9, 1e-8 / len_p))
+    for ax, ay, bx, by in closed_segs:
+        sx, sy = bx - ax, by - ay
+        len_s = math.hypot(sx, sy)
+        if len_s <= 1e-12:
+            if _point_to_segment_dist(ax, ay, x1, y1, x2, y2) <= 1e-8:
+                tc = ((ax - x1) * dx + (ay - y1) * dy) / len_sq
+                if 0.0 < tc < 1.0:
+                    ts.append(tc)
+            continue
+        denom = dx * sy - dy * sx
+        if abs(denom) <= 1e-12 * max(1.0, len_p * len_s):
+            perp = abs((ax - x1) * dy - (ay - y1) * dx) / len_p
+            if perp <= 1e-7:
+                for px, py in ((ax, ay), (bx, by)):
+                    tc = ((px - x1) * dx + (py - y1) * dy) / len_sq
+                    if 0.0 < tc < 1.0:
+                        ts.append(tc)
+        else:
+            t = ((ax - x1) * sy - (ay - y1) * sx) / denom
+            u = ((ax - x1) * dy - (ay - y1) * dx) / denom
+            u_tol = min(1e-6, max(1e-9, 1e-8 / len_s))
+            if -t_tol <= t <= 1.0 + t_tol and -u_tol <= u <= 1.0 + u_tol:
+                tc = max(0.0, min(1.0, t))
+                if 0.0 < tc < 1.0:
+                    ts.append(tc)
+
+    ts.sort()
+    dedup: list[float] = [ts[0]]
+    for val in ts[1:]:
+        if val - dedup[-1] > 1e-7:
+            dedup.append(val)
+
+    kept: list[tuple[float, float, float, float]] = []
+    kept_frac = 0.0
+    for i in range(len(dedup) - 1):
+        ta, tb = dedup[i], dedup[i + 1]
+        if tb - ta <= 1e-7:
+            continue
+        tm = 0.5 * (ta + tb)
+        mx, my = x1 + tm * dx, y1 + tm * dy
+        if _point_in_segments_even_odd(mx, my, closed_segs) and all(
+            _point_to_segment_dist(mx, my, *s) > EPS for s in closed_segs
+        ):
+            kept.append((x1 + ta * dx, y1 + ta * dy, x1 + tb * dx, y1 + tb * dy))
+            kept_frac += tb - ta
+
+    excluded = (not kept) or (kept_frac < 1.0 - 1e-6)
+    return kept, excluded
+
+
+def _clip_arc_to_closed_outline(
+    spec: tuple[float, float, float, float, float],
+    closed_segs: list[tuple[float, float, float, float]],
+) -> tuple[list[tuple[float, float, float, float]], bool]:
+    """Clip a circular arc (`cx, cy, r, a0, sweep`) to the strict interior of `closed_segs`."""
+    cx, cy, r, a0, sw = spec
+    if r <= 1e-12 or abs(sw) <= 1e-12:
+        sx, sy = cx + r * math.cos(a0), cy + r * math.sin(a0)
+        return _clip_segment_to_closed_outline(sx, sy, sx, sy, closed_segs)
+
+    us: list[float] = [0.0, 1.0]
+    two_pi = 2.0 * math.pi
+
+    def _add_angle(theta: float) -> None:
+        if sw >= 0.0:
+            delta = (theta - a0) % two_pi
+            if delta <= sw + 1e-11:
+                u = delta / sw
+                if 0.0 < u < 1.0:
+                    us.append(u)
+        else:
+            delta = (a0 - theta) % two_pi
+            if delta <= (-sw) + 1e-11:
+                u = delta / (-sw)
+                if 0.0 < u < 1.0:
+                    us.append(u)
+
+    for ax, ay, bx, by in closed_segs:
+        dx, dy = bx - ax, by - ay
+        fx, fy = ax - cx, ay - cy
+        aa = dx * dx + dy * dy
+        if aa <= 1e-18:
+            if abs(math.hypot(fx, fy) - r) <= 1e-7:
+                _add_angle(math.atan2(fy, fx))
+            continue
+        bb = 2.0 * (fx * dx + fy * dy)
+        cc = fx * fx + fy * fy - r * r
+        disc = bb * bb - 4.0 * aa * cc
+        if disc < -1e-12:
+            continue
+        sd = math.sqrt(max(0.0, disc))
+        seg_len = math.sqrt(aa)
+        s_tol = min(1e-6, max(1e-9, 1e-8 / seg_len))
+        for root_s in ((-bb - sd) / (2.0 * aa), (-bb + sd) / (2.0 * aa)):
+            if -s_tol <= root_s <= 1.0 + s_tol:
+                sc = max(0.0, min(1.0, root_s))
+                ix, iy = ax + sc * dx, ay + sc * dy
+                _add_angle(math.atan2(iy - cy, ix - cx))
+
+    us.sort()
+    dedup: list[float] = [us[0]]
+    for val in us[1:]:
+        if val - dedup[-1] > 1e-7:
+            dedup.append(val)
+
+    kept: list[tuple[float, float, float, float]] = []
+    kept_frac = 0.0
+    for i in range(len(dedup) - 1):
+        ua, ub = dedup[i], dedup[i + 1]
+        if ub - ua <= 1e-7:
+            continue
+        um = 0.5 * (ua + ub)
+        ang_m = a0 + um * sw
+        mx, my = cx + r * math.cos(ang_m), cy + r * math.sin(ang_m)
+        if _point_in_segments_even_odd(mx, my, closed_segs) and all(
+            _point_to_segment_dist(mx, my, *s) > EPS for s in closed_segs
+        ):
+            sub_sw = sw * (ub - ua)
+            # Subdivide long surviving sub-arcs so chord endpoints match the true arc cleanly.
+            sub_sag = r * (1.0 - math.cos(min(math.pi, abs(sub_sw) * 0.5)))
+            if sub_sag > 0.005:
+                max_sag = 0.005
+                sin_q = math.sqrt(min(1.0, max_sag / (2.0 * r)))
+                n_sub = max(2, min(64, math.ceil(abs(sub_sw) / max(4.0 * math.asin(sin_q), 1e-12))))
+            else:
+                n_sub = 1
+            for k in range(n_sub):
+                a_k0 = a0 + (ua + (ub - ua) * (k / n_sub)) * sw
+                a_k1 = a0 + (ua + (ub - ua) * ((k + 1) / n_sub)) * sw
+                kept.append(
+                    (
+                        cx + r * math.cos(a_k0),
+                        cy + r * math.sin(a_k0),
+                        cx + r * math.cos(a_k1),
+                        cy + r * math.sin(a_k1),
+                    )
+                )
+            kept_frac += ub - ua
+
+    excluded = (not kept) or (kept_frac < 1.0 - 1e-6)
+    return kept, excluded
+
+
+def _closest_points_between_segments(
+    ax1: float,
+    ay1: float,
+    ax2: float,
+    ay2: float,
+    bx1: float,
+    by1: float,
+    bx2: float,
+    by2: float,
+) -> tuple[tuple[float, float], tuple[float, float], float]:
+    if _segments_intersect(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2):
+        return (ax1, ay1), (ax1, ay1), 0.0
+    cands: list[tuple[float, tuple[float, float], tuple[float, float]]] = []
+    for ex, ey in ((ax1, ay1), (ax2, ay2)):
+        qx, qy, d = _closest_point_on_seg(ex, ey, bx1, by1, bx2, by2)
+        cands.append((d, (ex, ey), (qx, qy)))
+    for ex, ey in ((bx1, by1), (bx2, by2)):
+        qx, qy, d = _closest_point_on_seg(ex, ey, ax1, ay1, ax2, ay2)
+        cands.append((d, (qx, qy), (ex, ey)))
+    d, pa, pb = min(cands, key=lambda item: item[0])
+    return pa, pb, d
+
+
+def _closest_point_on_pad_to_point(
+    pad: dict[str, Any], px: float, py: float
+) -> tuple[float, float, float]:
+    kind = _pad_shape_kind(pad)
+    if kind == "circle":
+        cx, cy = float(pad["cx_mm"]), float(pad["cy_mm"])
+        r = float(pad["radius_mm"])
+        dx, dy = px - cx, py - cy
+        dc = math.hypot(dx, dy)
+        if dc <= r:
+            return px, py, 0.0
+        qx, qy = cx + dx * r / dc, cy + dy * r / dc
+        return qx, qy, dc - r
+    if kind == "oval":
+        ax, ay, bx, by, r = _pad_stadium_segment(pad)
+        sx, sy, dc = _closest_point_on_seg(px, py, ax, ay, bx, by)
+        if dc <= r:
+            return px, py, 0.0
+        qx, qy = sx + (px - sx) * r / dc, sy + (py - sy) * r / dc
+        return qx, qy, dc - r
+    if kind == "ellipse":
+        cx, cy, ca, sa, a, b = _pad_local_frame(pad)
+        lx, ly = _world_to_local(px, py, cx, cy, ca, sa)
+        if a <= 1e-12 or b <= 1e-12:
+            ax, ay = _local_to_world(-a, -b, cx, cy, ca, sa)
+            bx, by = _local_to_world(a, b, cx, cy, ca, sa)
+            return _closest_point_on_seg(px, py, ax, ay, bx, by)
+        x, y = abs(lx), abs(ly)
+        if (x * x) / (a * a) + (y * y) / (b * b) <= 1.0:
+            return px, py, 0.0
+        a2, b2 = a * a, b * b
+        ax_e, by_e = a * x, b * y
+        lo = 0.0
+        hi = max(ax_e, by_e) + max(a2, b2)
+        while (ax_e / (a2 + hi)) ** 2 + (by_e / (b2 + hi)) ** 2 > 1.0:
+            hi *= 2.0
+        for _ in range(80):
+            mid = (lo + hi) * 0.5
+            if (ax_e / (a2 + mid)) ** 2 + (by_e / (b2 + mid)) ** 2 > 1.0:
+                lo = mid
+            else:
+                hi = mid
+            if hi - lo <= 1e-14 * (1.0 + hi):
+                break
+        t = (lo + hi) * 0.5
+        qlx = math.copysign((a2 * x) / (a2 + t), lx)
+        qly = math.copysign((b2 * y) / (b2 + t), ly)
+        qx, qy = _local_to_world(qlx, qly, cx, cy, ca, sa)
+        return qx, qy, math.hypot(px - qx, py - qy)
+    cx, cy, ca, sa, hw, hh = _pad_local_frame(pad)
+    lx, ly = _world_to_local(px, py, cx, cy, ca, sa)
+    qlx = max(-hw, min(hw, lx))
+    qly = max(-hh, min(hh, ly))
+    qx, qy = _local_to_world(qlx, qly, cx, cy, ca, sa)
+    return qx, qy, math.hypot(px - qx, py - qy)
+
+
+def _closest_points_pad_to_segment(
+    pad: dict[str, Any], x1: float, y1: float, x2: float, y2: float
+) -> tuple[tuple[float, float], tuple[float, float], float]:
+    d = _pad_to_segment_dist(pad, x1, y1, x2, y2)
+    if d <= 1e-9:
+        return (x1, y1), (x1, y1), 0.0
+    kind = _pad_shape_kind(pad)
+    if kind == "circle":
+        sx, sy, _ = _closest_point_on_seg(float(pad["cx_mm"]), float(pad["cy_mm"]), x1, y1, x2, y2)
+        qx, qy, _ = _closest_point_on_pad_to_point(pad, sx, sy)
+        return (qx, qy), (sx, sy), d
+    if kind == "oval":
+        ax, ay, bx, by, r = _pad_stadium_segment(pad)
+        pa, pb, sd = _closest_points_between_segments(ax, ay, bx, by, x1, y1, x2, y2)
+        if sd <= r:
+            return pb, pb, 0.0
+        qx = pa[0] + (pb[0] - pa[0]) * r / sd
+        qy = pa[1] + (pb[1] - pa[1]) * r / sd
+        return (qx, qy), pb, d
+    if kind == "rect":
+        corners = _pad_corners_mm(pad)
+        best_pair: tuple[float, tuple[float, float], tuple[float, float]] | None = None
+        for i in range(4):
+            p1, p2 = corners[i], corners[(i + 1) % 4]
+            pa, pb, cd = _closest_points_between_segments(p1[0], p1[1], p2[0], p2[1], x1, y1, x2, y2)
+            if best_pair is None or cd < best_pair[0]:
+                best_pair = (cd, pa, pb)
+        assert best_pair is not None
+        return best_pair[1], best_pair[2], d
+    # Ellipse: check endpoints and exact support point facing the line.
+    q1x, q1y, d1 = _closest_point_on_pad_to_point(pad, x1, y1)
+    q2x, q2y, d2 = _closest_point_on_pad_to_point(pad, x2, y2)
+    best_p, best_s, best_d = ((q1x, q1y), (x1, y1), d1) if d1 <= d2 else ((q2x, q2y), (x2, y2), d2)
+    cx, cy, ca, sa, a, b = _pad_local_frame(pad)
+    if a > 1e-12 and b > 1e-12:
+        lx1, ly1 = _world_to_local(x1, y1, cx, cy, ca, sa)
+        lx2, ly2 = _world_to_local(x2, y2, cx, cy, ca, sa)
+        dx, dy = lx2 - lx1, ly2 - ly1
+        seg_len = math.hypot(dx, dy)
+        if seg_len > 1e-12:
+            nx, ny = -dy / seg_len, dx / seg_len
+            if nx * lx1 + ny * ly1 < 0.0:
+                nx, ny = -nx, -ny
+            supp = math.hypot(a * nx, b * ny)
+            qlx, qly = (a * a * nx) / supp, (b * b * ny) / supp
+            qx, qy = _local_to_world(qlx, qly, cx, cy, ca, sa)
+            sx, sy, sd = _closest_point_on_seg(qx, qy, x1, y1, x2, y2)
+            if sd < best_d:
+                best_p, best_s, best_d = (qx, qy), (sx, sy), sd
+    return best_p, best_s, d
+
+
+def _bridge_crosses_outline_or_outside(
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    closed_segs: list[tuple[float, float, float, float]],
+) -> bool:
+    """Return True if the straight bridge from `p1` to `p2` crosses/touches `closed_segs` or leaves the board."""
+    x1, y1 = p1
+    x2, y2 = p2
+    if math.hypot(x2 - x1, y2 - y1) <= 1e-9:
+        return not _point_in_segments_even_odd(x1, y1, closed_segs)
+    for seg in closed_segs:
+        if _segment_to_segment_dist(x1, y1, x2, y2, *seg) <= EPS:
+            return True
+    mx, my = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+    return not _point_in_segments_even_odd(mx, my, closed_segs)
+
+
 def _check_dfm_01_edge_clearance(
     outline_info: dict[str, Any],
     pads: list[dict[str, Any]],
     vias: list[dict[str, Any]],
+    tracks_by_net: dict[str, list[dict[str, Any]]] | None = None,
+    unverified_arcs: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     findings: list[dict[str, Any]] = []
     all_segs = outline_info["all_segments"]
@@ -849,7 +1187,7 @@ def _check_dfm_01_edge_clearance(
             {
                 "code": "EDGE_CLEARANCE_NO_OUTLINE",
                 "severity": "fail",
-                "message": "缺少板框轮廓，无法计算焊盘/过孔距板边安全距",
+                "message": "缺少板框轮廓，无法计算焊盘/过孔/走线距板边安全距",
                 "evidence": None,
             }
         )
@@ -858,11 +1196,15 @@ def _check_dfm_01_edge_clearance(
             "code": "EDGE_CLEARANCE",
             "title": "板边安全距与器件越界",
             "status": "FAIL",
+            "dynamic_uncovered_checks": [],
+            "unverified_track_edge_count": 0,
+            "checked_tracks": 0,
             "findings": findings,
         }
 
     # Only run point-in-polygon when the outline contains at least one closed loop.
     can_test_inside = len(closed_segs) > 0
+    can_test_track_inside = bool(outline_info.get("is_closed")) and len(closed_segs) > 0
     outline_verts: set[tuple[float, float]] = set()
     for x1, y1, x2, y2 in all_segs:
         outline_verts.add((x1, y1))
@@ -870,6 +1212,9 @@ def _check_dfm_01_edge_clearance(
     min_clearance_mm: float | None = None
     fail_count = 0
     warn_count = 0
+    dynamic_uncovered: list[str] = []
+    unverified_track_edge_count = 0
+    checked_tracks = 0
 
     def record_issue(
         target: str,
@@ -1006,14 +1351,295 @@ def _check_dfm_01_edge_clearance(
             outside = True
         record_issue(target, "过孔", edge_d, outside, cx, cy, cuts_copper=cuts_copper)
 
+    # Track solid-width edge clearance & containment check (lines + arcs, incl. empty net "").
+    unverified_arc_map: dict[tuple[str, str], dict[str, Any]] = {}
+    for ua in unverified_arcs or []:
+        if not isinstance(ua, dict):
+            continue
+        aid = str(ua.get("parent_id") or ua.get("id") or "?")
+        anet = str(ua.get("net") or "").strip()
+        key = (anet, aid)
+        if key not in unverified_arc_map:
+            entry: dict[str, Any] = {
+                "id": aid,
+                "net": anet,
+                "layer_id": int(ua.get("layer_id") or 0),
+                "reason": str(ua.get("reason") or "unverified_arc"),
+            }
+            if ua.get("chord_error_mm") is not None:
+                entry["chord_error_mm"] = float(ua["chord_error_mm"])
+            unverified_arc_map[key] = entry
+
+    track_findings_by_parent: dict[tuple[int, str, str], dict[str, Any]] = {}
+    for net, segs in (tracks_by_net or {}).items():
+        net_s = str(net or "").strip()
+        for idx, t in enumerate(segs):
+            if not all(_is_finite_num(t.get(k)) for k in ("x1_mm", "y1_mm", "x2_mm", "y2_mm")):
+                continue
+            checked_tracks += 1
+            lid = int(t.get("layer_id") or 0)
+            x1, y1 = float(t["x1_mm"]), float(t["y1_mm"])
+            x2, y2 = float(t["x2_mm"]), float(t["y2_mm"])
+            width_mm = max(0.0, float(t.get("width_mm") or 0.0)) if _is_finite_num(t.get("width_mm")) else 0.0
+            hw = width_mm * 0.5
+            tid = str(t.get("id") or f"{net_s or 'NO_NET'}:L{lid}:T{idx}")
+            parent_id = str(t.get("parent_id") or _SEG_SUFFIX_RE.sub("", tid))
+            kind = "arc" if str(t.get("kind") or "").lower() == "arc" else "line"
+            sag = max(0.0, float(t.get("chord_error_mm") or 0.0)) if _is_finite_num(t.get("chord_error_mm")) else 0.0
+            arc_spec = _parse_arc_spec(t.get("arc_spec")) if kind == "arc" else None
+
+            if kind == "arc":
+                if _is_track_arc_unverified(t, sag) or (arc_spec is None and sag > 0.0):
+                    ukey = (net_s, parent_id)
+                    if ukey not in unverified_arc_map:
+                        unverified_arc_map[ukey] = {
+                            "id": parent_id,
+                            "net": net_s,
+                            "layer_id": lid,
+                            "reason": (
+                                "arc_chord_error_exceeds_limit"
+                                if _is_track_arc_unverified(t, sag)
+                                else "arc_missing_exact_spec"
+                            ),
+                            "chord_error_mm": round(sag, 6),
+                        }
+
+            if arc_spec is not None:
+                center_d = min(
+                    (_segment_to_arc_dist(sx1, sy1, sx2, sy2, arc_spec) for sx1, sy1, sx2, sy2 in all_segs),
+                    default=0.0,
+                )
+                cx_a, cy_a, r_a, a0_a, sw_a = arc_spec
+                mid_ang = a0_a + sw_a * 0.5
+                mid_x = cx_a + r_a * math.cos(mid_ang)
+                mid_y = cy_a + r_a * math.sin(mid_ang)
+                eff_center_d = center_d
+            else:
+                center_d = min(
+                    (_segment_to_segment_dist(x1, y1, x2, y2, *seg) for seg in all_segs),
+                    default=0.0,
+                )
+                mid_x = (x1 + x2) * 0.5
+                mid_y = (y1 + y2) * 0.5
+                eff_center_d = max(0.0, center_d - sag) if (kind == "arc" and sag > 0.0) else center_d
+
+            edge_d = eff_center_d - hw
+            outside_pts: list[tuple[float, float]] = []
+            if can_test_track_inside:
+                for px, py in ((x1, y1), (x2, y2), (mid_x, mid_y)):
+                    if not _point_in_segments_even_odd(px, py, closed_segs):
+                        outside_pts.append((px, py))
+
+            pt_outside = bool(outside_pts)
+            if pt_outside:
+                max_out_pt_d = max(
+                    min((_point_to_segment_dist(px, py, *seg) for seg in all_segs), default=0.0)
+                    for px, py in outside_pts
+                )
+                out_depth = max_out_pt_d + hw
+                signed_dist = -out_depth
+                out_of_board_mm = out_depth
+                status_rank = 0
+                code = "TRACK_OUT_OF_BOARD"
+                reason = "outside_board_outline"
+            elif center_d <= EPS or eff_center_d <= EPS:
+                signed_dist = 0.0
+                out_of_board_mm = hw
+                status_rank = 0
+                code = "TRACK_CUTS_OUTLINE"
+                reason = "crosses_outline_or_cutout"
+            elif edge_d <= EPS:
+                signed_dist = edge_d
+                out_of_board_mm = max(0.0, -edge_d)
+                status_rank = 0
+                code = "TRACK_CUTS_OUTLINE"
+                reason = "half_width_exceeds_outline"
+            elif edge_d < EDGE_FAIL_MM - EPS:
+                signed_dist = edge_d
+                out_of_board_mm = 0.0
+                status_rank = 1
+                code = "TRACK_EDGE_CLEARANCE_LT_0_30MM"
+                reason = "below_edge_clearance_fail_threshold"
+            elif edge_d < EDGE_WARN_MM - EPS:
+                signed_dist = edge_d
+                out_of_board_mm = 0.0
+                status_rank = 2
+                code = "TRACK_EDGE_CLEARANCE_LT_0_50MM"
+                reason = "below_edge_clearance_warn_threshold"
+            else:
+                if min_clearance_mm is None or edge_d < min_clearance_mm:
+                    min_clearance_mm = edge_d
+                continue
+
+            if min_clearance_mm is None or signed_dist < min_clearance_mm:
+                min_clearance_mm = signed_dist
+
+            coords_mm: dict[str, Any] = {
+                "x1_mm": round(x1, 5),
+                "y1_mm": round(y1, 5),
+                "x2_mm": round(x2, 5),
+                "y2_mm": round(y2, 5),
+            }
+            if arc_spec is not None:
+                coords_mm["arc_mid_mm"] = [round(mid_x, 5), round(mid_y, 5)]
+
+            rec = {
+                "status_rank": status_rank,
+                "signed_dist": signed_dist,
+                "out_of_board_mm": out_of_board_mm,
+                "code": code,
+                "severity": "fail" if status_rank <= 1 else "warn",
+                "reason": reason,
+                "kind": kind,
+                "net": net_s,
+                "layer_id": lid,
+                "parent_id": parent_id,
+                "segment_id": tid,
+                "coords_mm": coords_mm,
+                "width_mm": width_mm,
+                "half_width_mm": hw,
+                "segment_hit_count": 1,
+            }
+            pkey = (lid, net_s, parent_id)
+            prev = track_findings_by_parent.get(pkey)
+            if prev is None:
+                track_findings_by_parent[pkey] = rec
+            else:
+                hits = prev["segment_hit_count"] + 1
+                if (rec["status_rank"], rec["signed_dist"], rec["segment_id"]) < (
+                    prev["status_rank"],
+                    prev["signed_dist"],
+                    prev["segment_id"],
+                ):
+                    rec["segment_hit_count"] = hits
+                    track_findings_by_parent[pkey] = rec
+                else:
+                    prev["segment_hit_count"] = hits
+
+    for (_lid, _net_s, _pid), rec in sorted(
+        track_findings_by_parent.items(),
+        key=lambda kv: (kv[1]["status_rank"], kv[1]["signed_dist"], kv[0][0], kv[0][1], kv[0][2]),
+    ):
+        net_label = rec["net"] or "无网络"
+        target = f"{rec['net']}:{rec['parent_id']}" if rec["net"] else rec["parent_id"]
+        c = rec["coords_mm"]
+        hits = rec["segment_hit_count"]
+        hit_note = f"（已按母图元归并 {hits} 段）" if hits > 1 else ""
+        ev_common: dict[str, Any] = {
+            "kind": rec["kind"],
+            "net": rec["net"],
+            "layer_id": rec["layer_id"],
+            "primitive_id": rec["parent_id"],
+            "segment_id": rec["segment_id"],
+            "coords_mm": c,
+            "width_mm": round(rec["width_mm"], 5),
+            "half_width_mm": round(rec["half_width_mm"], 5),
+            "distance_mm": round(rec["signed_dist"], 3),
+            "reason": rec["reason"],
+            "segment_hit_count": hits,
+        }
+        code = rec["code"]
+        if code == "TRACK_OUT_OF_BOARD":
+            fail_count += 1
+            ev_common["out_of_board_mm"] = round(rec["out_of_board_mm"], 3)
+            msg = (
+                f"层 L{rec['layer_id']} 走线 {rec['parent_id']}（网络 {net_label}，线宽 {rec['width_mm']:.3f} mm）"
+                f"越出板框/内槽外部（({c['x1_mm']:.2f}, {c['y1_mm']:.2f}) → ({c['x2_mm']:.2f}, {c['y2_mm']:.2f}) mm，"
+                f"越界深度 {rec['out_of_board_mm']:.3f} mm）{hit_note}"
+            )
+        elif code == "TRACK_CUTS_OUTLINE":
+            fail_count += 1
+            ev_common["out_of_board_mm"] = round(rec["out_of_board_mm"], 3)
+            reason_cn = "穿出凹框或穿过内槽" if rec["reason"] == "crosses_outline_or_cutout" else "实体半宽侵出板边/内槽"
+            msg = (
+                f"层 L{rec['layer_id']} 走线 {rec['parent_id']}（网络 {net_label}，线宽 {rec['width_mm']:.3f} mm）"
+                f"{reason_cn}（({c['x1_mm']:.2f}, {c['y1_mm']:.2f}) → ({c['x2_mm']:.2f}, {c['y2_mm']:.2f}) mm，"
+                f"铜边越出/穿边 {rec['out_of_board_mm']:.3f} mm）{hit_note}"
+            )
+        elif code == "TRACK_EDGE_CLEARANCE_LT_0_30MM":
+            fail_count += 1
+            ev_common["min_required_mm"] = EDGE_FAIL_MM
+            msg = (
+                f"层 L{rec['layer_id']} 走线 {rec['parent_id']}（网络 {net_label}，线宽 {rec['width_mm']:.3f} mm）"
+                f"铜边距板边仅 {rec['signed_dist']:.3f} mm（低于 {EDGE_FAIL_MM:.2f} mm 红线；"
+                f"({c['x1_mm']:.2f}, {c['y1_mm']:.2f}) → ({c['x2_mm']:.2f}, {c['y2_mm']:.2f}) mm）{hit_note}"
+            )
+        else:
+            warn_count += 1
+            ev_common["recommended_mm"] = EDGE_WARN_MM
+            msg = (
+                f"层 L{rec['layer_id']} 走线 {rec['parent_id']}（网络 {net_label}，线宽 {rec['width_mm']:.3f} mm）"
+                f"铜边距板边 {rec['signed_dist']:.3f} mm（处于 {EDGE_FAIL_MM:.2f}–{EDGE_WARN_MM:.2f} mm 警戒区；"
+                f"({c['x1_mm']:.2f}, {c['y1_mm']:.2f}) → ({c['x2_mm']:.2f}, {c['y2_mm']:.2f}) mm），"
+                f"建议留足 ≥ {EDGE_WARN_MM:.2f} mm{hit_note}"
+            )
+        findings.append(
+            {
+                "code": code,
+                "severity": rec["severity"],
+                "target": target,
+                "message": msg,
+                "evidence": ev_common,
+            }
+        )
+
+    if checked_tracks > 0 and not outline_info.get("is_closed"):
+        dynamic_uncovered.append("track_edge_containment_unverified_open_outline")
+        unverified_track_edge_count += checked_tracks
+        warn_count += 1
+        findings.append(
+            {
+                "code": "DFM01_OPEN_OUTLINE_TRACK_CONTAINMENT_UNVERIFIED",
+                "severity": "warn",
+                "target": "Layer11",
+                "message": (
+                    f"板框未闭合/退化/自交，已计算 {checked_tracks} 段走线的边界距离，"
+                    "但无法执行可靠的板内/板外包含判定（已写入 uncovered_checks）"
+                ),
+                "evidence": {
+                    "checked_tracks": checked_tracks,
+                    "is_closed": False,
+                    "requires_native_drc": True,
+                },
+            }
+        )
+
+    unverified_arc_entries = sorted(unverified_arc_map.values(), key=lambda x: (x["layer_id"], x["net"], x["id"]))
+    if unverified_arc_entries:
+        arc_ids = [a["id"] for a in unverified_arc_entries]
+        dynamic_uncovered.append("unverified_arc_track_edge_clearance")
+        unverified_track_edge_count += len(unverified_arc_entries)
+        warn_count += 1
+        findings.append(
+            {
+                "code": "DFM01_UNVERIFIED_ARCS",
+                "severity": "warn",
+                "target": "unverified_arcs",
+                "message": (
+                    f"存在 {len(unverified_arc_entries)} 条无法精确验证板边安全距的圆弧走线"
+                    f"（{', '.join(arc_ids[:8])}），已写入 uncovered_checks，必须执行嘉立创 EDA 原生 DRC 复核"
+                ),
+                "evidence": {
+                    "unverified_arc_count": len(unverified_arc_entries),
+                    "arcs": unverified_arc_entries[:20],
+                    "requires_native_drc": True,
+                },
+            }
+        )
+
     status = "FAIL" if fail_count > 0 else "WARN" if warn_count > 0 else "PASS"
     if status == "PASS":
+        obj_summary = (
+            f"全部 {len(pads)} 个焊盘、{len(vias)} 个过孔与 {checked_tracks} 段走线均位于板框内，"
+            if checked_tracks > 0
+            else f"全部 {len(pads)} 个焊盘与 {len(vias)} 个过孔均位于板框内，"
+        )
         findings.append(
             {
                 "code": "EDGE_CLEARANCE_OK",
                 "severity": "info",
                 "message": (
-                    f"全部 {len(pads)} 个焊盘与 {len(vias)} 个过孔均位于板框内，"
+                    obj_summary
                     + (f"最小板边铜距 {min_clearance_mm:.3f} mm（≥ {EDGE_WARN_MM:.2f} mm）" if min_clearance_mm is not None else "无可检查对象")
                 ),
                 "evidence": {"min_clearance_mm": round(min_clearance_mm, 3) if min_clearance_mm is not None else None},
@@ -1026,6 +1652,10 @@ def _check_dfm_01_edge_clearance(
         "title": "板边安全距与器件越界",
         "status": status,
         "min_clearance_mm": round(min_clearance_mm, 3) if min_clearance_mm is not None else None,
+        "checked_tracks": checked_tracks,
+        "unverified_track_edge_count": unverified_track_edge_count,
+        "unverified_arc_count": len(unverified_arc_entries),
+        "dynamic_uncovered_checks": dynamic_uncovered,
         "findings": findings,
     }
 
@@ -1736,7 +2366,17 @@ def _check_dfm_04_connectivity(
     pad_net_pins: list[dict[str, Any]] | None = None,
     copper_stack_order: list[int] | None = None,
     unverified_arcs: list[dict[str, Any]] | None = None,
+    outline_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    clip_closed_segs: list[tuple[float, float, float, float]] = (
+        outline_info["closed_segments"]
+        if (
+            isinstance(outline_info, dict)
+            and outline_info.get("is_closed")
+            and outline_info.get("closed_segments")
+        )
+        else []
+    )
     pads_by_net: dict[str, list[dict[str, Any]]] = {}
     for pad in pads:
         net = str(pad.get("net") or "").strip()
@@ -1956,7 +2596,43 @@ def _check_dfm_04_connectivity(
         if len(unique_pin_ids) < 2:
             continue
 
-        effective_tracks = [*tracks, *pour_spoke_tracks] if pour_spoke_tracks else tracks
+        raw_effective_tracks = [*tracks, *pour_spoke_tracks] if pour_spoke_tracks else tracks
+        excluded_out_of_board_tracks = 0
+        clipped_track_ids: list[str] = []
+        if clip_closed_segs:
+            effective_tracks: list[dict[str, Any]] = []
+            seen_clipped_ids: set[str] = set()
+            for t in raw_effective_tracks:
+                if t.get("kind") == "pour_spoke":
+                    effective_tracks.append(t)
+                    continue
+                if not all(_is_finite_num(t.get(k)) for k in ("x1_mm", "y1_mm", "x2_mm", "y2_mm")):
+                    continue
+                x1, y1 = float(t["x1_mm"]), float(t["y1_mm"])
+                x2, y2 = float(t["x2_mm"]), float(t["y2_mm"])
+                arc_spec = _parse_arc_spec(t.get("arc_spec")) if str(t.get("kind") or "").lower() == "arc" else None
+                if arc_spec is not None:
+                    inside_segs, was_clipped = _clip_arc_to_closed_outline(arc_spec, clip_closed_segs)
+                else:
+                    inside_segs, was_clipped = _clip_segment_to_closed_outline(x1, y1, x2, y2, clip_closed_segs)
+                if was_clipped:
+                    excluded_out_of_board_tracks += 1
+                    tid = _base_primitive_id(t)
+                    if tid and tid not in seen_clipped_ids:
+                        seen_clipped_ids.add(tid)
+                        clipped_track_ids.append(tid)
+                for sx1, sy1, sx2, sy2 in inside_segs:
+                    effective_tracks.append(
+                        {
+                            **t,
+                            "x1_mm": sx1,
+                            "y1_mm": sy1,
+                            "x2_mm": sx2,
+                            "y2_mm": sy2,
+                        }
+                    )
+        else:
+            effective_tracks = raw_effective_tracks
         pad_layers: list[set[int]] = [_pad_copper_layers(p, copper_stack) for p in geom_pads]
 
         # Always run physical copper Union-Find BEFORE declaring UNROUTED_NET so directly
@@ -1980,12 +2656,22 @@ def _check_dfm_04_connectivity(
                 if int(tj["layer_id"]) != li:
                     continue
                 hw_j = max(0.0, float(tj.get("width_mm") or 0.0) / 2.0)
-                d = _segment_to_segment_dist(
-                    ti["x1_mm"], ti["y1_mm"], ti["x2_mm"], ti["y2_mm"],
-                    tj["x1_mm"], tj["y1_mm"], tj["x2_mm"], tj["y2_mm"],
-                )
-                if d <= hw_i + hw_j + GEOM_TOUCH_TOL_MM:
-                    uf.union(t_off + i, t_off + j)
+                if clip_closed_segs:
+                    pa, pb, d = _closest_points_between_segments(
+                        ti["x1_mm"], ti["y1_mm"], ti["x2_mm"], ti["y2_mm"],
+                        tj["x1_mm"], tj["y1_mm"], tj["x2_mm"], tj["y2_mm"],
+                    )
+                    if d <= hw_i + hw_j + GEOM_TOUCH_TOL_MM and not (
+                        d > 1e-9 and _bridge_crosses_outline_or_outside(pa, pb, clip_closed_segs)
+                    ):
+                        uf.union(t_off + i, t_off + j)
+                else:
+                    d = _segment_to_segment_dist(
+                        ti["x1_mm"], ti["y1_mm"], ti["x2_mm"], ti["y2_mm"],
+                        tj["x1_mm"], tj["y1_mm"], tj["x2_mm"], tj["y2_mm"],
+                    )
+                    if d <= hw_i + hw_j + GEOM_TOUCH_TOL_MM:
+                        uf.union(t_off + i, t_off + j)
 
         # Track <-> Via (respecting via plating, layer span, and unused inner layers)
         for vi, v in enumerate(net_vias):
@@ -1998,9 +2684,16 @@ def _check_dfm_04_connectivity(
                 if int(t["layer_id"]) not in v_layers:
                     continue
                 tw_half = max(0.0, float(t.get("width_mm") or 0.0) / 2.0)
-                d = _point_to_segment_dist(vx, vy, t["x1_mm"], t["y1_mm"], t["x2_mm"], t["y2_mm"])
-                if d <= vr + tw_half + GEOM_TOUCH_TOL_MM:
-                    uf.union(v_off + vi, t_off + ti_idx)
+                if clip_closed_segs:
+                    qx, qy, d = _closest_point_on_seg(vx, vy, t["x1_mm"], t["y1_mm"], t["x2_mm"], t["y2_mm"])
+                    if d <= vr + tw_half + GEOM_TOUCH_TOL_MM and not (
+                        d > 1e-9 and _bridge_crosses_outline_or_outside((vx, vy), (qx, qy), clip_closed_segs)
+                    ):
+                        uf.union(v_off + vi, t_off + ti_idx)
+                else:
+                    d = _point_to_segment_dist(vx, vy, t["x1_mm"], t["y1_mm"], t["x2_mm"], t["y2_mm"])
+                    if d <= vr + tw_half + GEOM_TOUCH_TOL_MM:
+                        uf.union(v_off + vi, t_off + ti_idx)
 
         # Via <-> Via (overlapping layer spans and touching copper rings)
         for i in range(n_vias):
@@ -2063,7 +2756,15 @@ def _check_dfm_04_connectivity(
                         t["x1_mm"], t["y1_mm"], t["x2_mm"], t["y2_mm"], min_x, min_y, max_x, max_y, tol=tol
                     ):
                         continue
-                    if _pad_to_segment_dist(pad, t["x1_mm"], t["y1_mm"], t["x2_mm"], t["y2_mm"]) <= tol:
+                    if clip_closed_segs:
+                        pad_pt, seg_pt, d = _closest_points_pad_to_segment(
+                            pad, t["x1_mm"], t["y1_mm"], t["x2_mm"], t["y2_mm"]
+                        )
+                        if d <= tol and not (
+                            d > 1e-9 and _bridge_crosses_outline_or_outside(pad_pt, seg_pt, clip_closed_segs)
+                        ):
+                            uf.union(pi, t_off + ti_idx)
+                    elif _pad_to_segment_dist(pad, t["x1_mm"], t["y1_mm"], t["x2_mm"], t["y2_mm"]) <= tol:
                         uf.union(pi, t_off + ti_idx)
                 for vi, v in enumerate(net_vias):
                     span_ok, v_layers = via_spans[vi]
@@ -2138,17 +2839,34 @@ def _check_dfm_04_connectivity(
                     },
                 }
             )
-        elif not tracks and not pours and not net_vias:
+        elif (not tracks and not pours and not net_vias) or (
+            excluded_out_of_board_tracks > 0 and not effective_tracks and not pours and not net_vias
+        ):
+            ev_unr: dict[str, Any] = {"net": net, "pins": unique_pin_ids}
+            msg_extra = ""
+            if excluded_out_of_board_tracks > 0:
+                ev_unr["excluded_out_of_board_track_count"] = excluded_out_of_board_tracks
+                ev_unr["clipped_track_ids"] = clipped_track_ids[:20]
+                msg_extra = "（板外/穿槽走线已剔除，不计入成品板连通）"
             findings.append(
                 {
                     "code": "UNROUTED_NET",
                     "severity": "fail",
                     "target": net,
-                    "message": f"网络 '{net}' 连接 {len(unique_pin_ids)} 个焊盘（{', '.join(unique_pin_ids[:8])}），但未检测到任何铜走线、过孔或同名铺铜（飞线未连）",
-                    "evidence": {"net": net, "pins": unique_pin_ids},
+                    "message": (
+                        f"网络 '{net}' 连接 {len(unique_pin_ids)} 个焊盘（{', '.join(unique_pin_ids[:8])}），"
+                        f"但未检测到有效的板内铜走线、过孔或同名铺铜（飞线未连）{msg_extra}"
+                    ),
+                    "evidence": ev_unr,
                 }
             )
         else:
+            ev_isl: dict[str, Any] = {"net": net, "islands": groups}
+            msg_extra = ""
+            if excluded_out_of_board_tracks > 0:
+                ev_isl["excluded_out_of_board_track_count"] = excluded_out_of_board_tracks
+                ev_isl["clipped_track_ids"] = clipped_track_ids[:20]
+                msg_extra = "（板外/穿槽走线已剔除，不计入成品板连通）"
             findings.append(
                 {
                     "code": "DISCONNECTED_NET_ISLANDS",
@@ -2157,8 +2875,9 @@ def _check_dfm_04_connectivity(
                     "message": (
                         f"网络 '{net}' 存在 {len(groups)} 个未连通的焊盘簇（疑似断路/遗漏飞线）："
                         + " | ".join(",".join(g) for g in groups)
+                        + msg_extra
                     ),
-                    "evidence": {"net": net, "islands": groups},
+                    "evidence": ev_isl,
                 }
             )
 
@@ -3161,7 +3880,13 @@ def check_pcb_dfm(
 
     copper_stack = _infer_copper_stack(copper_stack_order, pads, tracks_by_net, pours_by_net)
     outline_info = _analyze_outline_graph(outline_segments, snap_tol_mm=OUTLINE_SNAP_TOL_MM)
-    dfm01 = _check_dfm_01_edge_clearance(outline_info, pads, vias)
+    dfm01 = _check_dfm_01_edge_clearance(
+        outline_info,
+        pads,
+        vias,
+        tracks_by_net=tracks_by_net,
+        unverified_arcs=unverified_arcs,
+    )
     dfm02 = _check_dfm_02_outline(outline_info)
     dfm03, power_reports = _check_dfm_03_power_ampacity(tracks_by_net, order, pours_by_net=pours_by_net)
     dfm04 = _check_dfm_04_connectivity(
@@ -3173,6 +3898,7 @@ def check_pcb_dfm(
         pad_net_pins=pad_net_pins,
         copper_stack_order=copper_stack,
         unverified_arcs=unverified_arcs,
+        outline_info=outline_info,
     )
     dfm05 = _check_dfm_05_cross_net_clearance(
         pads, vias, tracks_by_net, copper_stack, unverified_arcs=unverified_arcs
@@ -3186,13 +3912,18 @@ def check_pcb_dfm(
     overall_status = "FAIL" if fail_count > 0 else "WARN" if warn_count > 0 else "PASS"
 
     uncovered_merged: list[str] = list(UNCOVERED_CHECKS)
-    for tok in [*dfm04.get("dynamic_uncovered_checks", []), *dfm05.get("dynamic_uncovered_checks", [])]:
+    for tok in [
+        *dfm01.get("dynamic_uncovered_checks", []),
+        *dfm04.get("dynamic_uncovered_checks", []),
+        *dfm05.get("dynamic_uncovered_checks", []),
+    ]:
         if tok not in uncovered_merged:
             uncovered_merged.append(tok)
 
     dfm04_ug = dfm04.get("unverified_geometry") or {}
     geometry_coverage_complete = bool(
-        dfm04_ug.get("geometry_coverage_complete", True)
+        dfm01.get("unverified_track_edge_count", 0) == 0
+        and dfm04_ug.get("geometry_coverage_complete", True)
         and dfm05["skipped_approx_pads"] == 0
         and dfm05["unknown_span_via_count"] == 0
         and dfm05["unverified_arc_count"] == 0
@@ -3208,7 +3939,12 @@ def check_pcb_dfm(
             "geometry_coverage_complete": geometry_coverage_complete,
             "unknown_pour_count": dfm04_ug.get("unknown_pour_count", 0),
             "unknown_via_count": max(dfm04_ug.get("unknown_via_count", 0), dfm05["unknown_span_via_count"]),
-            "unverified_arc_count": max(dfm04_ug.get("unknown_arc_count", 0), dfm05["unverified_arc_count"]),
+            "unverified_arc_count": max(
+                dfm01.get("unverified_arc_count", 0),
+                dfm04_ug.get("unknown_arc_count", 0),
+                dfm05["unverified_arc_count"],
+            ),
+            "unverified_track_edge_count": dfm01.get("unverified_track_edge_count", 0),
             "skipped_approx_pads": dfm05["skipped_approx_pads"],
             "items": dfm04_ug.get("items", []),
         },
@@ -3218,6 +3954,7 @@ def check_pcb_dfm(
             "fail_count": fail_count,
             "checked_pads": len(pads),
             "checked_vias": len(vias),
+            "checked_tracks": dfm01.get("checked_tracks", 0),
             "checked_power_nets": len(power_reports),
             "routed_net_count": dfm04["routed_net_count"],
             "total_net_count": dfm04["total_net_count"],
