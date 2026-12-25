@@ -10,13 +10,13 @@ Migrated from the v0.1.0 integer-fen arithmetic baseline and extended for v3.0:
 
 from __future__ import annotations
 
-import json
 from dataclasses import asdict, dataclass
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 from .catalog import is_part_fresh_verified, is_part_verified
+from .resources import read_rules_json
 from .validation import parse_yuan_to_fen, validate_order_config
 
 
@@ -70,22 +70,41 @@ class Rates:
 EXAMPLE = Rates("2026-cn-v4.1", 5000, 20000, 2000, 800, 500, 500)
 
 
+_REQUIRED_RATE_KEYS = (
+    "version",
+    "eco_start",
+    "std_start",
+    "eco_extended",
+    "std_per_type",
+    "eco_discounted",
+    "std_discounted",
+)
+
+
 def load_rates_meta(rules_path: Path | None = None) -> dict[str, Any]:
-    """Load supplementary CN SMT rate breakdown metadata from data/rules_2026_cn.json."""
-    if rules_path is None:
-        rules_path = Path(__file__).resolve().parents[2] / "data" / "rules_2026_cn.json"
-    data = json.loads(rules_path.read_text(encoding="utf-8"))
-    return dict(data.get("smt_rates_cn_meta") or {})
+    """Load supplementary CN SMT rate breakdown metadata from packaged or custom rules JSON."""
+    data = read_rules_json(rules_path)
+    meta = data.get("smt_rates_cn_meta")
+    if meta is None:
+        return {}
+    if not isinstance(meta, dict):
+        raise ValueError("规则文件字段 smt_rates_cn_meta 必须是 JSON 对象")
+    return dict(meta)
 
 
 def load_rates(rules_path: Path | None = None) -> Rates:
-    """Load SMT rates from data/rules_2026_cn.json."""
-    if rules_path is None:
-        rules_path = Path(__file__).resolve().parents[2] / "data" / "rules_2026_cn.json"
-    data = json.loads(rules_path.read_text(encoding="utf-8"))
-    raw = data["smt_rates_cn_fen"]
+    """Load SMT rates from packaged or custom rules JSON."""
+    data = read_rules_json(rules_path)
+    raw = data.get("smt_rates_cn_fen")
+    if not isinstance(raw, dict):
+        raise ValueError("规则文件缺少必需对象段：smt_rates_cn_fen")
+    missing = [key for key in _REQUIRED_RATE_KEYS if key not in raw]
+    if missing:
+        raise ValueError(f"规则文件 smt_rates_cn_fen 缺少必需费率键：{', '.join(missing)}")
+    if not isinstance(raw["version"], str) or not raw["version"].strip():
+        raise ValueError("smt_rates_cn_fen.version 必须是非空字符串")
     return Rates(
-        version=str(raw["version"]),
+        version=raw["version"],
         eco_start=_require_int_fen(raw["eco_start"], "smt_rates_cn_fen.eco_start", non_negative=True),  # type: ignore[arg-type]
         std_start=_require_int_fen(raw["std_start"], "smt_rates_cn_fen.std_start", non_negative=True),  # type: ignore[arg-type]
         eco_extended=_require_int_fen(raw["eco_extended"], "smt_rates_cn_fen.eco_extended", non_negative=True),  # type: ignore[arg-type]
@@ -149,6 +168,7 @@ def analyze_bom_cost(
     order_config: dict[str, Any] | None = None,
     rates: Rates | None = None,
     overrides: dict[str, str] | None = None,
+    rules_path: Path | None = None,
 ) -> dict[str, Any]:
     """Analyze BOM SMT cost with SMD/THT/DNP split, catalog lookup, and diff-fee guard.
 
@@ -162,7 +182,7 @@ def analyze_bom_cost(
     - `std_minus_eco_other_fen` vs `std_minus_eco_other_yuan`, `std_diff_fee_fen` vs `std_diff_fee_yuan`,
       and `std_minus_eco_other_*` vs `std_diff_fee_*` are mutually exclusive (no double counting).
     """
-    rates = rates or load_rates()
+    rates = rates or load_rates(rules_path)
     order = validate_order_config(order_config)
     overrides = {k.strip().upper(): v.strip().lower() for k, v in (overrides or {}).items()}
 
@@ -367,7 +387,7 @@ def analyze_bom_cost(
     std_start_for_sides_fen: int | None = None
     std_start_effective = rates.std_start
     if mounting_sides == "both":
-        raw_double_start = load_rates_meta().get("std_double_side_start_fen", 40000)
+        raw_double_start = load_rates_meta(rules_path).get("std_double_side_start_fen", 40000)
         std_start_effective = _require_int_fen(
             raw_double_start, "smt_rates_cn_meta.std_double_side_start_fen", non_negative=True
         )  # type: ignore[assignment]
@@ -550,6 +570,9 @@ def analyze_bom_cost(
 
     cross_tier_recommendation: str
     cross_tier_net_fen: int | None = None
+    cross_tier_quote_basis = "none"
+    cross_tier_confidence = "not_applicable"
+    cross_tier_confidence_note: str | None = None
     diff_fee_warning: str | None = None
 
     if eco_eligible is False:
@@ -583,6 +606,7 @@ def analyze_bom_cost(
     elif raw_effective_x_fen is None:
         verified_x_fen = None
         cross_tier_recommendation = "eco_default_pending_quote"
+        cross_tier_confidence = "unverified_pending_quote"
         diff_fee_warning = (
             "单面且满足经济型 SMT 准入时，嘉立创国内站可能对标准型订单叠加动态「差价费」"
             "（参考国内公开实单：阿莫论坛 polarbear 2023-09-21，tid-5784657.html，总加工费 ¥954.64 中含差价费 ¥135.42；"
@@ -595,6 +619,20 @@ def analyze_bom_cost(
     else:
         verified_x_fen = raw_effective_x_fen
         cross_tier_net_fen = (eco_subtotal_fen - std_subtotal_fen) - verified_x_fen
+        if x_fen_input is not None:
+            cross_tier_quote_basis = "all_other_fees_reconciled"
+            cross_tier_confidence = "full_other_fees_reconciled"
+            cross_tier_confidence_note = (
+                "全口径跨档核对：已录入标准型与经济型全部其他费用净差额（std_minus_eco_other_*），"
+                "两档除起步与换料外其余费用已核齐。"
+            )
+        else:
+            cross_tier_quote_basis = "diff_fee_only"
+            cross_tier_confidence = "conditional_diff_fee_only"
+            cross_tier_confidence_note = (
+                "有条件跨档比较（仅填官网动态差价费 std_diff_fee_*）：当前默认两档其余板费/器件/焊点等费用持平；"
+                "若实单两档其余费用存在差额，请改填全口径净差额 std_minus_eco_other_fen / std_minus_eco_other_yuan。"
+            )
         if cross_tier_net_fen > 0:
             cross_tier_recommendation = "std_cheaper_with_verified_quote"
         elif cross_tier_net_fen < 0:
@@ -664,6 +702,8 @@ def analyze_bom_cost(
             "verified_x_fen": verified_x_fen,
             "cross_tier_net_fen": cross_tier_net_fen,
             "cross_tier_recommendation": cross_tier_recommendation,
+            "cross_tier_quote_basis": cross_tier_quote_basis,
+            "cross_tier_confidence": cross_tier_confidence,
             "eliminable_extended_parts": eliminable_part_count,
             "total_safe_saving_fen": total_safe_saving_fen,
             "conditional_eliminable_parts": conditional_part_count,
@@ -671,6 +711,7 @@ def analyze_bom_cost(
             "eco_after_conditional_swap_fen": eco_after_conditional_swap_fen,
         },
         "std_start_breakdown_note": std_start_breakdown_note,
+        "cross_tier_confidence_note": cross_tier_confidence_note,
         "diff_fee_warning": diff_fee_warning,
         "unknown_reasons": unknown_reasons,
         "tht_excluded_from_smt_feeder": [

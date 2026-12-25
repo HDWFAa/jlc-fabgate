@@ -471,7 +471,7 @@ class CatalogSwapsTest(unittest.TestCase):
         # 1) Committed 1,424-part snapshot passes strict read-only verification and 500x10 lookup.
         rep = verify_snapshot_matches_seed(
             ROOT / "data" / "catalog_seed_cn.json",
-            ROOT / "data" / "catalog_snapshot.sqlite",
+            ROOT / "src" / "jlc_fabgate" / "data" / "catalog_snapshot.sqlite",
             require_lf_on_disk=True,
         )
         self.assertTrue(rep["ok"], rep)

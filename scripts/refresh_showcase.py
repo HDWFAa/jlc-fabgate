@@ -149,7 +149,7 @@ def main() -> None:
     bom = swap_examples(fixtures)
     print(diff["verdict_reason"])
     catalog = verify_snapshot_matches_seed(
-        ROOT / "data/catalog_seed_cn.json", ROOT / "data/catalog_snapshot.sqlite"
+        ROOT / "data/catalog_seed_cn.json", ROOT / "src/jlc_fabgate/data/catalog_snapshot.sqlite"
     )
     if not catalog["ok"]:
         raise SystemExit(catalog["errors"])

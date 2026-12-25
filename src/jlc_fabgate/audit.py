@@ -9,14 +9,15 @@ from typing import Any
 
 from . import EXIT_ERROR, __version__
 from .bom import load_catalog_overrides
-from .catalog import DEFAULT_CATALOG_PATH, OfflineCatalog
+from .catalog import OfflineCatalog
 from .cost import analyze_bom_cost, load_rates, money
 from .dfm import check_pcb_dfm
 from .eval_harness import compute_eval_metrics, evaluate_electrical_margins, finalize_eval_metrics
 from .guardrails import check_safety_guardrails
 from .parser import compute_dir_sha256, inspect_eprj3
 from .policy import GateDecision, GateReason, decide_audit
-from .rules import DEFAULT_RULES_PATH, _fmt_dim_mm, check_fab_gates
+from .resources import _resolve_custom_file, read_catalog_bytes, read_rules_bytes
+from .rules import _fmt_dim_mm, check_fab_gates
 from .validation import (
     DATA_TRUST_NOTICE,
     NATIVE_DRC_REQUIRED_NOTICE,
@@ -26,9 +27,11 @@ from .validation import (
     sanitize_markdown_text,
     sanitize_untrusted_text,
     validate_board_id,
+    validate_catalog_path,
     validate_order_config,
     validate_override_path,
     validate_project_path,
+    validate_rules_path,
 )
 
 REPORT_SCHEMA_VERSION = "1.2"
@@ -1053,17 +1056,20 @@ def _build_evaluation_context(
     fab_gates: dict[str, Any] | None = None,
 ) -> dict[str, str | None]:
     """Compute deterministic evaluation context hashes (called strictly before `_check_readonly_after`)."""
-    eff_rules_path = rules_path or DEFAULT_RULES_PATH
-    eff_catalog_path = catalog_path or DEFAULT_CATALOG_PATH
     rules_raw_lf: bytes | None = None
     rules_sha256: str | None = None
     try:
-        if eff_rules_path.is_file():
-            rules_raw_lf = eff_rules_path.read_bytes().replace(b"\r\n", b"\n")
-            rules_sha256 = hashlib.sha256(rules_raw_lf).hexdigest()
-    except OSError:
+        rules_raw_lf = read_rules_bytes(rules_path).replace(b"\r\n", b"\n")
+        rules_sha256 = hashlib.sha256(rules_raw_lf).hexdigest()
+    except (OSError, ValueError):
         rules_raw_lf = None
         rules_sha256 = None
+
+    catalog_sha256: str | None = None
+    try:
+        catalog_sha256 = hashlib.sha256(read_catalog_bytes(catalog_path)).hexdigest()
+    except (OSError, ValueError):
+        catalog_sha256 = None
 
     rules_version = _clean_identity_value(fab_gates.get("rules_version")) if isinstance(fab_gates, dict) else None
     if rules_version is None and rules_raw_lf is not None:
@@ -1086,7 +1092,7 @@ def _build_evaluation_context(
     return {
         "rules_version": rules_version,
         "rules_sha256": rules_sha256,
-        "catalog_snapshot_sha256": _sha256_file(eff_catalog_path, normalize_lf=False),
+        "catalog_snapshot_sha256": catalog_sha256,
         "order_config_sha256": hashlib.sha256(order_canonical).hexdigest(),
         "override_sha256": _sha256_file(override_path, normalize_lf=True) if override_path is not None else None,
     }
@@ -1117,6 +1123,12 @@ def audit_board(
     validated_board = validate_board_id(board_id)
     validated_order = validate_order_config(order_config)
     validated_override = validate_override_path(override_path)
+    validated_rules = validate_rules_path(rules_path)
+    validated_catalog = validate_catalog_path(catalog_path)
+    if validated_rules is not None:
+        _resolve_custom_file(validated_rules, "规则文件")
+    if validated_catalog is not None:
+        _resolve_custom_file(validated_catalog, "离线库快照")
 
     p = Path(proj_str)
     sha_before = compute_dir_sha256(p) if (verify_readonly_sha256 and p.exists()) else None
@@ -1138,8 +1150,8 @@ def audit_board(
     if inspection["status"] == "error":
         evaluation_context = _build_evaluation_context(
             validated_order,
-            rules_path=rules_path,
-            catalog_path=catalog_path,
+            rules_path=validated_rules,
+            catalog_path=validated_catalog,
             override_path=validated_override,
         )
         sha_after, readonly_ok = _check_readonly_after(p, sha_before, verify_readonly_sha256)
@@ -1186,8 +1198,8 @@ def audit_board(
     if inspection["status"] == "needs_board_selection":
         evaluation_context = _build_evaluation_context(
             validated_order,
-            rules_path=rules_path,
-            catalog_path=catalog_path,
+            rules_path=validated_rules,
+            catalog_path=validated_catalog,
             override_path=validated_override,
         )
         sha_after, readonly_ok = _check_readonly_after(p, sha_before, verify_readonly_sha256)
@@ -1232,11 +1244,11 @@ def audit_board(
         }
 
     overrides = load_catalog_overrides(validated_override) if validated_override else None
-    rates = load_rates(rules_path)
-    fab_gates = check_fab_gates(inspection, order_config=validated_order, rules_path=rules_path)
+    rates = load_rates(validated_rules)
+    fab_gates = check_fab_gates(inspection, order_config=validated_order, rules_path=validated_rules)
     pcb_dfm = check_pcb_dfm(inspection, order_config=validated_order)
 
-    with OfflineCatalog(catalog_path) as catalog:
+    with OfflineCatalog(validated_catalog) as catalog:
         guardrails = check_safety_guardrails(
             inspection,
             catalog=catalog,
@@ -1252,6 +1264,7 @@ def audit_board(
             order_config=validated_order,
             rates=rates,
             overrides=overrides,
+            rules_path=validated_rules,
         )
         try:
             electrical_margins = evaluate_electrical_margins(
@@ -1284,8 +1297,8 @@ def audit_board(
     decision = decide_audit(inspection, fab_gates, pcb_dfm, guardrails, bom_cost)
     evaluation_context = _build_evaluation_context(
         validated_order,
-        rules_path=rules_path,
-        catalog_path=catalog_path,
+        rules_path=validated_rules,
+        catalog_path=validated_catalog,
         override_path=validated_override,
         fab_gates=fab_gates,
     )
@@ -1564,10 +1577,20 @@ def render_audit_markdown(result: dict[str, Any]) -> str:
     if bc.get("diff_fee_warning"):
         lines.append(f"- **官网「差价费」防误导提醒**：{bc['diff_fee_warning']}")
     if bs["cross_tier_net_fen"] is not None:
+        basis_val = bs.get("cross_tier_quote_basis")
+        basis_label = (
+            "全口径核对（两档其他费用全核齐）"
+            if basis_val == "all_other_fees_reconciled"
+            else "有条件比较（仅填差价费，默认其余费用持平）"
+            if basis_val == "diff_fee_only"
+            else "未标注口径"
+        )
         lines.append(
-            f"- **已录入实单差额的跨档对比**：标准型小计 `{money(bs['std_subtotal_fen'])}`，其他费用差额 `{money(bs['verified_x_fen'])}`，"
+            f"- **已录入实单差额的跨档对比（{basis_label}）**：标准型小计 `{money(bs['std_subtotal_fen'])}`，其他费用差额 `{money(bs['verified_x_fen'])}`，"
             f"结论 `{bs['cross_tier_recommendation']}`（净差额 `{money(bs['cross_tier_net_fen'])}`）"
         )
+        if bs.get("cross_tier_confidence") == "conditional_diff_fee_only" and bc.get("cross_tier_confidence_note"):
+            lines.append(f"  - **口径说明**：{bc['cross_tier_confidence_note']}")
     if bc.get("unknown_reasons"):
         for u in bc["unknown_reasons"]:
             lines.append(f"- **待确认项（绝不补零）**：{sanitize_markdown_text(u, max_len=_REASON_MAX)}")

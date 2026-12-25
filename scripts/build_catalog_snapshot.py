@@ -1,4 +1,4 @@
-"""Build & verify read-only offline SQLite catalog snapshot (data/catalog_snapshot.sqlite).
+"""Build & verify read-only offline SQLite catalog snapshot (src/jlc_fabgate/data/catalog_snapshot.sqlite).
 
 Guarantees:
 - Normalizes `data/catalog_seed_cn.json` line endings to LF before hashing `source_sha256`
@@ -22,7 +22,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SEED = ROOT / "data" / "catalog_seed_cn.json"
-DEFAULT_OUT = ROOT / "data" / "catalog_snapshot.sqlite"
+DEFAULT_OUT = ROOT / "src" / "jlc_fabgate" / "data" / "catalog_snapshot.sqlite"
 
 PART_COLUMNS = (
     "lcsc",

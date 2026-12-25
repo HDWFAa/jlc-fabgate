@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import csv
 import json
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Any
@@ -36,13 +37,16 @@ from .policy import (
     decide_guardrails,
     decide_inspection,
 )
+from .resources import _resolve_custom_file
 from .rules import check_fab_gates as _check_fab_gates
 from .validation import (
     validate_board_id,
+    validate_catalog_path,
     validate_format,
     validate_order_config,
     validate_override_path,
     validate_project_path,
+    validate_rules_path,
 )
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
@@ -80,6 +84,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "project_path": {"type": "string", "description": ".eprj3 工程目录路径"},
                 "board_id": {"type": "string", "description": "可选：多板工程目标板卡"},
                 "order_config": {"type": "object", "description": "可选：下单工艺条件（soldermask_color, surface_finish, pcb_quantity 须为正整数, customer_panelize, factory_internal_panel, impedance_control, enig_area_pct 等）"},
+                "rules_path": {"type": "string", "description": "可选：自定义规则 JSON 路径（默认使用包内 rules_2026_cn.json）"},
                 "format": {"type": "string", "enum": ["json"], "default": "json", "description": "输出格式（固定为 json）"},
             },
             "required": ["project_path"],
@@ -118,6 +123,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "board_id": {"type": "string", "description": "可选：多板工程目标板卡"},
                 "order_config": {"type": "object", "description": "可选：订单配置与实单报价参数"},
                 "override_path": {"type": "string", "description": "可选：用户自定义国内库分类校准 CSV/JSON 路径"},
+                "rules_path": {"type": "string", "description": "可选：自定义规则 JSON 路径（默认使用包内 rules_2026_cn.json）"},
+                "catalog_path": {"type": "string", "description": "可选：自定义离线 SQLite 快照路径（默认使用包内 catalog_snapshot.sqlite）"},
                 "format": {"type": "string", "enum": ["json"], "default": "json", "description": "输出格式（固定为 json）"},
             },
             "required": ["project_path"],
@@ -138,6 +145,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "board_id": {"type": "string", "description": "可选：多板工程目标板卡"},
                 "order_config": {"type": "object", "description": "可选：可传入 rail_voltages（对象）显式声明轨压"},
                 "override_path": {"type": "string", "description": "可选：自定义国内库校准 CSV/JSON 路径"},
+                "catalog_path": {"type": "string", "description": "可选：自定义离线 SQLite 快照路径（默认使用包内 catalog_snapshot.sqlite）"},
                 "format": {"type": "string", "enum": ["json"], "default": "json", "description": "输出格式（固定为 json）"},
             },
             "required": ["project_path"],
@@ -158,6 +166,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "board_id": {"type": "string", "description": "可选：多板工程目标板卡"},
                 "order_config": {"type": "object", "description": "可选：订单条件 JSON 对象"},
                 "override_path": {"type": "string", "description": "可选：自定义国内库校准 CSV/JSON 路径"},
+                "rules_path": {"type": "string", "description": "可选：自定义规则 JSON 路径（默认使用包内 rules_2026_cn.json）"},
+                "catalog_path": {"type": "string", "description": "可选：自定义离线 SQLite 快照路径（默认使用包内 catalog_snapshot.sqlite）"},
                 "format": {"type": "string", "enum": ["json", "md"], "default": "json", "description": "输出格式：json 或 md"},
             },
             "required": ["project_path"],
@@ -253,13 +263,16 @@ def _dispatch_with_exit_code(name: str, arguments: Any) -> tuple[Any, bool, int]
     order = validate_order_config(args.get("order_config"))
 
     if name == "check_fab_gates":
+        rules_path = validate_rules_path(args.get("rules_path"))
+        if rules_path is not None:
+            _resolve_custom_file(rules_path, "规则文件")
         insp = _inspect_eprj3(project_path, board_id=board_id)
         insp_dec = decide_inspection(insp)
         if insp_dec.exit_code == EXIT_ERROR:
             return insp, True, EXIT_ERROR
         if insp_dec.status == "needs_board_selection":
             return insp, False, EXIT_UNKNOWN
-        res = _check_fab_gates(insp, order_config=order)
+        res = _check_fab_gates(insp, order_config=order, rules_path=rules_path)
         return res, False, decide_fab_gates(insp, res).exit_code
 
     if name == "check_pcb_dfm":
@@ -273,8 +286,11 @@ def _dispatch_with_exit_code(name: str, arguments: Any) -> tuple[Any, bool, int]
         return res, False, decide_dfm(insp, res).exit_code
 
     override_path = validate_override_path(args.get("override_path"))
+    catalog_path = validate_catalog_path(args.get("catalog_path"))
 
     if name == "check_safety_guardrails":
+        if catalog_path is not None:
+            _resolve_custom_file(catalog_path, "离线库快照")
         insp = _inspect_eprj3(project_path, board_id=board_id)
         insp_dec = decide_inspection(insp)
         if insp_dec.exit_code == EXIT_ERROR:
@@ -282,11 +298,17 @@ def _dispatch_with_exit_code(name: str, arguments: Any) -> tuple[Any, bool, int]
         if insp_dec.status == "needs_board_selection":
             return insp, False, EXIT_UNKNOWN
         ov = load_catalog_overrides(override_path) if override_path else None
-        with OfflineCatalog() as cat:
+        with OfflineCatalog(catalog_path) as cat:
             res = _check_safety_guardrails(insp, cat, order_config=order, overrides=ov)
         return res, False, decide_guardrails(res).exit_code
 
+    rules_path = validate_rules_path(args.get("rules_path"))
+
     if name == "analyze_bom_cost":
+        if rules_path is not None:
+            _resolve_custom_file(rules_path, "规则文件")
+        if catalog_path is not None:
+            _resolve_custom_file(catalog_path, "离线库快照")
         insp = _inspect_eprj3(project_path, board_id=board_id)
         insp_dec = decide_inspection(insp)
         if insp_dec.exit_code == EXIT_ERROR:
@@ -294,9 +316,9 @@ def _dispatch_with_exit_code(name: str, arguments: Any) -> tuple[Any, bool, int]
         if insp_dec.status == "needs_board_selection":
             return insp, False, EXIT_UNKNOWN
         ov = load_catalog_overrides(override_path) if override_path else None
-        fg = _check_fab_gates(insp, order_config=order)
-        rates = load_rates()
-        with OfflineCatalog() as cat:
+        fg = _check_fab_gates(insp, order_config=order, rules_path=rules_path)
+        rates = load_rates(rules_path)
+        with OfflineCatalog(catalog_path) as cat:
             gr = _check_safety_guardrails(insp, cat, order_config=order, overrides=ov, eco_extended_fee_fen=rates.eco_extended)
             res = _analyze_bom_cost(
                 insp["components"],
@@ -306,6 +328,7 @@ def _dispatch_with_exit_code(name: str, arguments: Any) -> tuple[Any, bool, int]
                 order_config=order,
                 rates=rates,
                 overrides=ov,
+                rules_path=rules_path,
             )
         return res, False, decide_bom_cost(res).exit_code
 
@@ -314,6 +337,8 @@ def _dispatch_with_exit_code(name: str, arguments: Any) -> tuple[Any, bool, int]
         project_path,
         order_config=order,
         board_id=board_id,
+        catalog_path=catalog_path,
+        rules_path=rules_path,
         override_path=override_path,
     )
     code = int(res["exit_code"])
@@ -399,7 +424,7 @@ def handle_jsonrpc_message(msg: Any) -> dict[str, Any] | None:
                     },
                 },
             }
-        except (OSError, csv.Error, json.JSONDecodeError, ValueError, TypeError) as exc:
+        except (OSError, csv.Error, json.JSONDecodeError, sqlite3.Error, ValueError, TypeError) as exc:
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,

@@ -1,6 +1,6 @@
 .gitattributes text eol=lf
 data/catalog_seed_cn.json text eol=lf
-data/catalog_snapshot.sqlite binary
+src/jlc_fabgate/data/catalog_snapshot.sqlite binary
 
 # Source code, configs, docs, and structured text locked to LF
 *.py text eol=lf

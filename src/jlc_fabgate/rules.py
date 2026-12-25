@@ -9,19 +9,27 @@ Strictly separates:
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
 
 from .policy import decide_fab_gates
+from .resources import default_rules_path, read_rules_json
 from .validation import validate_order_config
 
-DEFAULT_RULES_PATH = Path(__file__).resolve().parents[2] / "data" / "rules_2026_cn.json"
+DEFAULT_RULES_PATH = default_rules_path()
+_REQUIRED_RULE_SECTIONS = (
+    "pcb_free_coupon_2026",
+    "smt_economic_2026",
+    "hidden_surcharges_2026",
+)
 
 
 def load_rules(rules_path: Path | None = None) -> dict[str, Any]:
-    path = rules_path or DEFAULT_RULES_PATH
-    return json.loads(path.read_text(encoding="utf-8"))
+    data = read_rules_json(rules_path)
+    for section in _REQUIRED_RULE_SECTIONS:
+        if not isinstance(data.get(section), dict):
+            raise ValueError(f"规则文件缺少必需对象段：{section}")
+    return data
 
 
 def _approx_in(value: float | None, allowed: list[float], tol: float = 0.08) -> bool:

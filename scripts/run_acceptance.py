@@ -3,7 +3,7 @@
 Key guarantees:
 - Each gate (G1-G5) runs its own unittest modules, and `test_summary.unique_tests_total`
   reports the deduplicated total without double-counting shared modules (`test_fixtures_e2e.py`).
-- Opens `data/catalog_snapshot.sqlite` strictly read-only (`mode=ro`, `uri=True`), fails clearly
+- Opens `src/jlc_fabgate/data/catalog_snapshot.sqlite` strictly read-only (`mode=ro`, `uri=True`), fails clearly
   if the snapshot is missing, verifies LF SHA-256 and row-by-row parity against `catalog_seed_cn.json`,
   and accumulates `total_hits / expected_total_hits` across all 500 benchmark batches.
 - Checks real boards with a unified `0.03 mm` dimension tolerance plus `selected_board` identity
@@ -40,7 +40,7 @@ from jlc_fabgate import __version__
 from jlc_fabgate.audit import audit_board
 from jlc_fabgate.catalog import OfflineCatalog
 
-CATALOG_DB = ROOT / "data" / "catalog_snapshot.sqlite"
+CATALOG_DB = ROOT / "src" / "jlc_fabgate" / "data" / "catalog_snapshot.sqlite"
 CATALOG_SEED = ROOT / "data" / "catalog_seed_cn.json"
 DEFAULT_ORDER = ROOT / "fixtures" / "order_eco.json"
 NE555_LCSCS = ["C14663", "C21190", "C2146", "C22775", "C2286", "C25804", "C31850", "C57112", "C72475", "C7593"]

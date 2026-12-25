@@ -33,3 +33,153 @@ jobs:
         env:
           PYTHONPATH: src
         run: python -X utf8 -m jlc_fabgate.cli audit fixtures/fixture1_small_2layer --order fixtures/order_eco.json --format md
+
+  wheel-isolated:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.12"]
+    runs-on: ${{ matrix.os }}
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Build wheel outside dist/, inspect contents, install in clean venv, and verify CLI & MCP
+        shell: python
+        run: |
+          import json
+          import os
+          import pathlib
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          import venv
+          import zipfile
+
+          repo_root = pathlib.Path.cwd().resolve()
+          with tempfile.TemporaryDirectory(prefix="fabgate-wheel-ci-") as tmp_str:
+              tmp = pathlib.Path(tmp_str)
+              wheel_dir = tmp / "wheels"
+              wheel_dir.mkdir()
+              subprocess.check_call(
+                  [sys.executable, "-m", "pip", "wheel", "--no-deps", str(repo_root), "-w", str(wheel_dir)]
+              )
+              wheels = list(wheel_dir.glob("*.whl"))
+              assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
+              whl = wheels[0]
+              with zipfile.ZipFile(whl, "r") as zf:
+                  names = zf.namelist()
+              assert "jlc_fabgate/data/rules_2026_cn.json" in names, f"Missing rules in wheel: {names}"
+              assert "jlc_fabgate/data/catalog_snapshot.sqlite" in names, f"Missing catalog in wheel: {names}"
+              forbidden = [
+                  n for n in names
+                  if "catalog_seed_cn.json" in n or n.startswith("fixtures/") or n.startswith("tests/")
+              ]
+              assert not forbidden, f"Unexpected non-runtime entries in wheel: {forbidden}"
+
+              venv_dir = tmp / "venv"
+              venv.EnvBuilder(with_pip=True).create(venv_dir)
+              scripts_dir = venv_dir / ("Scripts" if os.name == "nt" else "bin")
+              venv_python = scripts_dir / ("python.exe" if os.name == "nt" else "python")
+              cli_exe = scripts_dir / ("jlc-fabgate.exe" if os.name == "nt" else "jlc-fabgate")
+              mcp_exe = scripts_dir / ("jlc-fabgate-mcp.exe" if os.name == "nt" else "jlc-fabgate-mcp")
+
+              subprocess.check_call(
+                  [str(venv_python), "-m", "pip", "install", "--no-deps", "--no-index", str(whl)]
+              )
+
+              work_dir = tmp / "isolated-cwd"
+              work_dir.mkdir()
+              for rel in (
+                  "fixtures/fixture1_small_2layer",
+                  "fixtures/order_eco.json",
+                  "fixtures/fixture6_dfm_geometry_traps",
+                  "fixtures/order_dfm_trap.json",
+              ):
+                  src = repo_root / rel
+                  dst = work_dir / pathlib.Path(rel).name
+                  if src.is_dir():
+                      shutil.copytree(src, dst)
+                  else:
+                      shutil.copy2(src, dst)
+
+              clean_env = {k: v for k, v in os.environ.items() if k.upper() != "PYTHONPATH"}
+              clean_env["PYTHONUTF8"] = "1"
+
+              ver_run = subprocess.run(
+                  [str(cli_exe), "--version"],
+                  cwd=work_dir,
+                  env=clean_env,
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+              )
+              assert ver_run.returncode == 0, ver_run.stderr
+              print("VERSION:", ver_run.stdout.strip())
+
+              audit_run = subprocess.run(
+                  [str(cli_exe), "audit", "fixture1_small_2layer", "--order", "order_eco.json", "--format", "json"],
+                  cwd=work_dir,
+                  env=clean_env,
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+              )
+              assert audit_run.returncode == 0, audit_run.stderr
+              cli_audit = json.loads(audit_run.stdout)
+              assert cli_audit["readonly_sha256_verified"] is True
+              assert cli_audit["bom_cost"]["catalog_metadata"]["part_count"] == "1424"
+              assert cli_audit["fab_gates"]["rules_version"] == "2026-cn-v4.1"
+
+              dfm_run = subprocess.run(
+                  [str(cli_exe), "dfm", "fixture6_dfm_geometry_traps", "--order", "order_dfm_trap.json"],
+                  cwd=work_dir,
+                  env=clean_env,
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+              )
+              assert dfm_run.returncode == 2, f"Expected DFM exit 2, got {dfm_run.returncode}: {dfm_run.stderr}"
+              dfm_data = json.loads(dfm_run.stdout)
+              assert dfm_data["status"] == "FAIL", f"Unexpected DFM status: {dfm_data['status']}"
+
+              reqs = [
+                  {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+                  {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                  {
+                      "jsonrpc": "2.0",
+                      "id": 3,
+                      "method": "tools/call",
+                      "params": {
+                          "name": "audit_board",
+                          "arguments": {
+                              "project_path": "fixture1_small_2layer",
+                              "order_config": json.loads((work_dir / "order_eco.json").read_text(encoding="utf-8")),
+                              "format": "json",
+                          },
+                      },
+                  },
+              ]
+              mcp_run = subprocess.run(
+                  [str(mcp_exe)],
+                  input="\n".join(json.dumps(r) for r in reqs) + "\n",
+                  cwd=work_dir,
+                  env=clean_env,
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+              )
+              assert mcp_run.returncode == 0, mcp_run.stderr
+              resps = [json.loads(line) for line in mcp_run.stdout.strip().splitlines()]
+              assert len(resps) == 3
+              tools = [t["name"] for t in resps[1]["result"]["tools"]]
+              assert len(tools) == 7, tools
+              assert resps[2]["result"]["isError"] is False
+              assert resps[2]["result"]["_meta"]["exit_code"] == 0
+              mcp_audit = json.loads(resps[2]["result"]["content"][0]["text"])
+              assert cli_audit == mcp_audit, "CLI and MCP audit outputs diverged in isolated wheel install"
+              print("WHEEL_ISOLATED_OK:", whl.name, len(names), "entries")

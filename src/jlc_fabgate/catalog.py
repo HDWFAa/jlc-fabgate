@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 import sqlite3
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-DEFAULT_CATALOG_PATH = Path(__file__).resolve().parents[2] / "data" / "catalog_snapshot.sqlite"
+from .resources import default_catalog_path, open_catalog_path
+
+DEFAULT_CATALOG_PATH = default_catalog_path()
 
 FRESHNESS_FRESH = "fresh_<=6mo"
 FRESHNESS_STALE = "stale_or_unknown_crawl"
@@ -94,20 +97,45 @@ def _close_value(a: float | None, b: float | None) -> bool:
 
 
 class OfflineCatalog:
-    """Strictly read-only wrapper around data/catalog_snapshot.sqlite."""
+    """Strictly read-only wrapper around the packaged or custom catalog_snapshot.sqlite."""
 
     def __init__(self, db_path: Path | None = None) -> None:
-        self.db_path = (db_path or DEFAULT_CATALOG_PATH).resolve()
-        if not self.db_path.exists():
-            raise FileNotFoundError(
-                f"离线库快照不存在：{self.db_path}（请先运行 python scripts/build_catalog_snapshot.py）"
-            )
-        uri = f"{self.db_path.as_uri()}?mode=ro"
-        self._conn = sqlite3.connect(uri, uri=True)
-        self._conn.row_factory = sqlite3.Row
+        self._exit_stack = contextlib.ExitStack()
+        self._conn: sqlite3.Connection | None = None
+        self._closed = False
+        try:
+            resolved = self._exit_stack.enter_context(open_catalog_path(db_path))
+            self.db_path = resolved
+            uri = f"{self.db_path.as_uri()}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True)
+            conn.row_factory = sqlite3.Row
+            self._conn = conn
+            conn.execute("SELECT 1 FROM parts LIMIT 1").fetchone()
+            conn.execute("SELECT 1 FROM metadata LIMIT 1").fetchone()
+        except sqlite3.Error as exc:
+            db_label = getattr(self, "db_path", db_path)
+            self.close()
+            raise ValueError(f"离线库快照无效或损坏（{db_label}）：{exc}") from exc
+        except Exception:
+            self.close()
+            raise
+
+    def _require_conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            raise sqlite3.ProgrammingError("Cannot operate on a closed OfflineCatalog database.")
+        return self._conn
 
     def close(self) -> None:
-        self._conn.close()
+        if self._closed:
+            return
+        self._closed = True
+        conn = self._conn
+        self._conn = None
+        try:
+            if conn is not None:
+                conn.close()
+        finally:
+            self._exit_stack.close()
 
     def __enter__(self) -> "OfflineCatalog":
         return self
@@ -116,13 +144,13 @@ class OfflineCatalog:
         self.close()
 
     def metadata(self) -> dict[str, str]:
-        rows = self._conn.execute("SELECT key, value FROM metadata").fetchall()
+        rows = self._require_conn().execute("SELECT key, value FROM metadata").fetchall()
         return {row["key"]: row["value"] for row in rows}
 
     def get_part(self, lcsc: str | None) -> dict[str, Any] | None:
         if not lcsc:
             return None
-        row = self._conn.execute("SELECT * FROM parts WHERE lcsc = ?", (lcsc.strip().upper(),)).fetchone()
+        row = self._require_conn().execute("SELECT * FROM parts WHERE lcsc = ?", (lcsc.strip().upper(),)).fetchone()
         return dict(row) if row is not None else None
 
     def find_basic_rc_candidates(
@@ -153,11 +181,11 @@ class OfflineCatalog:
         ov = {k.strip().upper(): v.strip().lower() for k, v in (overrides or {}).items()}
         pkg = str(orig_part.get("package") or "").upper()
         if allow_package_downsize:
-            rows = self._conn.execute(
+            rows = self._require_conn().execute(
                 "SELECT * FROM parts WHERE category = ?", (cat,)
             ).fetchall()
         else:
-            rows = self._conn.execute(
+            rows = self._require_conn().execute(
                 "SELECT * FROM parts WHERE category = ? AND package = ?",
                 (cat, pkg),
             ).fetchall()

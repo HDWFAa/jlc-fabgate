@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import sqlite3
 import sys
 import traceback
 from dataclasses import asdict
@@ -40,8 +41,9 @@ from .policy import (
     decide_guardrails,
     decide_inspection,
 )
+from .resources import _resolve_custom_file
 from .rules import check_fab_gates
-from .validation import validate_order_config
+from .validation import validate_catalog_path, validate_order_config, validate_rules_path
 
 
 class _StrictArgumentParser(argparse.ArgumentParser):
@@ -68,14 +70,29 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     return decide_inspection(res).exit_code
 
 
+def _prepare_rules_path(raw: str | None) -> Path | None:
+    path = validate_rules_path(raw)
+    if path is not None:
+        _resolve_custom_file(path, "规则文件")
+    return path
+
+
+def _prepare_catalog_path(raw: str | None) -> Path | None:
+    path = validate_catalog_path(raw)
+    if path is not None:
+        _resolve_custom_file(path, "离线库快照")
+    return path
+
+
 def _cmd_fab_gates(args: argparse.Namespace) -> int:
+    rules_path = _prepare_rules_path(args.rules)
     order = _load_order_json(args.order)
     insp = inspect_eprj3(args.project, board_id=args.board)
     insp_dec = decide_inspection(insp)
     if insp_dec.exit_code == EXIT_ERROR or insp_dec.status == "needs_board_selection":
         _print_json(insp)
         return insp_dec.exit_code
-    res = check_fab_gates(insp, order_config=order)
+    res = check_fab_gates(insp, order_config=order, rules_path=rules_path)
     _print_json(res)
     return decide_fab_gates(insp, res).exit_code
 
@@ -97,6 +114,10 @@ def _cmd_bom_cost(args: argparse.Namespace) -> int:
         if args.project is not None:
             print("参数错误：--counts/--bom 独立算术模式不可同时传入 .eprj3 工程路径", file=sys.stderr)
             return EXIT_ERROR
+        if args.catalog is not None:
+            print("参数错误：--counts/--bom 独立算术模式不使用离线库快照，请勿同时传入 --catalog", file=sys.stderr)
+            return EXIT_ERROR
+        rules_path = _prepare_rules_path(args.rules)
         # Preserved CLI-only v0.1.0 integer-fen arithmetic / normalized CSV comparison mode.
         # Note: this legacy mode bypasses .eprj3 inspection, fab gates, and PCB DFM checks.
         if args.bom is not None:
@@ -110,7 +131,7 @@ def _cmd_bom_cost(args: argparse.Namespace) -> int:
         else:
             counts = Counts(args.counts[0], args.counts[1], args.coupon)
         x_fen = None if args.extra is None else parse_yuan(args.extra)
-        comp = compare(counts, x_fen, load_rates())
+        comp = compare(counts, x_fen, load_rates(rules_path))
         if args.format == "json":
             payload = asdict(comp)
             payload["mode"] = "cli_legacy_arithmetic"
@@ -127,6 +148,8 @@ def _cmd_bom_cost(args: argparse.Namespace) -> int:
         print("参数错误：请提供工程路径、--bom 或 --counts", file=sys.stderr)
         return EXIT_ERROR
 
+    rules_path = _prepare_rules_path(args.rules)
+    catalog_path = _prepare_catalog_path(args.catalog)
     order = _load_order_json(args.order)
     overrides = load_catalog_overrides(args.override) if args.override else None
     insp = inspect_eprj3(args.project, board_id=args.board)
@@ -135,9 +158,9 @@ def _cmd_bom_cost(args: argparse.Namespace) -> int:
         _print_json(insp)
         return insp_dec.exit_code
 
-    fg = check_fab_gates(insp, order_config=order)
-    rates = load_rates()
-    with OfflineCatalog() as cat:
+    fg = check_fab_gates(insp, order_config=order, rules_path=rules_path)
+    rates = load_rates(rules_path)
+    with OfflineCatalog(catalog_path) as cat:
         gr = check_safety_guardrails(insp, cat, order_config=order, overrides=overrides, eco_extended_fee_fen=rates.eco_extended)
         res = analyze_bom_cost(
             insp["components"],
@@ -147,12 +170,14 @@ def _cmd_bom_cost(args: argparse.Namespace) -> int:
             order_config=order,
             rates=rates,
             overrides=overrides,
+            rules_path=rules_path,
         )
     _print_json(res)
     return decide_bom_cost(res).exit_code
 
 
 def _cmd_guardrails(args: argparse.Namespace) -> int:
+    catalog_path = _prepare_catalog_path(args.catalog)
     order = _load_order_json(args.order)
     overrides = load_catalog_overrides(args.override) if args.override else None
     insp = inspect_eprj3(args.project, board_id=args.board)
@@ -160,18 +185,22 @@ def _cmd_guardrails(args: argparse.Namespace) -> int:
     if insp_dec.exit_code == EXIT_ERROR or insp_dec.status == "needs_board_selection":
         _print_json(insp)
         return insp_dec.exit_code
-    with OfflineCatalog() as cat:
+    with OfflineCatalog(catalog_path) as cat:
         res = check_safety_guardrails(insp, cat, order_config=order, overrides=overrides)
     _print_json(res)
     return decide_guardrails(res).exit_code
 
 
 def _cmd_audit(args: argparse.Namespace) -> int:
+    rules_path = _prepare_rules_path(args.rules)
+    catalog_path = _prepare_catalog_path(args.catalog)
     order = _load_order_json(args.order)
     res = audit_board(
         args.project,
         order_config=order,
         board_id=args.board,
+        catalog_path=catalog_path,
+        rules_path=rules_path,
         override_path=args.override,
     )
     if args.format == "json":
@@ -203,6 +232,8 @@ def _is_path_inside_dir(candidate: Path, base_dir: Path) -> bool:
 
 
 def _cmd_emit_lceda_script(args: argparse.Namespace) -> int:
+    rules_path = _prepare_rules_path(args.rules)
+    catalog_path = _prepare_catalog_path(args.catalog)
     order = _load_order_json(args.order)
     proj_path: Path = args.project
     proj_root = proj_path.parent if (proj_path.exists() and proj_path.is_file()) else proj_path
@@ -213,6 +244,8 @@ def _cmd_emit_lceda_script(args: argparse.Namespace) -> int:
         proj_path,
         order_config=order,
         board_id=args.board,
+        catalog_path=catalog_path,
+        rules_path=rules_path,
         override_path=args.override,
     )
     if res.get("status") in ("error", "readonly_violation") or res.get("exit_code") == EXIT_ERROR:
@@ -277,6 +310,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fg.add_argument("project", type=Path, help=".eprj3 工程目录")
     p_fg.add_argument("--board", help="多板工程指定板卡")
     p_fg.add_argument("--order", type=Path, help="订单条件 JSON 文件")
+    p_fg.add_argument("--rules", type=str, default=None, help="可选：自定义规则 JSON 路径（默认使用包内 rules_2026_cn.json）")
     p_fg.add_argument("--format", choices=["json"], default="json", help="输出格式（固定 json）")
     p_fg.set_defaults(func=_cmd_fab_gates)
 
@@ -296,6 +330,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_bc.add_argument("--board", help="多板工程指定板卡")
     p_bc.add_argument("--order", type=Path, help="订单条件 JSON 文件")
     p_bc.add_argument("--override", type=Path, help="自定义国内库校准 CSV/JSON")
+    p_bc.add_argument("--rules", type=str, default=None, help="可选：自定义规则 JSON 路径（默认使用包内 rules_2026_cn.json）")
+    p_bc.add_argument("--catalog", type=str, default=None, help="可选：自定义离线 SQLite 快照路径（仅工程模式有效）")
     p_bc.add_argument("--bom", type=Path, help="[仅 CLI 独有] 规范化 CSV BOM 文件（v0.1.0 算术模式，不走工程准入/DFM）")
     p_bc.add_argument("--counts", type=int, nargs=2, metavar=("N", "E"), help="[仅 CLI 独有] 手工指定 N/E（v0.1.0 纯算术 compare 模式，不走工程准入/DFM，缺 --extra 返回 unknown/2）")
     p_bc.add_argument("--coupon", type=int, help="[仅 CLI 独有] 搭配 --counts 的整盘换料减免券数量 K")
@@ -308,6 +344,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gr.add_argument("--board", help="多板工程指定板卡")
     p_gr.add_argument("--order", type=Path, help="订单条件 JSON 文件（可含 rail_voltages）")
     p_gr.add_argument("--override", type=Path, help="自定义国内库校准 CSV/JSON")
+    p_gr.add_argument("--catalog", type=str, default=None, help="可选：自定义离线 SQLite 快照路径（默认使用包内 catalog_snapshot.sqlite）")
     p_gr.add_argument("--format", choices=["json"], default="json", help="输出格式（固定 json）")
     p_gr.set_defaults(func=_cmd_guardrails)
 
@@ -316,6 +353,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_au.add_argument("--board", help="多板工程指定板卡")
     p_au.add_argument("--order", type=Path, help="订单条件 JSON 文件")
     p_au.add_argument("--override", type=Path, help="自定义国内库校准 CSV/JSON")
+    p_au.add_argument("--rules", type=str, default=None, help="可选：自定义规则 JSON 路径（默认使用包内 rules_2026_cn.json）")
+    p_au.add_argument("--catalog", type=str, default=None, help="可选：自定义离线 SQLite 快照路径（默认使用包内 catalog_snapshot.sqlite）")
     p_au.add_argument("--format", choices=["md", "json"], default="md", help="输出格式（默认 md；与 MCP 对齐时请显式传 json）")
     p_au.set_defaults(func=_cmd_audit)
 
@@ -344,6 +383,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_emit.add_argument("--board", help="多板工程指定板卡")
     p_emit.add_argument("--order", type=Path, help="订单条件 JSON 文件")
     p_emit.add_argument("--override", type=Path, help="自定义国内库校准 CSV/JSON")
+    p_emit.add_argument("--rules", type=str, default=None, help="可选：自定义规则 JSON 路径（默认使用包内 rules_2026_cn.json）")
+    p_emit.add_argument("--catalog", type=str, default=None, help="可选：自定义离线 SQLite 快照路径（默认使用包内 catalog_snapshot.sqlite）")
     p_emit.add_argument("--format", choices=["text", "json"], default="text", help="输出格式（默认 text）")
     p_emit.add_argument("--out", type=Path, help="可选：写入独立的建议脚本文件（严禁位于源 .eprj3 目录内）")
     p_emit.set_defaults(func=_cmd_emit_lceda_script)
@@ -359,7 +400,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (OSError, csv.Error, json.JSONDecodeError, ValueError) as exc:
+    except (OSError, csv.Error, json.JSONDecodeError, sqlite3.Error, ValueError) as exc:
         print(f"输入错误：{exc}", file=sys.stderr)
         return EXIT_ERROR
     except Exception as exc:

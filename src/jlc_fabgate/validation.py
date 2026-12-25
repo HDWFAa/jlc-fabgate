@@ -308,6 +308,34 @@ def validate_override_path(raw: Any) -> Path | None:
     raise ValueError(f"override_path 必须是字符串路径或 null，当前类型：{type(raw).__name__}")
 
 
+def _validate_optional_file_path(raw: Any, field: str) -> Path | None:
+    """Validate optional file path input (`rules_path` / `catalog_path`)."""
+    if raw is None:
+        return None
+    if isinstance(raw, Path):
+        text = str(raw)
+    elif isinstance(raw, str):
+        text = raw
+    else:
+        raise ValueError(f"{field} 必须是字符串路径或 null，当前类型：{type(raw).__name__}")
+    if "\x00" in text:
+        raise ValueError(f"{field} 包含非法空字符（NUL）")
+    cleaned = text.strip()
+    if not cleaned:
+        raise ValueError(f"{field} 不能为空字符串")
+    return Path(cleaned)
+
+
+def validate_rules_path(raw: Any) -> Path | None:
+    """Validate optional rules_path input."""
+    return _validate_optional_file_path(raw, "rules_path")
+
+
+def validate_catalog_path(raw: Any) -> Path | None:
+    """Validate optional catalog_path input."""
+    return _validate_optional_file_path(raw, "catalog_path")
+
+
 def validate_format(raw: Any, allowed: tuple[str, ...], default: str) -> str:
     """Validate output format selector."""
     if raw is None:
