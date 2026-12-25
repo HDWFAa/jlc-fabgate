@@ -337,6 +337,18 @@ def decide_dfm(
             )
         )
 
+    ug = pcb_dfm.get("unverified_geometry") if isinstance(pcb_dfm.get("unverified_geometry"), dict) else {}
+    unv_outline_count = int(ug.get("unverified_outline_count") or 0)
+    if unv_outline_count > 0:
+        review.append(
+            GateReason(
+                code="DFM_OUTLINE_PRIMITIVES_UNVERIFIED",
+                pillar="pcb_dfm",
+                severity="review",
+                message=f"Layer 11 存在 {unv_outline_count} 条损坏或无法验证的板框/内槽图元，几何覆盖不完整，需修复或人工复核",
+            )
+        )
+
     blocking_t = _dedupe(blocking)
     review_t = _dedupe(review)
     advisory_t = _dedupe(advisory)

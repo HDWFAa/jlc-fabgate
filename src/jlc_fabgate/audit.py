@@ -249,6 +249,28 @@ def _build_agent_actions(
                             },
                         )
                         continue
+                    if code == "DFM01_UNVERIFIED_OUTLINE_PRIMITIVES":
+                        prim_ids = [
+                            sanitize_untrusted_text(str(p.get("id")), max_len=64)
+                            for p in (ev.get("primitives") or [])
+                            if isinstance(p, dict) and p.get("id")
+                        ]
+                        add(
+                            "DFM-EDGE",
+                            "verify_unverified_geometry_drc",
+                            code,
+                            "P2_DFM_WARN",
+                            "pcb_dfm",
+                            "board",
+                            [raw_target],
+                            raw_msg,
+                            "在嘉立创 EDA 中修复或移除 Layer 11 损坏/非法板框图元，并执行原生 DRC 复核潜在内槽或板框缺损",
+                            untrusted_data={
+                                "items": prim_ids[:10],
+                                "requires_native_drc": True,
+                            },
+                        )
+                        continue
                     if code == "DFM01_OPEN_OUTLINE_TRACK_CONTAINMENT_UNVERIFIED":
                         add(
                             "DFM-EDGE",
@@ -419,17 +441,40 @@ def _build_agent_actions(
                             "在 Layer 11（Board Outline 层）补齐/吸附悬挂端点，确保板框形成完整闭合轮廓",
                         )
                     elif sev == "warn":
-                        add(
-                            "DFM-OUTLINE",
-                            "review_outline_loops",
-                            code,
-                            "P2_DFM_WARN",
-                            "pcb_dfm",
-                            "board",
-                            ["Layer11"],
-                            raw_msg,
-                            "核对 Layer 11 多余闭合环是否为合法内槽或安装开孔，以免铣边误判",
-                        )
+                        if code == "OUTLINE_UNVERIFIED_PRIMITIVES":
+                            ev = f.get("evidence") or {}
+                            prim_ids = [
+                                sanitize_untrusted_text(str(p.get("id")), max_len=64)
+                                for p in (ev.get("primitives") or [])
+                                if isinstance(p, dict) and p.get("id")
+                            ]
+                            add(
+                                "DFM-OUTLINE",
+                                "verify_unverified_outline_primitives",
+                                code,
+                                "P2_DFM_WARN",
+                                "pcb_dfm",
+                                "board",
+                                ["Layer11"],
+                                raw_msg,
+                                "在 Layer 11（Board Outline 层）检查并修复/清除损坏或非法的板框/内槽图元，并执行嘉立创 EDA 原生 DRC 复核",
+                                untrusted_data={
+                                    "items": prim_ids[:10],
+                                    "requires_native_drc": True,
+                                },
+                            )
+                        else:
+                            add(
+                                "DFM-OUTLINE",
+                                "review_outline_loops",
+                                code,
+                                "P2_DFM_WARN",
+                                "pcb_dfm",
+                                "board",
+                                ["Layer11"],
+                                raw_msg,
+                                "核对 Layer 11 多余闭合环是否为合法内槽或安装开孔，以免铣边误判",
+                            )
                 elif cid == "DFM-03":
                     if sev == "fail":
                         add(

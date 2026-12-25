@@ -34,6 +34,8 @@ LAYER_PHYS_UNIT_TO_MM = {"mm": 1.0, "mil": MIL_TO_MM, "0.1mm": 0.1, "inch": 25.4
 THROUGH_VIA_TYPES = {"", "NORMAL", "THROUGH", "SUTURE"}
 POUR_ARC_MAX_SAG_MM = 0.005
 POUR_ARC_MAX_SEGMENTS = 128
+OUTLINE_ARC_MAX_SAG_MM = 0.002
+OUTLINE_ARC_MAX_SEGMENTS = 128
 TRACK_ARC_MAX_SEGMENTS = 256
 POUR_CLOSURE_TOL_MIL = 1e-3
 NON_BOM_KEYWORDS = ("QRCODE", "QR_CODE", "二维码", "LOGO", "FIDUCIAL", "MARK", "FRAME", "TITLEBLOCK", "图框")
@@ -611,85 +613,567 @@ def _sample_rounded_rect_points(
     return [(x + dx * ca - dy * sa, y + dx * sa + dy * ca) for dx, dy in local]
 
 
-def _segments_from_single_path(path: list[Any], *, force_close_poly: bool = False) -> list[tuple[float, float, float, float, str]]:
-    """Extract (x1, y1, x2, y2, kind) segments in mil from an EasyEDA single path array."""
-    segs: list[tuple[float, float, float, float, str]] = []
-    if not path or not isinstance(path, list):
-        return segs
-    head = path[0]
-    if head == "R" and len(path) >= 5:
-        x, y, w, h = float(path[1]), float(path[2]), float(path[3]), float(path[4])
-        rot = float(path[5]) if len(path) >= 6 and isinstance(path[5], (int, float)) else 0.0
-        radius = float(path[6]) if len(path) >= 7 and isinstance(path[6], (int, float)) else 0.0
-        pts = _sample_rounded_rect_points(x, y, w, h, rot, radius)
-        n = len(pts)
-        for i in range(n):
-            p1, p2 = pts[i], pts[(i + 1) % n]
-            if math.hypot(p2[0] - p1[0], p2[1] - p1[1]) > 1e-6:
-                segs.append((p1[0], p1[1], p2[0], p2[1], "line"))
-        return segs
-    if head == "CIRCLE" and len(path) >= 4:
-        cx, cy, r = float(path[1]), float(path[2]), abs(float(path[3]))
-        steps = 36
-        pts = [(cx + r * math.cos(2.0 * math.pi * k / steps), cy + r * math.sin(2.0 * math.pi * k / steps)) for k in range(steps)]
-        for i in range(steps):
-            p1, p2 = pts[i], pts[(i + 1) % steps]
-            segs.append((p1[0], p1[1], p2[0], p2[1], "circle"))
-        return segs
+def _angle_in_arc(theta: float, a0: float, sweep: float, tol: float = 1e-11) -> bool:
+    """Return True iff angle `theta` (radians) lies within directed arc `[a0, a0 + sweep]`."""
+    two_pi = 2.0 * math.pi
+    if sweep >= 0.0:
+        delta = (theta - a0) % two_pi
+        return delta <= sweep + tol or (two_pi - delta) <= tol
+    delta = (a0 - theta) % two_pi
+    return delta <= (-sweep) + tol or (two_pi - delta) <= tol
 
-    # Generic vertex stream: X Y ("L"|"ARC"|"CARC"|"C"|"Z") ...
+
+def _arc_exact_bbox_mm(
+    cx: float,
+    cy: float,
+    r: float,
+    a0: float,
+    sweep: float,
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+) -> tuple[float, float, float, float]:
+    """Return exact analytic axis-aligned bounding box of a circular arc."""
+    min_x = x1 if x1 <= x2 else x2
+    max_x = x2 if x1 <= x2 else x1
+    min_y = y1 if y1 <= y2 else y2
+    max_y = y2 if y1 <= y2 else y1
+    for crit, px, py in (
+        (0.0, cx + r, cy),
+        (math.pi * 0.5, cx, cy + r),
+        (math.pi, cx - r, cy),
+        (-math.pi * 0.5, cx, cy - r),
+    ):
+        if _angle_in_arc(crit, a0, sweep):
+            if px < min_x:
+                min_x = px
+            if px > max_x:
+                max_x = px
+            if py < min_y:
+                min_y = py
+            if py > max_y:
+                max_y = py
+    return (min_x, min_y, max_x, max_y)
+
+
+def _outline_prim_bbox_mm(prim: dict[str, Any]) -> tuple[float, float, float, float]:
+    """Return exact analytic bounding box of an outline primitive dict in mm."""
+    x1 = float(prim["x1_mm"])
+    y1 = float(prim["y1_mm"])
+    x2 = float(prim["x2_mm"])
+    y2 = float(prim["y2_mm"])
+    if prim.get("kind") == "arc":
+        return _arc_exact_bbox_mm(
+            float(prim["cx_mm"]),
+            float(prim["cy_mm"]),
+            float(prim["radius_mm"]),
+            float(prim["start_ang_rad"]),
+            float(prim["sweep_rad"]),
+            x1,
+            y1,
+            x2,
+            y2,
+        )
+    return (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
+
+
+def _line_prim_mm(x1_mil: float, y1_mil: float, x2_mil: float, y2_mil: float) -> dict[str, Any]:
+    return {
+        "kind": "line",
+        "x1_mm": x1_mil * MIL_TO_MM,
+        "y1_mm": y1_mil * MIL_TO_MM,
+        "x2_mm": x2_mil * MIL_TO_MM,
+        "y2_mm": y2_mil * MIL_TO_MM,
+    }
+
+
+def _arc_prim_from_endpoints_mil(
+    sx: float, sy: float, ex: float, ey: float, ang_deg: float
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Build exact analytic arc primitive (mm) from EasyEDA `(sx, sy, ex, ey, angle_deg)`."""
+    if not all(math.isfinite(v) for v in (sx, sy, ex, ey, ang_deg)):
+        return None, "invalid_outline_arc_params"
+    if abs(ang_deg) < 1e-6 or abs(ang_deg) >= 359.999:
+        return None, "invalid_outline_arc_angle"
+    dx, dy = ex - sx, ey - sy
+    chord = math.hypot(dx, dy)
+    if chord < 1e-9:
+        return None, "degenerate_outline_arc_chord"
+    rad = math.radians(ang_deg)
+    half = rad / 2.0
+    sin_half = math.sin(half)
+    if abs(sin_half) < 1e-9:
+        return None, "degenerate_outline_arc_angle"
+    radius = abs(chord / (2.0 * sin_half))
+    midx, midy = (sx + ex) / 2.0, (sy + ey) / 2.0
+    d_center = chord / (2.0 * math.tan(half))
+    nx, ny = -dy / chord, dx / chord
+    cx = midx + nx * d_center
+    cy = midy + ny * d_center
+    start_ang = math.atan2(sy - cy, sx - cx)
+    if not all(math.isfinite(v) for v in (cx, cy, radius, start_ang, rad)) or radius <= 0.0:
+        return None, "invalid_outline_arc_geometry"
+    return (
+        {
+            "kind": "arc",
+            "x1_mm": sx * MIL_TO_MM,
+            "y1_mm": sy * MIL_TO_MM,
+            "x2_mm": ex * MIL_TO_MM,
+            "y2_mm": ey * MIL_TO_MM,
+            "cx_mm": cx * MIL_TO_MM,
+            "cy_mm": cy * MIL_TO_MM,
+            "radius_mm": radius * MIL_TO_MM,
+            "start_ang_rad": start_ang,
+            "sweep_rad": rad,
+        },
+        None,
+    )
+
+
+def _rounded_rect_prims_mm(
+    x: float, y: float, w: float, h: float, rot_deg: float = 0.0, radius: float = 0.0
+) -> list[dict[str, Any]]:
+    """Build exact line/arc primitives (mm) for an EasyEDA rect `['R', x, y, w, h, rot, radius]`."""
+    sx = 1.0 if w >= 0.0 else -1.0
+    sy = 1.0 if h >= 0.0 else -1.0
+    aw, ah = abs(w), abs(h)
+    r = max(0.0, min(abs(radius), aw / 2.0, ah / 2.0))
+    rad = math.radians(rot_deg)
+    ca, sa = math.cos(rad), math.sin(rad)
+
+    def _tf(lx: float, ly: float) -> tuple[float, float]:
+        dx, dy = sx * lx, sy * ly
+        return (x + dx * ca - dy * sa, y + dx * sa + dy * ca)
+
+    if r < 1e-6:
+        pts = [_tf(0.0, 0.0), _tf(aw, 0.0), _tf(aw, -ah), _tf(0.0, -ah)]
+        prims: list[dict[str, Any]] = []
+        for i in range(4):
+            p1, p2 = pts[i], pts[(i + 1) % 4]
+            if math.hypot(p2[0] - p1[0], p2[1] - p1[1]) > 1e-6:
+                prims.append(_line_prim_mm(p1[0], p1[1], p2[0], p2[1]))
+        return prims
+
+    corners = (
+        (r, -r, math.pi, math.pi / 2.0),           # top-left
+        (aw - r, -r, math.pi / 2.0, 0.0),          # top-right
+        (aw - r, -(ah - r), 0.0, -math.pi / 2.0),  # bottom-right
+        (r, -(ah - r), -math.pi / 2.0, -math.pi),  # bottom-left
+    )
+    sweep_rad = (-math.pi / 2.0) * (sx * sy)
+    corner_arcs: list[dict[str, Any]] = []
+    corner_starts: list[tuple[float, float]] = []
+    corner_ends: list[tuple[float, float]] = []
+    for cx_l, cy_l, a0_l, a1_l in corners:
+        wcx, wcy = _tf(cx_l, cy_l)
+        wsx, wsy = _tf(cx_l + r * math.cos(a0_l), cy_l + r * math.sin(a0_l))
+        wex, wey = _tf(cx_l + r * math.cos(a1_l), cy_l + r * math.sin(a1_l))
+        ux, uy = sx * math.cos(a0_l), sy * math.sin(a0_l)
+        wux, wuy = ux * ca - uy * sa, ux * sa + uy * ca
+        start_ang = math.atan2(wuy, wux)
+        corner_starts.append((wsx, wsy))
+        corner_ends.append((wex, wey))
+        corner_arcs.append(
+            {
+                "kind": "arc",
+                "x1_mm": wsx * MIL_TO_MM,
+                "y1_mm": wsy * MIL_TO_MM,
+                "x2_mm": wex * MIL_TO_MM,
+                "y2_mm": wey * MIL_TO_MM,
+                "cx_mm": wcx * MIL_TO_MM,
+                "cy_mm": wcy * MIL_TO_MM,
+                "radius_mm": r * MIL_TO_MM,
+                "start_ang_rad": start_ang,
+                "sweep_rad": sweep_rad,
+            }
+        )
+
+    prims = []
+    for i in range(4):
+        prims.append(corner_arcs[i])
+        p_end = corner_ends[i]
+        p_nxt = corner_starts[(i + 1) % 4]
+        if math.hypot(p_nxt[0] - p_end[0], p_nxt[1] - p_end[1]) > 1e-6:
+            prims.append(_line_prim_mm(p_end[0], p_end[1], p_nxt[0], p_nxt[1]))
+    return prims
+
+
+def _circle_prims_mm(cx: float, cy: float, r: float) -> list[dict[str, Any]]:
+    """Split a circle into two exact 180-degree semicircle arc primitives (mm)."""
+    cx_mm, cy_mm, r_mm = cx * MIL_TO_MM, cy * MIL_TO_MM, r * MIL_TO_MM
+    return [
+        {
+            "kind": "arc",
+            "x1_mm": (cx + r) * MIL_TO_MM,
+            "y1_mm": cy_mm,
+            "x2_mm": (cx - r) * MIL_TO_MM,
+            "y2_mm": cy_mm,
+            "cx_mm": cx_mm,
+            "cy_mm": cy_mm,
+            "radius_mm": r_mm,
+            "start_ang_rad": 0.0,
+            "sweep_rad": math.pi,
+        },
+        {
+            "kind": "arc",
+            "x1_mm": (cx - r) * MIL_TO_MM,
+            "y1_mm": cy_mm,
+            "x2_mm": (cx + r) * MIL_TO_MM,
+            "y2_mm": cy_mm,
+            "cx_mm": cx_mm,
+            "cy_mm": cy_mm,
+            "radius_mm": r_mm,
+            "start_ang_rad": math.pi,
+            "sweep_rad": math.pi,
+        },
+    ]
+
+
+def _outline_prims_from_single_path_mil(
+    path: list[Any], *, force_close_poly: bool = False
+) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """Strictly parse one Layer 11 POLY subpath into exact line/arc primitives (mm)."""
+    if not isinstance(path, list) or not path:
+        return None, "malformed_outline_poly_path"
+    head = path[0]
+    if head == "R":
+        if len(path) not in (5, 6, 7):
+            return None, "invalid_outline_rect_arity"
+        nums = [_parse_strict_finite_num(v) for v in path[1:]]
+        if any(v is None for v in nums):
+            return None, "invalid_outline_rect_params"
+        x, y, w, h = nums[0], nums[1], nums[2], nums[3]  # type: ignore[assignment]
+        assert x is not None and y is not None and w is not None and h is not None
+        rot = nums[4] if len(nums) >= 5 else 0.0
+        radius = nums[5] if len(nums) >= 6 else 0.0
+        assert rot is not None and radius is not None
+        if w == 0.0 or h == 0.0 or radius < 0.0:
+            return None, "invalid_outline_rect_dimensions"
+        return _rounded_rect_prims_mm(x, y, w, h, rot, radius), None
+    if head == "CIRCLE":
+        if len(path) != 4:
+            return None, "invalid_outline_circle_arity"
+        nums = [_parse_strict_finite_num(v) for v in path[1:4]]
+        if any(v is None for v in nums):
+            return None, "invalid_outline_circle_params"
+        cx, cy, r = nums[0], nums[1], nums[2]
+        assert cx is not None and cy is not None and r is not None
+        if r <= 0.0:
+            return None, "invalid_outline_circle_radius"
+        return _circle_prims_mm(cx, cy, r), None
+
+    prims: list[dict[str, Any]] = []
     i = 0
     n = len(path)
     mode = "L"
     cur_pt: tuple[float, float] | None = None
     first_pt: tuple[float, float] | None = None
     explicit_close = force_close_poly
+    saw_close = False
+    expect_coord = False
     while i < n:
         tok = path[i]
         if isinstance(tok, str):
             up = tok.upper()
-            if up in ("Z", "CLOSE"):
-                explicit_close = True
-            else:
-                mode = up
-            i += 1
-            continue
-        if mode in ("ARC", "CARC"):
-            if i + 2 < n and all(isinstance(path[j], (int, float)) for j in (i, i + 1, i + 2)):
-                a0, a1, a2 = float(path[i]), float(path[i + 1]), float(path[i + 2])
-                if cur_pt is not None and abs(a0) <= 360.0 and (abs(a1) > 0 or abs(a2) > 0):
-                    angle_deg, ex, ey = a0, a1, a2
-                else:
-                    ex, ey, angle_deg = a0, a1, a2
-                if cur_pt is not None and abs(angle_deg) > 1e-3:
-                    arc_pts = _sample_arc_points(cur_pt[0], cur_pt[1], ex, ey, angle_deg)
-                    for k in range(len(arc_pts) - 1):
-                        segs.append((arc_pts[k][0], arc_pts[k][1], arc_pts[k + 1][0], arc_pts[k + 1][1], "arc"))
-                    cur_pt = (ex, ey)
-                elif cur_pt is not None:
-                    segs.append((cur_pt[0], cur_pt[1], ex, ey, "line"))
-                    cur_pt = (ex, ey)
-                else:
-                    cur_pt = (ex, ey)
-                    first_pt = cur_pt
-                i += 3
+            if up == "M":
+                if expect_coord:
+                    return None, "truncated_outline_poly_opcode"
+                if cur_pt is not None and not saw_close:
+                    if explicit_close and first_pt is not None and math.hypot(first_pt[0] - cur_pt[0], first_pt[1] - cur_pt[1]) > 1e-6:
+                        prims.append(_line_prim_mm(cur_pt[0], cur_pt[1], first_pt[0], first_pt[1]))
+                    else:
+                        return None, "unsupported_outline_opcode"
+                cur_pt = None
+                first_pt = None
+                saw_close = False
+                explicit_close = force_close_poly
+                mode = "M"
+                expect_coord = True
+                i += 1
                 continue
-        if i + 1 < n and isinstance(path[i], (int, float)) and isinstance(path[i + 1], (int, float)):
-            nxt = (float(path[i]), float(path[i + 1]))
-            if cur_pt is None:
-                cur_pt = nxt
-                first_pt = nxt
-            else:
-                if math.hypot(nxt[0] - cur_pt[0], nxt[1] - cur_pt[1]) > 1e-6:
-                    segs.append((cur_pt[0], cur_pt[1], nxt[0], nxt[1], "line"))
-                cur_pt = nxt
-            i += 2
+            if up == "L":
+                if saw_close or cur_pt is None or expect_coord:
+                    return None, "invalid_outline_poly_opcode_order"
+                mode = "L"
+                expect_coord = True
+                i += 1
+                continue
+            if up in ("ARC", "CARC"):
+                if saw_close or cur_pt is None or expect_coord:
+                    return None, "invalid_outline_arc_opcode_order"
+                mode = up
+                expect_coord = True
+                i += 1
+                continue
+            if up in ("Z", "CLOSE"):
+                if saw_close or first_pt is None or cur_pt is None or expect_coord:
+                    return None, "invalid_outline_poly_close"
+                if math.hypot(first_pt[0] - cur_pt[0], first_pt[1] - cur_pt[1]) > 1e-6:
+                    prims.append(_line_prim_mm(cur_pt[0], cur_pt[1], first_pt[0], first_pt[1]))
+                cur_pt = first_pt
+                saw_close = True
+                explicit_close = False
+                expect_coord = False
+                i += 1
+                continue
+            return None, "unsupported_outline_opcode"
+        if saw_close:
+            return None, "trailing_tokens_after_outline_close"
+        if mode in ("ARC", "CARC"):
+            if i + 2 >= n or cur_pt is None:
+                return None, "truncated_outline_arc"
+            a_vals = [_parse_strict_finite_num(path[j]) for j in (i, i + 1, i + 2)]
+            if any(v is None for v in a_vals):
+                return None, "invalid_outline_arc_params"
+            ang_deg, ex, ey = a_vals[0], a_vals[1], a_vals[2]
+            assert ang_deg is not None and ex is not None and ey is not None
+            arc_prim, arc_err = _arc_prim_from_endpoints_mil(cur_pt[0], cur_pt[1], ex, ey, ang_deg)
+            if arc_prim is None:
+                return None, arc_err or "invalid_outline_arc"
+            prims.append(arc_prim)
+            cur_pt = (ex, ey)
+            mode = "L"
+            expect_coord = False
+            i += 3
+            continue
+        if i + 1 >= n:
+            return None, "odd_outline_poly_coordinate"
+        px = _parse_strict_finite_num(path[i])
+        py = _parse_strict_finite_num(path[i + 1])
+        if px is None or py is None:
+            return None, "invalid_outline_poly_coordinate"
+        nxt = (px, py)
+        if cur_pt is None:
+            cur_pt = nxt
+            first_pt = nxt
         else:
-            i += 1
-    if explicit_close and first_pt is not None and cur_pt is not None:
-        if math.hypot(first_pt[0] - cur_pt[0], first_pt[1] - cur_pt[1]) > 1e-6:
-            segs.append((cur_pt[0], cur_pt[1], first_pt[0], first_pt[1], "line"))
-    return segs
+            if math.hypot(nxt[0] - cur_pt[0], nxt[1] - cur_pt[1]) > 1e-6:
+                prims.append(_line_prim_mm(cur_pt[0], cur_pt[1], nxt[0], nxt[1]))
+            cur_pt = nxt
+        mode = "L"
+        expect_coord = False
+        i += 2
+
+    if expect_coord or first_pt is None or cur_pt is None:
+        return None, "incomplete_outline_poly_path"
+    if explicit_close and math.hypot(first_pt[0] - cur_pt[0], first_pt[1] - cur_pt[1]) > 1e-6:
+        prims.append(_line_prim_mm(cur_pt[0], cur_pt[1], first_pt[0], first_pt[1]))
+    if not prims:
+        return None, "empty_or_degenerate_outline_poly"
+    return prims, None
+
+
+def _sample_exact_arc_prim_segments_mm(
+    prim: dict[str, Any],
+    prim_index: int,
+    *,
+    max_sag_mm: float = OUTLINE_ARC_MAX_SAG_MM,
+    max_segs: int = OUTLINE_ARC_MAX_SEGMENTS,
+) -> list[dict[str, Any]]:
+    """Sample an exact outline arc primitive into adaptive-sagitta chords tagged with `prim_index`."""
+    cx = float(prim["cx_mm"])
+    cy = float(prim["cy_mm"])
+    r = float(prim["radius_mm"])
+    a0 = float(prim["start_ang_rad"])
+    sw = float(prim["sweep_rad"])
+    steps, _, _ = _compute_arc_segs_and_sag_mm(r / MIL_TO_MM, sw, max_sag_mm=max_sag_mm, max_segs=max_segs)
+    if abs(sw) >= math.pi - 1e-6:
+        steps = max(4, steps)
+    elif abs(sw) >= math.pi * 0.5 - 1e-6:
+        steps = max(2, steps)
+    pts: list[tuple[float, float]] = [(float(prim["x1_mm"]), float(prim["y1_mm"]))]
+    for k in range(1, steps):
+        a = a0 + sw * (k / steps)
+        pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+    pts.append((float(prim["x2_mm"]), float(prim["y2_mm"])))
+    out: list[dict[str, Any]] = []
+    for k in range(len(pts) - 1):
+        p1, p2 = pts[k], pts[k + 1]
+        if math.hypot(p2[0] - p1[0], p2[1] - p1[1]) > 1e-9:
+            out.append(
+                {
+                    "x1_mm": p1[0],
+                    "y1_mm": p1[1],
+                    "x2_mm": p2[0],
+                    "y2_mm": p2[1],
+                    "kind": "arc",
+                    "prim_index": prim_index,
+                }
+            )
+    return out
+
+
+def _extract_layer11_outline(
+    active_recs: list[dict[str, Any]],
+    *,
+    warnings: list[str] | None = None,
+) -> dict[str, Any]:
+    """Unified strictly validated Layer 11 Board Outline extractor.
+
+    Single source of truth for exact analytic bbox (`raw_width_mm`, `raw_height_mm`),
+    exact analytic primitives (`outline_primitives`), adaptive-sagitta closure/clip segments
+    (`outline_segments` carrying `prim_index`), and `unverified_outline_primitives`.
+    """
+    outline_primitives: list[dict[str, Any]] = []
+    outline_segments: list[dict[str, Any]] = []
+    unverified_outline_primitives: list[dict[str, Any]] = []
+    outline_sources = 0
+
+    def _record_unverified(rec: dict[str, Any], tp: str, reason: str, msg: str) -> None:
+        unverified_outline_primitives.append(
+            {
+                "id": str(rec["id"]),
+                "type": tp,
+                "layer_id": 11,
+                "reason": reason,
+            }
+        )
+        if warnings is not None:
+            warnings.append(msg)
+
+    for rec in active_recs:
+        tp = str(rec.get("type") or "")
+        d = rec.get("data")
+        if not isinstance(d, dict):
+            continue
+        lid = _extract_layer_id(rec["id_val"], d)
+        if lid != 11:
+            continue
+        # Skip non-geometry metadata records (e.g., LAYER definition, text labels).
+        if tp not in ("POLY", "LINE", "ARC", "CARC"):
+            continue
+        safe_id = sanitize_untrusted_text(str(rec["id"]), max_len=48)
+        rec_prims: list[dict[str, Any]] = []
+
+        if tp == "POLY":
+            path = d.get("path")
+            force_close = bool(d.get("closed"))
+            if not isinstance(path, list) or not path:
+                _record_unverified(
+                    rec,
+                    tp,
+                    "malformed_outline_poly_path",
+                    f"Layer 11 板框多段线 {safe_id} path 缺失或非有效数组，已计入未核验板框图元",
+                )
+                continue
+            if isinstance(path[0], list):
+                poly_err: str | None = None
+                for sub in path:
+                    sub_prims, sub_err = _outline_prims_from_single_path_mil(sub, force_close_poly=force_close)
+                    if sub_prims is None:
+                        poly_err = sub_err or "malformed_outline_poly_subpath"
+                        break
+                    rec_prims.extend(sub_prims)
+                if poly_err is not None or not rec_prims:
+                    _record_unverified(
+                        rec,
+                        tp,
+                        poly_err or "empty_or_degenerate_outline_poly",
+                        f"Layer 11 板框多段线 {safe_id} 存在非法/不支持子路径（{poly_err or 'empty'}），已计入未核验板框图元",
+                    )
+                    continue
+            else:
+                sub_prims, poly_err = _outline_prims_from_single_path_mil(path, force_close_poly=force_close)
+                if sub_prims is None:
+                    _record_unverified(
+                        rec,
+                        tp,
+                        poly_err or "malformed_outline_poly_path",
+                        f"Layer 11 板框多段线 {safe_id} 存在非法/不支持图元（{poly_err or 'invalid'}），已计入未核验板框图元",
+                    )
+                    continue
+                rec_prims.extend(sub_prims)
+        elif tp == "LINE":
+            coords = [_parse_strict_finite_num(d.get(k)) for k in ("startX", "startY", "endX", "endY")]
+            if any(v is None for v in coords):
+                _record_unverified(
+                    rec,
+                    tp,
+                    "invalid_or_missing_outline_line_endpoints",
+                    f"Layer 11 板框直线 {safe_id} 端点缺失或非有限数值，已计入未核验板框图元",
+                )
+                continue
+            sx, sy, ex, ey = coords  # type: ignore[misc]
+            assert sx is not None and sy is not None and ex is not None and ey is not None
+            if math.hypot(ex - sx, ey - sy) > 1e-6:
+                rec_prims.append(_line_prim_mm(sx, sy, ex, ey))
+        elif tp in ("ARC", "CARC"):
+            coords = [_parse_strict_finite_num(d.get(k)) for k in ("startX", "startY", "endX", "endY")]
+            if any(v is None for v in coords):
+                _record_unverified(
+                    rec,
+                    tp,
+                    "invalid_or_missing_outline_arc_endpoints",
+                    f"Layer 11 板框圆弧 {safe_id} 端点缺失或非有限数值，已计入未核验板框图元（禁止降级为直线）",
+                )
+                continue
+            ang = _parse_strict_finite_num(d.get("angle")) if "angle" in d else None
+            if ang is None:
+                _record_unverified(
+                    rec,
+                    tp,
+                    "invalid_or_missing_outline_arc_angle",
+                    f"Layer 11 板框圆弧 {safe_id} 角度缺失或非有限数值，已计入未核验板框图元（禁止降级为直线）",
+                )
+                continue
+            sx, sy, ex, ey = coords  # type: ignore[misc]
+            assert sx is not None and sy is not None and ex is not None and ey is not None
+            arc_prim, arc_err = _arc_prim_from_endpoints_mil(sx, sy, ex, ey, ang)
+            if arc_prim is None:
+                _record_unverified(
+                    rec,
+                    tp,
+                    arc_err or "invalid_outline_arc",
+                    f"Layer 11 板框圆弧 {safe_id} 参数非法/退化（{arc_err or 'invalid'}），已计入未核验板框图元（禁止降级为直线）",
+                )
+                continue
+            rec_prims.append(arc_prim)
+
+        if not rec_prims:
+            continue
+        outline_sources += 1
+        for prim in rec_prims:
+            prim_index = len(outline_primitives)
+            outline_primitives.append(prim)
+            if prim["kind"] == "arc":
+                outline_segments.extend(_sample_exact_arc_prim_segments_mm(prim, prim_index))
+            else:
+                if math.hypot(prim["x2_mm"] - prim["x1_mm"], prim["y2_mm"] - prim["y1_mm"]) > 1e-9:
+                    outline_segments.append(
+                        {
+                            "x1_mm": prim["x1_mm"],
+                            "y1_mm": prim["y1_mm"],
+                            "x2_mm": prim["x2_mm"],
+                            "y2_mm": prim["y2_mm"],
+                            "kind": "line",
+                            "prim_index": prim_index,
+                        }
+                    )
+
+    if not outline_primitives:
+        return {
+            "raw_width_mm": None,
+            "raw_height_mm": None,
+            "outline_source": "missing_outline_layer11",
+            "outline_segments": outline_segments,
+            "outline_primitives": outline_primitives,
+            "unverified_outline_primitives": unverified_outline_primitives,
+        }
+
+    bbs = [_outline_prim_bbox_mm(p) for p in outline_primitives]
+    min_x = min(b[0] for b in bbs)
+    min_y = min(b[1] for b in bbs)
+    max_x = max(b[2] for b in bbs)
+    max_y = max(b[3] for b in bbs)
+    return {
+        "raw_width_mm": max_x - min_x,
+        "raw_height_mm": max_y - min_y,
+        "outline_source": f"layer11_bbox ({outline_sources} primitives, mil->mm)",
+        "outline_segments": outline_segments,
+        "outline_primitives": outline_primitives,
+        "unverified_outline_primitives": unverified_outline_primitives,
+    }
 
 
 def _extract_outline_segments_mm(
@@ -697,58 +1181,8 @@ def _extract_outline_segments_mm(
     *,
     warnings: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Extract Board Outline Layer (Layer 11) primitives as mm segments."""
-    out: list[dict[str, Any]] = []
-    for rec in active_recs:
-        tp = rec["type"]
-        d = rec["data"]
-        if not isinstance(d, dict):
-            continue
-        lid = _extract_layer_id(rec["id_val"], d)
-        if lid != 11:
-            continue
-        raw_segs: list[tuple[float, float, float, float, str]] = []
-        if tp == "POLY":
-            path = d.get("path")
-            force_close = bool(d.get("closed"))
-            if isinstance(path, list) and path:
-                if isinstance(path[0], list):
-                    for sub in path:
-                        if isinstance(sub, list):
-                            raw_segs.extend(_segments_from_single_path(sub, force_close_poly=force_close))
-                else:
-                    raw_segs.extend(_segments_from_single_path(path, force_close_poly=force_close))
-        elif tp == "LINE":
-            coords = [_parse_strict_finite_num(d.get(k)) for k in ("startX", "startY", "endX", "endY")]
-            if all(v is not None for v in coords):
-                sx, sy, ex, ey = coords  # type: ignore[misc]
-                raw_segs.append((sx, sy, ex, ey, "line"))
-            elif warnings is not None:
-                warnings.append(f"Layer 11 板框直线 {sanitize_untrusted_text(str(rec['id']), max_len=48)} 端点缺失或非有限数值，已跳过")
-        elif tp in ("ARC", "CARC"):
-            coords = [_parse_strict_finite_num(d.get(k)) for k in ("startX", "startY", "endX", "endY")]
-            ang = _parse_strict_finite_num(d.get("angle")) if "angle" in d else None
-            if all(v is not None for v in coords) and ang is not None and abs(ang) >= 1e-6:
-                sx, sy, ex, ey = coords  # type: ignore[misc]
-                arc_pts = _sample_arc_points(sx, sy, ex, ey, ang)
-                for k in range(len(arc_pts) - 1):
-                    raw_segs.append((arc_pts[k][0], arc_pts[k][1], arc_pts[k + 1][0], arc_pts[k + 1][1], "arc"))
-            elif warnings is not None:
-                warnings.append(
-                    f"Layer 11 板框圆弧 {sanitize_untrusted_text(str(rec['id']), max_len=48)} 端点或角度缺失/非法/为零，已跳过（禁止降级为直线）"
-                )
-        for x1, y1, x2, y2, kind in raw_segs:
-            if math.hypot(x2 - x1, y2 - y1) > 1e-6:
-                out.append(
-                    {
-                        "x1_mm": round(x1 * MIL_TO_MM, 5),
-                        "y1_mm": round(y1 * MIL_TO_MM, 5),
-                        "x2_mm": round(x2 * MIL_TO_MM, 5),
-                        "y2_mm": round(y2 * MIL_TO_MM, 5),
-                        "kind": kind,
-                    }
-                )
-    return out
+    """Extract Board Outline Layer (Layer 11) primitives as adaptive mm segments."""
+    return _extract_layer11_outline(active_recs, warnings=warnings)["outline_segments"]
 
 
 def _polygon_from_single_path_mil_ex(path: list[Any]) -> tuple[list[tuple[float, float]] | None, str | None]:
@@ -1483,12 +1917,24 @@ def _extract_poured_fill_geometry_mm(
             has_bad_subpath = True
             bad_reason = bad_reason or "malformed_pour_subpath"
             continue
-        if pf.get("fill") is False:
+        raw_fill = pf.get("fill")
+        if not isinstance(raw_fill, bool):
+            has_bad_subpath = True
+            bad_reason = bad_reason or "invalid_pour_fill_flag"
+            continue
+        sw_val = 0.0
+        if "strokeWidth" in pf and pf["strokeWidth"] is not None:
+            raw_sw = pf.get("strokeWidth")
+            if not _is_finite_num(raw_sw) or float(raw_sw) < 0.0:
+                has_bad_subpath = True
+                bad_reason = bad_reason or "invalid_pour_stroke_width"
+                continue
+            sw_val = float(raw_sw)
+        if raw_fill is False:
             # Per easyeda-viewer `pcb.ts` L1607-1623, `fill: false, strokeWidth > 0` entries in a live
             # `POURED` record are thermal relief spokes / border-wrap copper (strokeWidth is 0.1x mil).
-            raw_sw = pf.get("strokeWidth")
-            if _is_finite_num(raw_sw) and float(raw_sw) > 0.0 and not non_solid:
-                sw_mm = float(raw_sw) * 10.0 * MIL_TO_MM
+            if sw_val > 0.0 and not non_solid:
+                sw_mm = sw_val * 10.0 * MIL_TO_MM
                 raw_spath = pf.get("path")
                 if not isinstance(raw_spath, list) or not raw_spath:
                     has_bad_subpath = True
@@ -1523,11 +1969,11 @@ def _extract_poured_fill_geometry_mm(
                             }
                         )
             continue
-        raw_fill_sw = pf.get("strokeWidth")
-        if _is_finite_num(raw_fill_sw) and float(raw_fill_sw) > 0.0 and not non_solid:
+        if sw_val > 0.0 and not non_solid:
             # Explicit strokeWidth > 0 on a filled region widens copper in `pcb.ts:1613-1622`.
             has_bad_subpath = True
             bad_reason = bad_reason or "ambiguous_pour_fill_stroke_width"
+            continue
         raw_path = pf.get("path")
         if not isinstance(raw_path, list) or not raw_path:
             has_bad_subpath = True
@@ -1912,47 +2358,9 @@ def _transform_pad_geometry(
 
 
 def _extract_outline_bbox_mm(active_recs: list[dict[str, Any]]) -> tuple[float | None, float | None, str]:
-    """Compute board outline width & height in mm from layer 11 primitives."""
-    pts: list[tuple[float, float]] = []
-    outline_sources = 0
-    for rec in active_recs:
-        tp = rec["type"]
-        d = rec["data"]
-        if not isinstance(d, dict):
-            continue
-        lid = _extract_layer_id(rec["id_val"], d)
-        if lid != 11:
-            continue
-        if tp == "POLY":
-            path = d.get("path")
-            if isinstance(path, list) and path:
-                if isinstance(path[0], list):
-                    for sub in path:
-                        pts.extend(_points_from_single_path(sub))
-                else:
-                    pts.extend(_points_from_single_path(path))
-                outline_sources += 1
-        elif tp == "LINE":
-            coords = [_parse_strict_finite_num(d.get(k)) for k in ("startX", "startY", "endX", "endY")]
-            if all(v is not None for v in coords):
-                sx, sy, ex, ey = coords  # type: ignore[misc]
-                pts.append((sx, sy))
-                pts.append((ex, ey))
-                outline_sources += 1
-        elif tp in ("ARC", "CARC"):
-            coords = [_parse_strict_finite_num(d.get(k)) for k in ("startX", "startY", "endX", "endY")]
-            ang = _parse_strict_finite_num(d.get("angle")) if "angle" in d else None
-            if all(v is not None for v in coords) and ang is not None and abs(ang) >= 1e-6:
-                sx, sy, ex, ey = coords  # type: ignore[misc]
-                pts.extend(_sample_arc_points(sx, sy, ex, ey, ang))
-                outline_sources += 1
-    if not pts:
-        return None, None, "missing_outline_layer11"
-    xs = [p[0] for p in pts]
-    ys = [p[1] for p in pts]
-    raw_width_mm = (max(xs) - min(xs)) * MIL_TO_MM
-    raw_height_mm = (max(ys) - min(ys)) * MIL_TO_MM
-    return raw_width_mm, raw_height_mm, f"layer11_bbox ({outline_sources} primitives, mil->mm)"
+    """Compute exact analytic board outline width & height in mm from layer 11 primitives."""
+    res = _extract_layer11_outline(active_recs)
+    return res["raw_width_mm"], res["raw_height_mm"], res["outline_source"]
 
 
 def _calibrate_thickness_mm(active_recs: list[dict[str, Any]]) -> tuple[float | None, str]:
@@ -2647,11 +3055,16 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
                     f"CANVAS.unit 值 '{sanitize_untrusted_text(canvas_unit, max_len=32)}' 不符合小写规范（合法值：mil / mm / inch），已标记待确认"
                 )
 
-    # 2. Board outline dimensions & raw outline segments (mm) for DFM engine.
-    raw_width_mm, raw_height_mm, outline_source = _extract_outline_bbox_mm(active_recs)
+    # 2. Board outline dimensions, exact primitives, adaptive segments & unverified ledger (Layer 11).
+    outline_extracted = _extract_layer11_outline(active_recs, warnings=warnings)
+    raw_width_mm = outline_extracted["raw_width_mm"]
+    raw_height_mm = outline_extracted["raw_height_mm"]
+    outline_source = outline_extracted["outline_source"]
     width_mm = round(raw_width_mm, 3) if raw_width_mm is not None else None
     height_mm = round(raw_height_mm, 3) if raw_height_mm is not None else None
-    outline_segments = _extract_outline_segments_mm(active_recs, warnings=warnings)
+    outline_segments = outline_extracted["outline_segments"]
+    outline_primitives = outline_extracted["outline_primitives"]
+    unverified_outline_primitives = outline_extracted["unverified_outline_primitives"]
     if raw_width_mm is None or raw_height_mm is None:
         warnings.append("未能从 Board Outline Layer (Layer 11) 提取闭合板框尺寸")
 
@@ -3274,6 +3687,8 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
         "netlist": net_to_pins,
         "pcb_geometry": {
             "outline_segments": outline_segments,
+            "outline_primitives": outline_primitives,
+            "unverified_outline_primitives": unverified_outline_primitives,
             "pad_geometries": pad_geometries,
             "pad_net_pins": pad_net_pins,
             "via_geometries": via_geometries,

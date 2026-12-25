@@ -23,6 +23,8 @@ from .parser import (
     POUR_ARC_MAX_SAG_MM,
     THROUGH_VIA_TYPES,
     _analyze_region_topology,
+    _angle_in_arc,
+    _arc_exact_bbox_mm,
     _is_finite_num,
     _parse_optional_layer_id,
     _segments_intersect_2d,
@@ -534,15 +536,223 @@ def _segment_intersects_or_near_aabb(
     return any(_segments_intersect(x1, y1, x2, y2, bx1, by1, bx2, by2) for bx1, by1, bx2, by2 in edges)
 
 
+def _normalize_outline_prim(prim: dict[str, Any] | tuple[Any, ...]) -> tuple[Any, ...] | None:
+    """Normalize an outline primitive dict/tuple into a compact tuple for fast exact queries."""
+    if isinstance(prim, tuple):
+        if len(prim) == 5 and prim[0] == "line":
+            return prim
+        if len(prim) == 6 and prim[0] == "arc":
+            return prim
+        return None
+    if not isinstance(prim, dict):
+        return None
+    kind = str(prim.get("kind") or "line")
+    if not all(_is_finite_num(prim.get(k)) for k in ("x1_mm", "y1_mm", "x2_mm", "y2_mm")):
+        return None
+    x1 = float(prim["x1_mm"])
+    y1 = float(prim["y1_mm"])
+    x2 = float(prim["x2_mm"])
+    y2 = float(prim["y2_mm"])
+    if kind == "arc":
+        if not all(_is_finite_num(prim.get(k)) for k in ("cx_mm", "cy_mm", "radius_mm", "start_ang_rad", "sweep_rad")):
+            return None
+        r = float(prim["radius_mm"])
+        if r <= 0.0:
+            return None
+        spec = (
+            float(prim["cx_mm"]),
+            float(prim["cy_mm"]),
+            r,
+            float(prim["start_ang_rad"]),
+            float(prim["sweep_rad"]),
+        )
+        return ("arc", x1, y1, x2, y2, spec)
+    return ("line", x1, y1, x2, y2)
+
+
+def _norm_prim_bbox(prim: tuple[Any, ...]) -> tuple[float, float, float, float]:
+    if prim[0] == "arc":
+        _, x1, y1, x2, y2, spec = prim
+        return _arc_exact_bbox_mm(spec[0], spec[1], spec[2], spec[3], spec[4], x1, y1, x2, y2)
+    _, x1, y1, x2, y2 = prim
+    return (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
+
+
+def _norm_prim_check_pts(prim: tuple[Any, ...]) -> list[tuple[float, float]]:
+    if prim[0] == "arc":
+        _, x1, y1, x2, y2, (cx, cy, r, a0, sw) = prim
+        am = a0 + sw * 0.5
+        pts: list[tuple[float, float]] = [
+            (x1, y1),
+            (x2, y2),
+            (cx + r * math.cos(am), cy + r * math.sin(am)),
+        ]
+        for crit, px, py in (
+            (0.0, cx + r, cy),
+            (math.pi * 0.5, cx, cy + r),
+            (math.pi, cx - r, cy),
+            (-math.pi * 0.5, cx, cy - r),
+        ):
+            if _angle_in_arc(crit, a0, sw):
+                pts.append((px, py))
+        return pts
+    _, x1, y1, x2, y2 = prim
+    return [(x1, y1), (x2, y2), (0.5 * (x1 + x2), 0.5 * (y1 + y2))]
+
+
+def _split_arc_y_monotone(
+    x1: float, y1: float, x2: float, y2: float, spec: tuple[float, float, float, float, float]
+) -> list[tuple[Any, ...]]:
+    """Split an exact arc at θ ≡ ±π/2 (mod 2π) into y-monotone sub-arcs with exact endpoints."""
+    cx, cy, r, a0, sw = spec
+    if abs(sw) <= 1e-12 or r <= 1e-12:
+        return []
+    two_pi = 2.0 * math.pi
+    splits: list[tuple[float, float, float]] = []  # (u, px, py)
+    for crit, ex, ey in ((math.pi * 0.5, cx, cy + r), (-math.pi * 0.5, cx, cy - r)):
+        if sw > 0.0:
+            delta = (crit - a0) % two_pi
+            if 1e-12 < delta < sw - 1e-12:
+                splits.append((delta / sw, ex, ey))
+        else:
+            delta = (a0 - crit) % two_pi
+            if 1e-12 < delta < (-sw) - 1e-12:
+                splits.append((delta / (-sw), ex, ey))
+    splits.sort(key=lambda item: item[0])
+    knots: list[tuple[float, float, float]] = [(0.0, x1, y1)]
+    for u, ex, ey in splits:
+        if u - knots[-1][0] > 1e-12 and 1.0 - u > 1e-12:
+            knots.append((u, ex, ey))
+    knots.append((1.0, x2, y2))
+
+    out: list[tuple[Any, ...]] = []
+    for k in range(len(knots) - 1):
+        ua, xa, ya = knots[k]
+        ub, xb, yb = knots[k + 1]
+        if ya == yb:
+            continue
+        am = a0 + 0.5 * (ua + ub) * sw
+        sign_x = 1.0 if math.cos(am) >= 0.0 else -1.0
+        out.append(("arc", xa, ya, xb, yb, cx, cy, r, sign_x))
+    return out
+
+
+def _compile_y_mono_prims(prims: list[tuple[Any, ...]]) -> list[tuple[Any, ...]]:
+    y_mono: list[tuple[Any, ...]] = []
+    for prim in prims:
+        if prim[0] == "arc":
+            y_mono.extend(_split_arc_y_monotone(prim[1], prim[2], prim[3], prim[4], prim[5]))
+        else:
+            _, x1, y1, x2, y2 = prim
+            if y1 != y2:
+                y_mono.append(prim)
+    return y_mono
+
+
+def _point_in_y_mono_even_odd(px: float, py: float, y_mono: list[tuple[Any, ...]]) -> bool:
+    """Exact even-odd horizontal ray-cast (y=py, x>px) over y-monotone lines and circular sub-arcs."""
+    inside = False
+    for item in y_mono:
+        if item[0] == "arc":
+            _, _xa, ya, _xb, yb, cx, cy, r, sign_x = item
+            if (ya > py) != (yb > py):
+                dy = py - cy
+                rem = r * r - dy * dy
+                x_int = cx + sign_x * math.sqrt(rem if rem > 0.0 else 0.0)
+                if px < x_int:
+                    inside = not inside
+        else:
+            _, x1, y1, x2, y2 = item
+            if (y1 > py) != (y2 > py):
+                x_int = x1 + (py - y1) * (x2 - x1) / (y2 - y1)
+                if px < x_int:
+                    inside = not inside
+    return inside
+
+
+def _point_to_outline_prim_dist(px: float, py: float, prim: tuple[Any, ...]) -> float:
+    if prim[0] == "arc":
+        return _point_to_arc_dist(px, py, prim[5])
+    return _point_to_segment_dist(px, py, prim[1], prim[2], prim[3], prim[4])
+
+
+def _segment_to_outline_prim_dist(
+    ax: float, ay: float, bx: float, by: float, prim: tuple[Any, ...]
+) -> float:
+    if prim[0] == "arc":
+        return _segment_to_arc_dist(ax, ay, bx, by, prim[5])
+    return _segment_to_segment_dist(ax, ay, bx, by, prim[1], prim[2], prim[3], prim[4])
+
+
+def _arc_to_outline_prim_dist(
+    arc_spec: tuple[float, float, float, float, float], prim: tuple[Any, ...]
+) -> float:
+    if prim[0] == "arc":
+        return _arc_to_arc_dist(arc_spec, prim[5])
+    return _segment_to_arc_dist(prim[1], prim[2], prim[3], prim[4], arc_spec)
+
+
+def _pad_to_outline_prim_dist(pad: dict[str, Any], prim: tuple[Any, ...]) -> float:
+    if prim[0] != "arc":
+        return _pad_to_segment_dist(pad, prim[1], prim[2], prim[3], prim[4])
+    _, x1, y1, x2, y2, spec = prim
+    kind = _pad_shape_kind(pad)
+    if kind == "circle":
+        cx, cy = float(pad["cx_mm"]), float(pad["cy_mm"])
+        r = float(pad["radius_mm"])
+        return max(0.0, _point_to_arc_dist(cx, cy, spec) - r)
+    if kind == "oval":
+        ax, ay, bx, by, r = _pad_stadium_segment(pad)
+        return max(0.0, _segment_to_arc_dist(ax, ay, bx, by, spec) - r)
+    if kind == "ellipse":
+        return _arc_to_ellipse_dist_refined(spec, pad)
+    cx_a, cy_a, r_a, a0_a, sw_a = spec
+    mid_ang = a0_a + sw_a * 0.5
+    mid_x = cx_a + r_a * math.cos(mid_ang)
+    mid_y = cy_a + r_a * math.sin(mid_ang)
+    if _point_in_pad(x1, y1, pad) or _point_in_pad(x2, y2, pad) or _point_in_pad(mid_x, mid_y, pad):
+        return 0.0
+    corners = _pad_corners_mm(pad)
+    n = len(corners)
+    return min(
+        (_segment_to_arc_dist(corners[i][0], corners[i][1], corners[(i + 1) % n][0], corners[(i + 1) % n][1], spec) for i in range(n)),
+        default=0.0,
+    )
+
+
+def _normalize_unverified_outline(
+    unverified_outline_primitives: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    for u in unverified_outline_primitives or []:
+        if not isinstance(u, dict):
+            continue
+        entries.append(
+            {
+                "kind": "outline_primitive",
+                "id": str(u.get("id") or "?"),
+                "primitive_type": str(u.get("type") or u.get("primitive_type") or "UNKNOWN"),
+                "layer_id": int(u.get("layer_id") or 11),
+                "reason": str(u.get("reason") or "invalid_outline_primitive"),
+            }
+        )
+    return entries
+
+
 def _analyze_outline_graph(
-    outline_segments: list[dict[str, Any]], snap_tol_mm: float = OUTLINE_SNAP_TOL_MM
+    outline_segments: list[dict[str, Any]],
+    snap_tol_mm: float = OUTLINE_SNAP_TOL_MM,
+    outline_primitives: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Cluster outline endpoints with `snap_tol_mm` tolerance and evaluate closure, simplicity & area."""
-    valid = [
-        (float(s["x1_mm"]), float(s["y1_mm"]), float(s["x2_mm"]), float(s["y2_mm"]))
-        for s in outline_segments
-        if math.hypot(float(s["x2_mm"]) - float(s["x1_mm"]), float(s["y2_mm"]) - float(s["y1_mm"])) > 1e-6
-    ]
+    valid: list[tuple[float, float, float, float]] = []
+    seg_prim_indices: list[int | None] = []
+    for s in outline_segments:
+        x1, y1, x2, y2 = float(s["x1_mm"]), float(s["y1_mm"]), float(s["x2_mm"]), float(s["y2_mm"])
+        if math.hypot(x2 - x1, y2 - y1) > 1e-6:
+            valid.append((x1, y1, x2, y2))
+            pidx = s.get("prim_index")
+            seg_prim_indices.append(pidx if isinstance(pidx, int) and not isinstance(pidx, bool) else None)
     if not valid:
         return {
             "segment_count": 0,
@@ -551,6 +761,8 @@ def _analyze_outline_graph(
             "open_endpoints": [],
             "closed_segments": [],
             "all_segments": [],
+            "closed_primitives": [],
+            "all_primitives": [],
             "duplicate_edge_count": 0,
             "non_simple_vertices": [],
             "self_intersection_count": 0,
@@ -590,6 +802,7 @@ def _analyze_outline_graph(
     degree = [0] * n_verts
     comp_uf = _UnionFind(n_verts)
     vert_edges: dict[int, list[tuple[float, float, float, float]]] = {}
+    vert_prim_indices: dict[int, list[int | None]] = {}
     adj: dict[int, list[tuple[int, int]]] = {}
     edge_records: list[tuple[int, int, tuple[float, float, float, float]]] = []
     seen_pairs: set[tuple[int, int]] = set()
@@ -611,6 +824,7 @@ def _analyze_outline_graph(
         degree[v] += 1
         comp_uf.union(u, v)
         vert_edges.setdefault(u, []).append((x1, y1, x2, y2))
+        vert_prim_indices.setdefault(u, []).append(seg_prim_indices[seg_idx])
         adj.setdefault(u, []).append((v, e_idx))
         adj.setdefault(v, []).append((u, e_idx))
 
@@ -671,11 +885,15 @@ def _analyze_outline_graph(
     closed_loop_count = 0
     degenerate_loop_count = 0
     closed_segments: list[tuple[float, float, float, float]] = []
+    closed_prim_indices: set[int] = set()
     for vs in comps.values():
         if all(degree[v] >= 2 and degree[v] % 2 == 0 for v in vs):
             closed_loop_count += 1
             for v in vs:
                 closed_segments.extend(vert_edges.get(v, ()))
+                for pidx in vert_prim_indices.get(v, ()):
+                    if pidx is not None:
+                        closed_prim_indices.add(pidx)
             if all(degree[v] == 2 for v in vs) and len(vs) >= 3:
                 start = vs[0]
                 ordered: list[tuple[float, float]] = [cluster_centers[start]]
@@ -714,6 +932,23 @@ def _analyze_outline_graph(
             elif all(degree[v] == 2 for v in vs):
                 degenerate_loop_count += 1
 
+    norm_prims: list[tuple[Any, ...] | None] = []
+    use_exact_prims = False
+    if isinstance(outline_primitives, list) and outline_primitives:
+        norm_prims = [_normalize_outline_prim(p) for p in outline_primitives]
+        use_exact_prims = (
+            all(p is not None for p in norm_prims)
+            and all(pidx is not None and 0 <= pidx < len(norm_prims) for pidx in seg_prim_indices)
+        )
+    if use_exact_prims:
+        all_primitives: list[tuple[Any, ...]] = [p for p in norm_prims if p is not None]
+        closed_primitives: list[tuple[Any, ...]] = [
+            norm_prims[i] for i in sorted(closed_prim_indices) if 0 <= i < len(norm_prims) and norm_prims[i] is not None
+        ]  # type: ignore[misc]
+    else:
+        all_primitives = [("line", x1, y1, x2, y2) for x1, y1, x2, y2 in valid]
+        closed_primitives = [("line", x1, y1, x2, y2) for x1, y1, x2, y2 in closed_segments]
+
     is_closed = (
         len(open_endpoints) == 0
         and closed_loop_count >= 1
@@ -729,6 +964,8 @@ def _analyze_outline_graph(
         "open_endpoints": open_endpoints,
         "closed_segments": closed_segments,
         "all_segments": valid,
+        "closed_primitives": closed_primitives,
+        "all_primitives": all_primitives,
         "duplicate_edge_count": duplicate_edge_count,
         "non_simple_vertices": non_simple_vertices,
         "self_intersection_count": self_intersection_count,
@@ -736,8 +973,12 @@ def _analyze_outline_graph(
     }
 
 
-def _check_dfm_02_outline(outline_info: dict[str, Any]) -> dict[str, Any]:
+def _check_dfm_02_outline(
+    outline_info: dict[str, Any],
+    unverified_outline_primitives: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     findings: list[dict[str, Any]] = []
+    unv_entries = _normalize_unverified_outline(unverified_outline_primitives)
     if outline_info["segment_count"] == 0:
         findings.append(
             {
@@ -816,6 +1057,29 @@ def _check_dfm_02_outline(outline_info: dict[str, Any]) -> dict[str, Any]:
         )
         status = "WARN"
     else:
+        status = "PASS"
+
+    if unv_entries:
+        ids_str = ", ".join(u["id"] for u in unv_entries[:8])
+        findings.append(
+            {
+                "code": "OUTLINE_UNVERIFIED_PRIMITIVES",
+                "severity": "warn",
+                "message": (
+                    f"Layer 11 存在 {len(unv_entries)} 条损坏或无法验证的板框/内槽图元（{ids_str}），"
+                    "即使剩余合法边可闭合，仍可能缺失内槽或板框缺口，请修复并执行嘉立创 EDA 原生 DRC 复核"
+                ),
+                "evidence": {
+                    "unverified_outline_count": len(unv_entries),
+                    "primitives": unv_entries[:20],
+                    "requires_native_drc": True,
+                },
+            }
+        )
+        if status == "PASS":
+            status = "WARN"
+
+    if status == "PASS":
         findings.append(
             {
                 "code": "OUTLINE_CLOSED_OK",
@@ -824,13 +1088,13 @@ def _check_dfm_02_outline(outline_info: dict[str, Any]) -> dict[str, Any]:
                 "evidence": {"loop_count": 1, "segment_count": outline_info["segment_count"]},
             }
         )
-        status = "PASS"
 
     return {
         "rule_id": "DFM-02",
         "code": "OUTLINE_INTEGRITY",
         "title": "板框闭合性与轮廓完整性",
         "status": status,
+        "unverified_outline_count": len(unv_entries),
         "findings": findings,
     }
 
@@ -1207,12 +1471,24 @@ def _segment_intersection_point(
     return (ax1 + t * dx, ay1 + t * dy)
 
 
-def _compile_closed_outline_index(closed_segs: list[tuple[float, float, float, float]]) -> dict[str, Any]:
-    """Build Y-band spatial index and grouped connected loops for closed outline segments."""
-    if not closed_segs:
+def _compile_closed_outline_index(
+    closed_segs: list[tuple[float, float, float, float]],
+    closed_prims: list[tuple[Any, ...]] | None = None,
+) -> dict[str, Any]:
+    """Build Y-band spatial index, exact y-monotone arcs/lines, and grouped loops for closed outline."""
+    if not closed_segs and not closed_prims:
         return {
             "segs": [],
             "seg_bbs": [],
+            "prims": [],
+            "prim_bbs": [],
+            "prim_y_bands": None,
+            "prim_band_min_y": 0.0,
+            "prim_band_inv_h": 0.0,
+            "y_mono": [],
+            "y_mono_bands": None,
+            "y_mono_min_y": 0.0,
+            "y_mono_inv_h": 0.0,
             "bbox": (0.0, 0.0, 0.0, 0.0),
             "y_bands": None,
             "band_min_y": 0.0,
@@ -1220,11 +1496,19 @@ def _compile_closed_outline_index(closed_segs: list[tuple[float, float, float, f
             "loops": [],
             "check_pts": [],
         }
+    prims: list[tuple[Any, ...]] = (
+        list(closed_prims)
+        if closed_prims
+        else [("line", s[0], s[1], s[2], s[3]) for s in closed_segs]
+    )
+    prim_bbs = [_norm_prim_bbox(p) for p in prims]
     seg_bbs = [(min(s[0], s[2]), min(s[1], s[3]), max(s[0], s[2]), max(s[1], s[3])) for s in closed_segs]
-    min_x = min(b[0] for b in seg_bbs)
-    min_y = min(b[1] for b in seg_bbs)
-    max_x = max(b[2] for b in seg_bbs)
-    max_y = max(b[3] for b in seg_bbs)
+    all_bbs = prim_bbs if prim_bbs else seg_bbs
+    min_x = min(b[0] for b in all_bbs)
+    min_y = min(b[1] for b in all_bbs)
+    max_x = max(b[2] for b in all_bbs)
+    max_y = max(b[3] for b in all_bbs)
+
     n = len(closed_segs)
     y_bands: list[list[tuple[float, float, float, float]]] | None = None
     band_min_y = min_y
@@ -1240,7 +1524,37 @@ def _compile_closed_outline_index(closed_segs: list[tuple[float, float, float, f
             for bi in range(b0, b1 + 1):
                 y_bands[bi].append(seg)
 
-    # Group closed outline segments into connected loops via endpoint snapping.
+    prim_y_bands: list[list[int]] | None = None
+    prim_band_min_y = min_y
+    prim_band_inv_h = 0.0
+    if len(prims) > 32 and max_y > min_y:
+        nb_p = min(64, max(8, len(prims) // 16))
+        prim_band_inv_h = nb_p / (max_y - min_y)
+        prim_y_bands = [[] for _ in range(nb_p)]
+        for pi, bb in enumerate(prim_bbs):
+            b0 = max(0, min(nb_p - 1, int((bb[1] - min_y) * prim_band_inv_h)))
+            b1 = max(0, min(nb_p - 1, int((bb[3] - min_y) * prim_band_inv_h)))
+            for bi in range(b0, b1 + 1):
+                prim_y_bands[bi].append(pi)
+
+    y_mono = _compile_y_mono_prims(prims)
+    y_mono_bands: list[list[tuple[Any, ...]]] | None = None
+    y_mono_min_y = min_y
+    y_mono_inv_h = 0.0
+    if len(y_mono) > 32 and max_y > min_y:
+        nb_m = min(64, max(8, len(y_mono) // 16))
+        y_mono_inv_h = nb_m / (max_y - min_y)
+        y_mono_bands = [[] for _ in range(nb_m)]
+        for item in y_mono:
+            ya, yb = item[2], item[4]
+            lo_y = ya if ya <= yb else yb
+            hi_y = yb if ya <= yb else ya
+            b0 = max(0, min(nb_m - 1, int((lo_y - min_y) * y_mono_inv_h)))
+            b1 = max(0, min(nb_m - 1, int((hi_y - min_y) * y_mono_inv_h)))
+            for bi in range(b0, b1 + 1):
+                y_mono_bands[bi].append(item)
+
+    # Group closed outline segments and exact primitives into connected loops via endpoint snapping.
     snap = max(OUTLINE_SNAP_TOL_MM, 1e-4)
     inv_s = 1.0 / snap
     v_grid: dict[tuple[int, int], list[int]] = {}
@@ -1261,38 +1575,68 @@ def _compile_closed_outline_index(closed_segs: list[tuple[float, float, float, f
         return vid
 
     seg_vids = [(_vid(s[0], s[1]), _vid(s[2], s[3])) for s in closed_segs]
+    prim_vids = [(_vid(p[1], p[2]), _vid(p[3], p[4])) for p in prims]
     uf = _UnionFind(len(v_pts))
     for u, v in seg_vids:
         uf.union(u, v)
-    loops_map: dict[int, list[int]] = {}
+    for u, v in prim_vids:
+        uf.union(u, v)
+    loops_seg_map: dict[int, list[int]] = {}
     for s_idx, (u, _v) in enumerate(seg_vids):
-        loops_map.setdefault(uf.find(u), []).append(s_idx)
+        loops_seg_map.setdefault(uf.find(u), []).append(s_idx)
+    loops_prim_map: dict[int, list[int]] = {}
+    for p_idx, (u, _v) in enumerate(prim_vids):
+        loops_prim_map.setdefault(uf.find(u), []).append(p_idx)
 
+    loop_roots = sorted(set(loops_seg_map.keys()) | set(loops_prim_map.keys()))
     loops: list[dict[str, Any]] = []
     check_pts: list[tuple[float, float]] = []
     seen_pts: set[tuple[int, int]] = set()
-    for idxs in loops_map.values():
-        l_segs = [closed_segs[i] for i in idxs]
-        l_bbs = [seg_bbs[i] for i in idxs]
+    for root in loop_roots:
+        s_idxs = loops_seg_map.get(root, [])
+        p_idxs = loops_prim_map.get(root, [])
+        l_segs = [closed_segs[i] for i in s_idxs]
+        l_seg_bbs = [seg_bbs[i] for i in s_idxs]
+        l_prims = [prims[i] for i in p_idxs]
+        l_prim_bbs = [prim_bbs[i] for i in p_idxs]
+        lb_src = l_prim_bbs if l_prim_bbs else l_seg_bbs
         l_bb = (
-            min(b[0] for b in l_bbs),
-            min(b[1] for b in l_bbs),
-            max(b[2] for b in l_bbs),
-            max(b[3] for b in l_bbs),
+            min(b[0] for b in lb_src),
+            min(b[1] for b in lb_src),
+            max(b[2] for b in lb_src),
+            max(b[3] for b in lb_src),
         )
         l_pts: list[tuple[float, float]] = []
-        for x1, y1, x2, y2 in l_segs:
-            for px, py in ((x1, y1), (x2, y2), (0.5 * (x1 + x2), 0.5 * (y1 + y2))):
+        for prim in l_prims:
+            for px, py in _norm_prim_check_pts(prim):
                 q = (round(px * 1e6), round(py * 1e6))
                 if q not in seen_pts:
                     seen_pts.add(q)
                     check_pts.append((px, py))
                     l_pts.append((px, py))
-        loops.append({"segs": l_segs, "seg_bbs": l_bbs, "bbox": l_bb, "check_pts": l_pts})
+        loops.append(
+            {
+                "segs": l_segs,
+                "seg_bbs": l_seg_bbs,
+                "prims": l_prims,
+                "prim_bbs": l_prim_bbs,
+                "bbox": l_bb,
+                "check_pts": l_pts,
+            }
+        )
 
     return {
         "segs": closed_segs,
         "seg_bbs": seg_bbs,
+        "prims": prims,
+        "prim_bbs": prim_bbs,
+        "prim_y_bands": prim_y_bands,
+        "prim_band_min_y": prim_band_min_y,
+        "prim_band_inv_h": prim_band_inv_h,
+        "y_mono": y_mono,
+        "y_mono_bands": y_mono_bands,
+        "y_mono_min_y": y_mono_min_y,
+        "y_mono_inv_h": y_mono_inv_h,
         "bbox": (min_x, min_y, max_x, max_y),
         "y_bands": y_bands,
         "band_min_y": band_min_y,
@@ -1323,25 +1667,51 @@ def _closed_index_segs_for_y(idx: dict[str, Any], y0: float, y1: float) -> list[
     return out
 
 
+def _closed_index_prim_indices_for_y(idx: dict[str, Any], y0: float, y1: float) -> list[int]:
+    prim_y_bands = idx.get("prim_y_bands")
+    if prim_y_bands is None:
+        return list(range(len(idx["prims"])))
+    nb = len(prim_y_bands)
+    inv_h = idx["prim_band_inv_h"]
+    min_y = idx["prim_band_min_y"]
+    b0 = max(0, min(nb - 1, int((y0 - min_y) * inv_h)))
+    b1 = max(0, min(nb - 1, int((y1 - min_y) * inv_h)))
+    if b0 == b1:
+        return prim_y_bands[b0]
+    seen_p: set[int] = set()
+    out_p: list[int] = []
+    for bi in range(b0, b1 + 1):
+        for pi in prim_y_bands[bi]:
+            if pi not in seen_p:
+                seen_p.add(pi)
+                out_p.append(pi)
+    return out_p
+
+
 def _point_in_closed_index(px: float, py: float, idx: dict[str, Any]) -> bool:
     bb = idx["bbox"]
-    if not idx["segs"] or not (bb[0] <= px <= bb[2] and bb[1] <= py <= bb[3]):
+    if not idx.get("y_mono") or not (bb[0] <= px <= bb[2] and bb[1] <= py <= bb[3]):
         return False
-    y_bands = idx["y_bands"]
-    if y_bands is None:
-        segs = idx["segs"]
+    y_mono_bands = idx.get("y_mono_bands")
+    if y_mono_bands is None:
+        items = idx["y_mono"]
     else:
-        bi = max(0, min(len(y_bands) - 1, int((py - idx["band_min_y"]) * idx["band_inv_h"])))
-        segs = y_bands[bi]
-    return _point_in_segments_even_odd(px, py, segs)
+        bi = max(0, min(len(y_mono_bands) - 1, int((py - idx["y_mono_min_y"]) * idx["y_mono_inv_h"])))
+        items = y_mono_bands[bi]
+    return _point_in_y_mono_even_odd(px, py, items)
 
 
 def _point_on_closed_index(px: float, py: float, idx: dict[str, Any], tol: float = EPS) -> bool:
     bb = idx["bbox"]
-    if not idx["segs"] or not (bb[0] - tol <= px <= bb[2] + tol and bb[1] - tol <= py <= bb[3] + tol):
+    if not idx.get("prims") or not (bb[0] - tol <= px <= bb[2] + tol and bb[1] - tol <= py <= bb[3] + tol):
         return False
-    for x1, y1, x2, y2 in _closed_index_segs_for_y(idx, py - tol, py + tol):
-        if _point_to_segment_dist(px, py, x1, y1, x2, y2) <= tol:
+    prims = idx["prims"]
+    prim_bbs = idx["prim_bbs"]
+    for pi in _closed_index_prim_indices_for_y(idx, py - tol, py + tol):
+        pbb = prim_bbs[pi]
+        if pbb[2] + tol < px or pbb[0] - tol > px or pbb[3] + tol < py or pbb[1] - tol > py:
+            continue
+        if _point_to_outline_prim_dist(px, py, prims[pi]) <= tol:
             return True
     return False
 
@@ -1356,7 +1726,7 @@ def _bridge_crosses_outline_or_outside(
     closed_segs: list[tuple[float, float, float, float]],
     closed_idx: dict[str, Any] | None = None,
 ) -> bool:
-    """Return True if the straight bridge from `p1` to `p2` crosses/touches `closed_segs` or leaves the board."""
+    """Return True if the straight bridge from `p1` to `p2` crosses/touches outline or leaves the board."""
     x1, y1 = p1
     x2, y2 = p2
     if math.hypot(x2 - x1, y2 - y1) <= 1e-9:
@@ -1368,10 +1738,13 @@ def _bridge_crosses_outline_or_outside(
         y1_b = max(y1, y2) + EPS
         x0 = min(x1, x2) - EPS
         x1_b = max(x1, x2) + EPS
-        for seg in _closed_index_segs_for_y(closed_idx, y0, y1_b):
-            if max(seg[0], seg[2]) < x0 or min(seg[0], seg[2]) > x1_b:
+        prims = closed_idx["prims"]
+        prim_bbs = closed_idx["prim_bbs"]
+        for pi in _closed_index_prim_indices_for_y(closed_idx, y0, y1_b):
+            pbb = prim_bbs[pi]
+            if pbb[2] < x0 or pbb[0] > x1_b or pbb[3] < y0 or pbb[1] > y1_b:
                 continue
-            if _segment_to_segment_dist(x1, y1, x2, y2, *seg) <= EPS:
+            if _segment_to_outline_prim_dist(x1, y1, x2, y2, prims[pi]) <= EPS:
                 return True
         mx, my = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
         return not _point_in_closed_index(mx, my, closed_idx)
@@ -1467,11 +1840,15 @@ def _clip_pour_component_to_closed_outline(
     # Collect outline loops overlapping comp bbox (disjoint closed loops cannot affect parity inside c_bb).
     rel_segs: list[tuple[float, float, float, float]] = []
     rel_seg_bbs: list[tuple[float, float, float, float]] = []
+    rel_prims: list[tuple[Any, ...]] = []
+    rel_prim_bbs: list[tuple[float, float, float, float]] = []
     rel_check_pts: list[tuple[float, float]] = []
     for loop in idx["loops"]:
         if _aabb_overlaps(c_bb, loop["bbox"], tol=EPS):
             rel_segs.extend(loop["segs"])
             rel_seg_bbs.extend(loop["seg_bbs"])
+            rel_prims.extend(loop.get("prims") or [])
+            rel_prim_bbs.extend(loop.get("prim_bbs") or [])
             rel_check_pts.extend(loop["check_pts"])
 
     # Build fast Y-band index over rel_segs for intersection detection & splitting.
@@ -1520,17 +1897,33 @@ def _clip_pour_component_to_closed_outline(
     if not pour_segs:
         return [], True, True
 
-    # Detect any intersection/touch between pour rings and relevant outline segments.
+    # Detect any intersection/touch between pour rings and relevant exact outline primitives.
     has_touch = False
-    for p_seg, p_bb in zip(pour_segs, pour_seg_bbs):
-        for si in _rel_candidates(p_bb, EPS):
-            if not _aabb_overlaps(p_bb, rel_seg_bbs[si], tol=EPS):
-                continue
-            if _segment_to_segment_dist(*p_seg, *rel_segs[si]) <= EPS:
-                has_touch = True
+    if rel_prims:
+        for p_prim, p_bb in zip(rel_prims, rel_prim_bbs):
+            for ring in comp["rings"]:
+                if not _aabb_overlaps(p_bb, ring["bbox"], tol=EPS):
+                    continue
+                for r_seg in _ring_segs_for_y(ring, p_bb[1] - EPS, p_bb[3] + EPS):
+                    if max(r_seg[0], r_seg[2]) + EPS < p_bb[0] or min(r_seg[0], r_seg[2]) - EPS > p_bb[2]:
+                        continue
+                    if _segment_to_outline_prim_dist(*r_seg, p_prim) <= EPS:
+                        has_touch = True
+                        break
+                if has_touch:
+                    break
+            if has_touch:
                 break
-        if has_touch:
-            break
+    else:
+        for p_seg, p_bb in zip(pour_segs, pour_seg_bbs):
+            for si in _rel_candidates(p_bb, EPS):
+                if not _aabb_overlaps(p_bb, rel_seg_bbs[si], tol=EPS):
+                    continue
+                if _segment_to_segment_dist(*p_seg, *rel_segs[si]) <= EPS:
+                    has_touch = True
+                    break
+            if has_touch:
+                break
 
     # Detect whether any outline vertex/midpoint lies strictly inside solid copper of comp.
     outline_pt_in_comp = False
@@ -1833,12 +2226,25 @@ def _check_dfm_01_edge_clearance(
     unverified_arcs: list[dict[str, Any]] | None = None,
     pours_by_net: dict[str, list[dict[str, Any]]] | None = None,
     unverified_tracks: list[dict[str, Any]] | None = None,
+    unverified_outline_primitives: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     findings: list[dict[str, Any]] = []
     all_segs = outline_info["all_segments"]
     closed_segs = outline_info["closed_segments"]
+    all_prims: list[tuple[Any, ...]] = (
+        outline_info["all_primitives"]
+        if outline_info.get("all_primitives")
+        else [("line", x1, y1, x2, y2) for x1, y1, x2, y2 in all_segs]
+    )
+    closed_prims: list[tuple[Any, ...]] = (
+        outline_info["closed_primitives"]
+        if outline_info.get("closed_primitives")
+        else [("line", x1, y1, x2, y2) for x1, y1, x2, y2 in closed_segs]
+    )
+    unv_outline_entries = _normalize_unverified_outline(unverified_outline_primitives)
 
     if not all_segs:
+        dynamic_uncovered_empty = ["edge_clearance_and_containment_unverified_missing_outline"]
         findings.append(
             {
                 "code": "EDGE_CLEARANCE_NO_OUTLINE",
@@ -1847,32 +2253,49 @@ def _check_dfm_01_edge_clearance(
                 "evidence": None,
             }
         )
+        if unv_outline_entries:
+            dynamic_uncovered_empty.append("unverified_outline_primitives")
+            findings.append(
+                {
+                    "code": "DFM01_UNVERIFIED_OUTLINE_PRIMITIVES",
+                    "severity": "warn",
+                    "target": "unverified_outline_primitives",
+                    "message": (
+                        f"Layer 11 存在 {len(unv_outline_entries)} 条损坏或无法验证的板框/内槽图元"
+                        f"（{', '.join(u['id'] for u in unv_outline_entries[:8])}），"
+                        "已写入 uncovered_checks，请修复并执行嘉立创 EDA 原生 DRC 复核"
+                    ),
+                    "evidence": {
+                        "unverified_outline_count": len(unv_outline_entries),
+                        "primitives": unv_outline_entries[:20],
+                        "requires_native_drc": True,
+                    },
+                }
+            )
         return {
             "rule_id": "DFM-01",
             "code": "EDGE_CLEARANCE",
             "title": "板边安全距与器件越界",
             "status": "FAIL",
             "outline_valid": False,
-            "dynamic_uncovered_checks": ["edge_clearance_and_containment_unverified_missing_outline"],
+            "dynamic_uncovered_checks": dynamic_uncovered_empty,
             "unverified_track_edge_count": 0,
             "unverified_track_count": 0,
+            "unverified_outline_count": len(unv_outline_entries),
             "checked_tracks": 0,
             "checked_pours": 0,
             "findings": findings,
         }
 
     # Only run point-in-polygon when the outline contains at least one closed loop.
-    can_test_inside = len(closed_segs) > 0
-    can_test_track_inside = bool(outline_info.get("is_closed")) and len(closed_segs) > 0
-    closed_idx = _compile_closed_outline_index(closed_segs) if closed_segs else None
-    all_seg_bbs = [
-        (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
-        for x1, y1, x2, y2 in all_segs
-    ]
-    outline_verts: set[tuple[float, float]] = set()
-    for x1, y1, x2, y2 in all_segs:
-        outline_verts.add((x1, y1))
-        outline_verts.add((x2, y2))
+    can_test_inside = len(closed_prims) > 0
+    can_test_track_inside = bool(outline_info.get("is_closed")) and len(closed_prims) > 0
+    closed_idx = _compile_closed_outline_index(closed_segs, closed_prims=closed_prims) if closed_prims else None
+    all_prim_bbs = [_norm_prim_bbox(p) for p in all_prims]
+    outline_check_pts: set[tuple[float, float]] = set()
+    for prim in all_prims:
+        for pt in _norm_prim_check_pts(prim):
+            outline_check_pts.add(pt)
     min_clearance_mm: float | None = None
     fail_count = 0
     warn_count = 0
@@ -1969,29 +2392,27 @@ def _check_dfm_01_edge_clearance(
         outside = False
         cuts_copper = False
 
-        if can_test_inside and not _point_in_segments_even_odd(cx, cy, closed_segs):
+        if can_test_inside and closed_idx is not None and not _point_in_closed_index(cx, cy, closed_idx):
             outside = True
 
-        # Detect internal cutout/slot vertices that fall completely inside a pad (edge distance alone misses this).
-        if not approx_conservative and any(_point_in_pad(vx, vy, pad, tol=EPS) for vx, vy in outline_verts):
+        # Detect internal cutout/slot vertices or arc extrema that fall completely inside a pad.
+        if not approx_conservative and any(_point_in_pad(vx, vy, pad, tol=EPS) for vx, vy in outline_check_pts):
             cuts_copper = True
             outside = True
             edge_d = 0.0
         elif kind == "rect":
             corners = _pad_corners_mm(pad)
-            if can_test_inside and not outside:
-                if any(not _point_in_segments_even_odd(kx, ky, closed_segs) for kx, ky in corners):
+            if can_test_inside and closed_idx is not None and not outside:
+                if any(not _point_in_closed_index(kx, ky, closed_idx) for kx, ky in corners):
                     outside = True
-            edge_d = min((_pad_to_segment_dist(pad, *seg) for seg in all_segs), default=0.0)
+            edge_d = min((_pad_to_outline_prim_dist(pad, prim) for prim in all_prims), default=0.0)
         else:
             # Exact distance for circle, stadium (oval, incl. EasyEDA w!=h ELLIPSE), and direct-call ellipse pads.
-            # Because each shape is convex and connected, if its center is inside the board
-            # then any protrusion crosses an outline segment (edge_d == 0).
-            edge_d = min((_pad_to_segment_dist(pad, *seg) for seg in all_segs), default=0.0)
+            edge_d = min((_pad_to_outline_prim_dist(pad, prim) for prim in all_prims), default=0.0)
             if edge_d <= EPS:
                 outside = True
                 if kind == "circle":
-                    center_d = min((_point_to_segment_dist(cx, cy, *seg) for seg in all_segs), default=0.0)
+                    center_d = min((_point_to_outline_prim_dist(cx, cy, prim) for prim in all_prims), default=0.0)
                     edge_d = center_d - float(pad["radius_mm"])
         record_issue(
             target,
@@ -2008,9 +2429,9 @@ def _check_dfm_01_edge_clearance(
         cx, cy = float(via["cx_mm"]), float(via["cy_mm"])
         r = float(via.get("outer_diameter_mm") or 0.0) / 2.0
         target = f"VIA:{via.get('id', '?')}"
-        cuts_copper = r > 0.0 and any(math.hypot(vx - cx, vy - cy) <= r + EPS for vx, vy in outline_verts)
-        center_d = min((_point_to_segment_dist(cx, cy, *seg) for seg in all_segs), default=0.0)
-        outside = cuts_copper or (can_test_inside and not _point_in_segments_even_odd(cx, cy, closed_segs))
+        cuts_copper = r > 0.0 and any(math.hypot(vx - cx, vy - cy) <= r + EPS for vx, vy in outline_check_pts)
+        center_d = min((_point_to_outline_prim_dist(cx, cy, prim) for prim in all_prims), default=0.0)
+        outside = cuts_copper or (can_test_inside and closed_idx is not None and not _point_in_closed_index(cx, cy, closed_idx))
         edge_d = 0.0 if cuts_copper else (center_d - r)
         if edge_d < 0:
             outside = True
@@ -2108,7 +2529,7 @@ def _check_dfm_01_edge_clearance(
 
             if arc_spec is not None:
                 center_d = min(
-                    (_segment_to_arc_dist(sx1, sy1, sx2, sy2, arc_spec) for sx1, sy1, sx2, sy2 in all_segs),
+                    (_arc_to_outline_prim_dist(arc_spec, prim) for prim in all_prims),
                     default=0.0,
                 )
                 cx_a, cy_a, r_a, a0_a, sw_a = arc_spec
@@ -2118,7 +2539,7 @@ def _check_dfm_01_edge_clearance(
                 eff_center_d = center_d
             else:
                 center_d = min(
-                    (_segment_to_segment_dist(x1, y1, x2, y2, *seg) for seg in all_segs),
+                    (_segment_to_outline_prim_dist(x1, y1, x2, y2, prim) for prim in all_prims),
                     default=0.0,
                 )
                 mid_x = (x1 + x2) * 0.5
@@ -2127,15 +2548,15 @@ def _check_dfm_01_edge_clearance(
 
             edge_d = eff_center_d - hw
             outside_pts: list[tuple[float, float]] = []
-            if can_test_track_inside:
+            if can_test_track_inside and closed_idx is not None:
                 for px, py in ((x1, y1), (x2, y2), (mid_x, mid_y)):
-                    if not _point_in_segments_even_odd(px, py, closed_segs):
+                    if not _point_in_closed_index(px, py, closed_idx):
                         outside_pts.append((px, py))
 
             pt_outside = bool(outside_pts)
             if pt_outside:
                 max_out_pt_d = max(
-                    min((_point_to_segment_dist(px, py, *seg) for seg in all_segs), default=0.0)
+                    min((_point_to_outline_prim_dist(px, py, prim) for prim in all_prims), default=0.0)
                     for px, py in outside_pts
                 )
                 out_depth = max_out_pt_d + hw
@@ -2364,18 +2785,18 @@ def _check_dfm_01_edge_clearance(
                         for k in range(n_pts):
                             px, py = pts[k]
                             if not _point_in_closed_index(px, py, closed_idx):
-                                d_out = min((_point_to_segment_dist(px, py, *seg) for seg in closed_segs), default=0.0)
+                                d_out = min((_point_to_outline_prim_dist(px, py, prim) for prim in closed_prims), default=0.0)
                                 if d_out > EPS and d_out > max_out_d:
                                     max_out_d = d_out
                                     out_coord = (px, py)
                             p2x, p2y = pts[(k + 1) % n_pts]
                             mx, my = 0.5 * (px + p2x), 0.5 * (py + p2y)
                             if not _point_in_closed_index(mx, my, closed_idx):
-                                d_out = min((_point_to_segment_dist(mx, my, *seg) for seg in closed_segs), default=0.0)
+                                d_out = min((_point_to_outline_prim_dist(mx, my, prim) for prim in closed_prims), default=0.0)
                                 if d_out > EPS and d_out > max_out_d:
                                     max_out_d = d_out
                                     out_coord = (mx, my)
-                    # 2. Check outline/slot vertices & midpoints strictly inside solid copper (catches swallowed cutouts).
+                    # 2. Check outline/slot vertices, midpoints & arc extrema strictly inside solid copper.
                     if max_out_d < 0.0:
                         c_bb = comp["bbox"]
                         for ox, oy in closed_idx["check_pts"]:
@@ -2430,29 +2851,30 @@ def _check_dfm_01_edge_clearance(
                     )
                     continue
 
-                # 3. Minimum edge distance across all rings with AABB fast pruning.
+                # 3. Minimum exact distance across all rings against exact outline primitives with AABB pruning.
+                # Keep upper search limit >= max(EDGE_WARN_MM, min_clearance_mm) so pours beyond 0.50 mm
+                # never overwrite a tighter verified min_clearance_mm with a clamped 0.500 lower bound.
+                summary_lim = float("inf") if min_clearance_mm is None else max(EDGE_WARN_MM, min_clearance_mm)
                 comp_best_d = float("inf")
                 comp_best_coord: tuple[float, float] | None = None
                 for ring in comp["rings"]:
                     rbb = ring["bbox"]
-                    # Sort outline segments by AABB lower-bound distance to ring bbox for early break.
-                    prune_lim = min(EDGE_WARN_MM, comp_best_d)
-                    cand_segs: list[tuple[float, int]] = []
-                    for s_idx, s_bb in enumerate(all_seg_bbs):
-                        lb = _aabb_dist(rbb, s_bb)
+                    prune_lim = min(summary_lim, comp_best_d)
+                    cand_prims: list[tuple[float, int]] = []
+                    for p_idx_o, p_bb in enumerate(all_prim_bbs):
+                        lb = _aabb_dist(rbb, p_bb)
                         if lb < prune_lim:
-                            cand_segs.append((lb, s_idx))
-                    if not cand_segs:
+                            cand_prims.append((lb, p_idx_o))
+                    if not cand_prims:
                         continue
-                    cand_segs.sort(key=lambda item: item[0])
+                    cand_prims.sort(key=lambda item: item[0])
                     r_segs = ring["segs"]
-                    for lb, s_idx in cand_segs:
-                        if lb >= min(EDGE_WARN_MM, comp_best_d):
+                    for lb, p_idx_o in cand_prims:
+                        if lb >= min(summary_lim, comp_best_d):
                             break
-                        oseg = all_segs[s_idx]
-                        obb = all_seg_bbs[s_idx]
-                        ox0, oy0, ox1, oy1 = obb
-                        cur_lim = min(EDGE_WARN_MM, comp_best_d)
+                        oprim = all_prims[p_idx_o]
+                        ox0, oy0, ox1, oy1 = all_prim_bbs[p_idx_o]
+                        cur_lim = min(summary_lim, comp_best_d)
                         for ax, ay, bx, by in r_segs:
                             rx0 = ax if ax <= bx else bx
                             rx1 = bx if ax <= bx else ax
@@ -2462,11 +2884,11 @@ def _check_dfm_01_edge_clearance(
                             ry1 = by if ay <= by else ay
                             if ry1 + cur_lim < oy0 or ry0 - cur_lim > oy1:
                                 continue
-                            d = _segment_to_segment_dist(ax, ay, bx, by, *oseg)
+                            d = _segment_to_outline_prim_dist(ax, ay, bx, by, oprim)
                             if d < comp_best_d:
                                 comp_best_d = d
                                 comp_best_coord = (0.5 * (ax + bx), 0.5 * (ay + by))
-                                cur_lim = min(EDGE_WARN_MM, comp_best_d)
+                                cur_lim = min(summary_lim, comp_best_d)
                                 if comp_best_d <= EPS:
                                     break
                         if comp_best_d <= EPS:
@@ -2475,17 +2897,13 @@ def _check_dfm_01_edge_clearance(
                         break
 
                 if comp_best_d == float("inf"):
-                    # Every ring is at least EDGE_WARN_MM from all outline segments; clamp lower bound for info summary.
-                    lb_all = max(
-                        EDGE_WARN_MM,
-                        min((_aabb_dist(comp["bbox"], s_bb) for s_bb in all_seg_bbs), default=EDGE_WARN_MM),
-                    )
-                    if min_clearance_mm is None or lb_all < min_clearance_mm:
-                        min_clearance_mm = lb_all
+                    # Every outline primitive is >= summary_lim >= min_clearance_mm away; keep exact summary.
                     continue
 
                 if min_clearance_mm is None or comp_best_d < min_clearance_mm:
                     min_clearance_mm = comp_best_d
+                if comp_best_d >= EDGE_WARN_MM - EPS:
+                    continue
                 coord_dict = (
                     {"x_mm": round(comp_best_coord[0], 5), "y_mm": round(comp_best_coord[1], 5)}
                     if comp_best_coord is not None
@@ -2563,12 +2981,12 @@ def _check_dfm_01_edge_clearance(
                 if can_test_track_inside and closed_idx is not None:
                     for px, py in ((x1, y1), (x2, y2), (mid_x, mid_y)):
                         if not _point_in_closed_index(px, py, closed_idx):
-                            d_pt = min((_point_to_segment_dist(px, py, *seg) for seg in closed_segs), default=0.0)
+                            d_pt = min((_point_to_outline_prim_dist(px, py, prim) for prim in closed_prims), default=0.0)
                             if d_pt > EPS:
                                 outside_pts_sp.append((px, py))
                 if outside_pts_sp:
                     max_out_pt = max(
-                        min((_point_to_segment_dist(px, py, *seg) for seg in closed_segs), default=0.0)
+                        min((_point_to_outline_prim_dist(px, py, prim) for prim in closed_prims), default=0.0)
                         for px, py in outside_pts_sp
                     )
                     out_depth = max_out_pt + hw
@@ -2593,7 +3011,7 @@ def _check_dfm_01_edge_clearance(
                         },
                     )
                     continue
-                center_d = min((_segment_to_segment_dist(x1, y1, x2, y2, *seg) for seg in all_segs), default=0.0)
+                center_d = min((_segment_to_outline_prim_dist(x1, y1, x2, y2, prim) for prim in all_prims), default=0.0)
                 edge_d = center_d - hw
                 if center_d <= EPS or edge_d <= EPS:
                     signed_d = 0.0 if center_d <= EPS else edge_d
@@ -2806,6 +3224,27 @@ def _check_dfm_01_edge_clearance(
             }
         )
 
+    if unv_outline_entries:
+        dynamic_uncovered.append("unverified_outline_primitives")
+        warn_count += 1
+        findings.append(
+            {
+                "code": "DFM01_UNVERIFIED_OUTLINE_PRIMITIVES",
+                "severity": "warn",
+                "target": "unverified_outline_primitives",
+                "message": (
+                    f"Layer 11 存在 {len(unv_outline_entries)} 条损坏或无法验证的板框/内槽图元"
+                    f"（{', '.join(u['id'] for u in unv_outline_entries[:8])}），"
+                    "已写入 uncovered_checks，请修复并执行嘉立创 EDA 原生 DRC 复核"
+                ),
+                "evidence": {
+                    "unverified_outline_count": len(unv_outline_entries),
+                    "primitives": unv_outline_entries[:20],
+                    "requires_native_drc": True,
+                },
+            }
+        )
+
     status = "FAIL" if fail_count > 0 else "WARN" if warn_count > 0 else "PASS"
     if status == "PASS":
         parts = [f"{len(pads)} 个焊盘", f"{len(vias)} 个过孔"]
@@ -2838,6 +3277,7 @@ def _check_dfm_01_edge_clearance(
         "unverified_track_edge_count": unverified_track_edge_count,
         "unverified_arc_count": len(unverified_arc_entries),
         "unverified_track_count": len(unverified_track_entries),
+        "unverified_outline_count": len(unv_outline_entries),
         "dynamic_uncovered_checks": dynamic_uncovered,
         "findings": findings,
     }
@@ -3561,7 +4001,20 @@ def _check_dfm_04_connectivity(
         )
         else []
     )
-    clip_closed_idx = _compile_closed_outline_index(clip_closed_segs) if clip_closed_segs else None
+    clip_closed_prims: list[tuple[Any, ...]] = (
+        outline_info.get("closed_primitives") or []
+        if (
+            isinstance(outline_info, dict)
+            and outline_info.get("is_closed")
+            and outline_info.get("closed_segments")
+        )
+        else []
+    )
+    clip_closed_idx = (
+        _compile_closed_outline_index(clip_closed_segs, closed_prims=clip_closed_prims or None)
+        if clip_closed_segs
+        else None
+    )
     pads_by_net: dict[str, list[dict[str, Any]]] = {}
     for pad in pads:
         net = str(pad.get("net") or "").strip()
@@ -4456,15 +4909,6 @@ def _base_primitive_id(prim: dict[str, Any]) -> str:
     if prim.get("kind") == "track":
         return _SEG_SUFFIX_RE.sub("", raw_id)
     return raw_id
-
-
-def _angle_in_arc(theta: float, a0: float, sweep: float) -> bool:
-    two_pi = 2.0 * math.pi
-    if sweep >= 0.0:
-        delta = (theta - a0) % two_pi
-        return delta <= sweep + 1e-11 or (two_pi - delta) <= 1e-11
-    delta = (a0 - theta) % two_pi
-    return delta <= (-sweep) + 1e-11 or (two_pi - delta) <= 1e-11
 
 
 def _point_to_arc_dist(px: float, py: float, spec: tuple[float, float, float, float, float]) -> float:
@@ -5425,6 +5869,9 @@ def check_pcb_dfm(
     order = validate_order_config(order_config)
     pgeom = board_inspection.get("pcb_geometry") or {}
     outline_segments = pgeom.get("outline_segments") or []
+    outline_primitives = pgeom.get("outline_primitives")
+    unverified_outline_primitives = pgeom.get("unverified_outline_primitives") or []
+    unverified_outline_entries = _normalize_unverified_outline(unverified_outline_primitives)
     pads = pgeom.get("pad_geometries") or []
     pad_net_pins = pgeom.get("pad_net_pins") or []
     vias = pgeom.get("via_geometries") or []
@@ -5436,7 +5883,11 @@ def check_pcb_dfm(
     netlist = board_inspection.get("netlist") or {}
 
     copper_stack = _infer_copper_stack(copper_stack_order, pads, tracks_by_net, pours_by_net)
-    outline_info = _analyze_outline_graph(outline_segments, snap_tol_mm=OUTLINE_SNAP_TOL_MM)
+    outline_info = _analyze_outline_graph(
+        outline_segments,
+        snap_tol_mm=OUTLINE_SNAP_TOL_MM,
+        outline_primitives=outline_primitives,
+    )
     dfm01 = _check_dfm_01_edge_clearance(
         outline_info,
         pads,
@@ -5445,8 +5896,9 @@ def check_pcb_dfm(
         unverified_arcs=unverified_arcs,
         pours_by_net=pours_by_net,
         unverified_tracks=unverified_tracks,
+        unverified_outline_primitives=unverified_outline_entries,
     )
-    dfm02 = _check_dfm_02_outline(outline_info)
+    dfm02 = _check_dfm_02_outline(outline_info, unverified_outline_primitives=unverified_outline_entries)
     dfm03, power_reports = _check_dfm_03_power_ampacity(tracks_by_net, order, pours_by_net=pours_by_net)
     dfm04 = _check_dfm_04_connectivity(
         netlist,
@@ -5491,8 +5943,10 @@ def check_pcb_dfm(
         dfm04_ug.get("unknown_track_count", 0),
         dfm05.get("unverified_track_count", 0),
     )
+    unverified_outline_count = len(unverified_outline_entries)
     geometry_coverage_complete = bool(
         outline_info.get("is_closed")
+        and unverified_outline_count == 0
         and dfm01.get("unverified_track_edge_count", 0) == 0
         and dfm04_ug.get("geometry_coverage_complete", True)
         and dfm05["skipped_approx_pads"] == 0
@@ -5518,8 +5972,9 @@ def check_pcb_dfm(
             ),
             "unverified_track_count": unverified_track_count,
             "unverified_track_edge_count": dfm01.get("unverified_track_edge_count", 0),
+            "unverified_outline_count": unverified_outline_count,
             "skipped_approx_pads": dfm05["skipped_approx_pads"],
-            "items": dfm04_ug.get("items", []),
+            "items": [*dfm04_ug.get("items", []), *unverified_outline_entries],
         },
         "summary": {
             "pass_count": pass_count,
