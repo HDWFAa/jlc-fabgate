@@ -454,10 +454,32 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"=== JLC FabGate v{__version__}（规则 2026-cn-v4.1）分项独立机检验收 (G1–G5) ===")
     g1_tests = _run_modules(["test_parser.py", "test_fixtures_e2e.py"])
-    g2_tests = _run_modules(["test_fab_gates.py", "test_fixtures_e2e.py"])
-    g3_tests = _run_modules(["test_cost.py", "test_catalog_swaps.py"])
-    g4_tests = _run_modules(["test_dfm.py", "test_dfm_v5.py", "test_fixtures_e2e.py"])
-    g5_tests = _run_modules(["test_guardrails.py", "test_mcp.py", "test_eval_harness.py"])
+    g2_tests = _run_modules(
+        ["test_fab_gates.py", "test_order_config_validation.py", "test_policy.py", "test_fixtures_e2e.py"]
+    )
+    g3_tests = _run_modules(
+        ["test_cost.py", "test_catalog_swaps.py", "test_packaging_and_cost_confidence.py", "test_m1_fix2_invariants.py"]
+    )
+    g4_tests = _run_modules(
+        [
+            "test_dfm.py",
+            "test_dfm_v5.py",
+            "test_dfm_track_boundary.py",
+            "test_dfm_pour_and_arc_strict.py",
+            "test_m1_fix3_geometry.py",
+            "test_fixtures_e2e.py",
+        ]
+    )
+    g5_tests = _run_modules(
+        [
+            "test_guardrails.py",
+            "test_mcp.py",
+            "test_eval_harness.py",
+            "test_diff_identity_context.py",
+            "test_m1_fix4_diff_policy.py",
+            "test_cli_errors.py",
+        ]
+    )
 
     gate_test_blocks = [g1_tests, g2_tests, g3_tests, g4_tests, g5_tests]
     unique_test_ids: set[str] = set()
@@ -468,6 +490,8 @@ def main(argv: list[str] | None = None) -> int:
             module_gate_count[mod] = module_gate_count.get(mod, 0) + 1
     shared_modules = sorted(m for m, cnt in module_gate_count.items() if cnt > 1)
     all_unique_modules = sorted(module_gate_count)
+    discovered_test_modules = sorted(p.name for p in (ROOT / "tests").glob("test_*.py") if p.is_file())
+    uncovered_test_modules = sorted(set(discovered_test_modules) - set(all_unique_modules))
 
     cat = _catalog_stats_and_benchmark()
     real_boards = _discover_real_boards(simulate_missing=args.simulate_missing_board)
@@ -527,7 +551,25 @@ def main(argv: list[str] | None = None) -> int:
         "立创开源平台活动页正式提交选题待完成",
     ]
 
-    all_auto_passed = g1_auto_ok and g2_auto_ok and g3_auto_ok and g4_auto_ok and g5_auto_ok
+    all_auto_passed = (
+        g1_auto_ok and g2_auto_ok and g3_auto_ok and g4_auto_ok and g5_auto_ok and not uncovered_test_modules
+    )
+    if uncovered_test_modules:
+        print(
+            f"[ERROR] 发现未纳入 G1–G5 映射的测试模块 ({len(uncovered_test_modules)}): "
+            f"{', '.join(uncovered_test_modules)}",
+            file=sys.stderr,
+        )
+    test_summary_note = (
+        f"G1/G2/G4 共用 test_fixtures_e2e.py，各门禁 tests_run 不可简单相加；"
+        f"请以 unique_tests_total 为去重后的独立单测总数（当前已覆盖全部 {len(discovered_test_modules)} 个已发现测试模块）。"
+        if not uncovered_test_modules
+        else (
+            f"存在未纳入 G1–G5 映射的测试模块：{', '.join(uncovered_test_modules)}，"
+            f"已将 all_automated_checks_passed 置为 false；G1/G2/G4 共用 test_fixtures_e2e.py，"
+            f"各门禁 tests_run 不可简单相加，请以 unique_tests_total 为去重后的独立单测总数。"
+        )
+    )
     gates = {
         "G1_parser_and_readonly": {
             "status": _gate_status(g1_auto_ok, g1_missing),
@@ -576,9 +618,11 @@ def main(argv: list[str] | None = None) -> int:
         "cli_exit_code_semantics": CLI_EXIT_CODE_SEMANTICS,
         "test_summary": {
             "unique_tests_total": len(unique_test_ids),
+            "discovered_test_modules_count": len(discovered_test_modules),
             "unique_modules": all_unique_modules,
+            "uncovered_test_modules": uncovered_test_modules,
             "shared_modules_across_gates": shared_modules,
-            "note": "G1/G2/G4 共用 test_fixtures_e2e.py，各门禁 tests_run 不可简单相加；请以 unique_tests_total 为独立单测总数。",
+            "note": test_summary_note,
         },
         "real_boards": real_boards,
         "gates": gates,

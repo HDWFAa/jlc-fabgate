@@ -841,6 +841,192 @@ class TestDFM05CrossNetClearance(unittest.TestCase):
         self.assertIn("worst_location_mm", f["evidence"])
         self.assertEqual(f["evidence"]["base_primitive_ids"], ["arcA", "arcB"])
 
+    def test_multi_group_warn_count_conservation(self):
+        # 3 distinct (layer_id, net_lo, net_hi) WARN groups on one board:
+        # 1) L1 NET_A<->NET_B (3 non-adjacent segment pairs, 1 unique primitive pair)
+        # 2) L2 NET_A<->NET_B (same net names on a different layer; must not merge with L1)
+        # 3) L1 NET_C<->NET_D (2 distinct pad-to-track pairs, 2 unique primitive pairs)
+        tracks_by_net = {
+            "NET_A": [
+                {**_track("a_l1#0", 1, 2.0, 5.0, 3.0, 5.0, 0.2), "parent_id": "a_l1"},
+                {**_track("a_l1#1", 1, 4.0, 5.0, 5.0, 5.0, 0.2), "parent_id": "a_l1"},
+                {**_track("a_l1#2", 1, 6.0, 5.0, 7.0, 5.0, 0.2), "parent_id": "a_l1"},
+                {**_track("a_l2#0", 2, 2.0, 5.0, 3.0, 5.0, 0.2), "parent_id": "a_l2"},
+                {**_track("a_l2#1", 2, 4.0, 5.0, 5.0, 5.0, 0.2), "parent_id": "a_l2"},
+            ],
+            "NET_B": [
+                {**_track("b_l1#0", 1, 2.0, 5.300, 3.0, 5.300, 0.2), "parent_id": "b_l1"},
+                {**_track("b_l1#1", 1, 4.0, 5.295, 5.0, 5.295, 0.2), "parent_id": "b_l1"},
+                {**_track("b_l1#2", 1, 6.0, 5.310, 7.0, 5.310, 0.2), "parent_id": "b_l1"},
+                {**_track("b_l2#0", 2, 2.0, 5.305, 3.0, 5.305, 0.2), "parent_id": "b_l2"},
+                {**_track("b_l2#1", 2, 4.0, 5.292, 5.0, 5.292, 0.2), "parent_id": "b_l2"},
+            ],
+            "NET_D": [
+                _track("td1", 1, 15.0, 15.400, 17.0, 15.400, 0.2),
+                _track("td2", 1, 20.0, 15.410, 22.0, 15.410, 0.2),
+            ],
+        }
+        pads = [
+            _pad("U1.1", "NET_C", 15.0, 15.0, layer_id=1, shape="circle", width_mm=0.4, height_mm=0.4),
+            _pad("U2.1", "NET_C", 20.0, 15.0, layer_id=1, shape="circle", width_mm=0.4, height_mm=0.4),
+        ]
+        dfm = check_pcb_dfm(_base_inspection(pads=pads, tracks_by_net=tracks_by_net))
+        dfm05 = next(c for c in dfm["checks"] if c["rule_id"] == "DFM-05")
+        warn_findings = [f for f in dfm05["findings"] if f["severity"] == "warn"]
+
+        self.assertEqual(dfm05["status"], "WARN")
+        self.assertEqual(len(warn_findings), 3)
+        self.assertEqual(len(warn_findings), dfm05["grouped_warn_count"])
+        self.assertEqual(dfm05["grouped_warn_count"], dfm05["clearance_warn_count"])
+        self.assertEqual(dfm05["clearance_warn_count"], dfm["summary"]["grouped_warn_count"])
+        self.assertEqual(dfm["summary"]["cross_net_clearance_warn_count"], 3)
+        self.assertEqual(
+            sum(f["evidence"]["violation_pair_count"] for f in warn_findings),
+            dfm05["raw_warn_pair_count"],
+        )
+        self.assertEqual(dfm05["raw_warn_pair_count"], dfm["summary"]["raw_warn_pair_count"])
+        self.assertEqual(dfm05["raw_warn_pair_count"], 7)
+
+        by_key = {(f["layer_id"], f["target"]): f for f in warn_findings}
+        self.assertEqual(
+            set(by_key.keys()),
+            {(1, "NET_A<->NET_B"), (2, "NET_A<->NET_B"), (1, "NET_C<->NET_D")},
+        )
+        for f in warn_findings:
+            self.assertEqual(f["code"], "CROSS_NET_CLEARANCE_WARN")
+            ev = f["evidence"]
+            self.assertGreaterEqual(ev["violation_pair_count"], ev["unique_primitive_pair_count"])
+            self.assertGreaterEqual(ev["unique_primitive_pair_count"], 1)
+
+        f_l1_ab = by_key[(1, "NET_A<->NET_B")]
+        self.assertEqual(f_l1_ab["evidence"]["violation_pair_count"], 3)
+        self.assertEqual(f_l1_ab["evidence"]["unique_primitive_pair_count"], 1)
+        self.assertAlmostEqual(f_l1_ab["clearance_mm"], 0.095, delta=1e-4)
+
+        f_l2_ab = by_key[(2, "NET_A<->NET_B")]
+        self.assertEqual(f_l2_ab["evidence"]["violation_pair_count"], 2)
+        self.assertEqual(f_l2_ab["evidence"]["unique_primitive_pair_count"], 1)
+        self.assertAlmostEqual(f_l2_ab["clearance_mm"], 0.092, delta=1e-4)
+
+        f_l1_cd = by_key[(1, "NET_C<->NET_D")]
+        self.assertEqual(f_l1_cd["evidence"]["violation_pair_count"], 2)
+        self.assertEqual(f_l1_cd["evidence"]["unique_primitive_pair_count"], 2)
+        self.assertAlmostEqual(f_l1_cd["clearance_mm"], 0.100, delta=1e-4)
+
+        self.assertEqual(dfm05["raw_fail_pair_count"], 0)
+        self.assertEqual(dfm05["short_count"], 0)
+        self.assertEqual(dfm05["clearance_fail_count"], 0)
+        self.assertEqual(dfm["summary"]["raw_fail_pair_count"], 0)
+        self.assertEqual(dfm["summary"]["cross_net_short_count"], 0)
+        self.assertEqual(dfm["summary"]["cross_net_clearance_fail_count"], 0)
+
+    def test_same_net_pair_fail_and_warn_coexistence(self):
+        # Same (layer_id=1, NET_A<->NET_B):
+        # Case A: t_fail_a vs t_fail_b hits FAIL on 2 segments (0.050, 0.040 mm) and WARN distance on 1 segment (0.100 mm).
+        # Case B: independent pair t_warn_a vs t_warn_b hits WARN on 2 segments (0.100, 0.095 mm).
+        tracks_by_net = {
+            "NET_A": [
+                {**_track("t_fail_a#0", 1, 2.0, 5.0, 3.0, 5.0, 0.2), "parent_id": "t_fail_a"},
+                {**_track("t_fail_a#1", 1, 4.0, 5.0, 5.0, 5.0, 0.2), "parent_id": "t_fail_a"},
+                {**_track("t_fail_a#2", 1, 6.0, 5.0, 7.0, 5.0, 0.2), "parent_id": "t_fail_a"},
+                {**_track("t_warn_a#0", 1, 12.0, 5.0, 13.0, 5.0, 0.2), "parent_id": "t_warn_a"},
+                {**_track("t_warn_a#1", 1, 14.0, 5.0, 15.0, 5.0, 0.2), "parent_id": "t_warn_a"},
+            ],
+            "NET_B": [
+                {**_track("t_fail_b#0", 1, 2.0, 5.250, 3.0, 5.250, 0.2), "parent_id": "t_fail_b"},
+                {**_track("t_fail_b#1", 1, 4.0, 5.240, 5.0, 5.240, 0.2), "parent_id": "t_fail_b"},
+                {**_track("t_fail_b#2", 1, 6.0, 5.300, 7.0, 5.300, 0.2), "parent_id": "t_fail_b"},
+                {**_track("t_warn_b#0", 1, 12.0, 5.300, 13.0, 5.300, 0.2), "parent_id": "t_warn_b"},
+                {**_track("t_warn_b#1", 1, 14.0, 5.295, 15.0, 5.295, 0.2), "parent_id": "t_warn_b"},
+            ],
+        }
+        dfm = check_pcb_dfm(_base_inspection(tracks_by_net=tracks_by_net))
+        dfm05 = next(c for c in dfm["checks"] if c["rule_id"] == "DFM-05")
+        fail_findings = [f for f in dfm05["findings"] if f["severity"] == "fail"]
+        warn_findings = [f for f in dfm05["findings"] if f["severity"] == "warn"]
+
+        self.assertEqual(dfm05["status"], "FAIL")
+        self.assertEqual(len(fail_findings), 1)
+        self.assertEqual(fail_findings[0]["code"], "CROSS_NET_CLEARANCE_FAIL")
+        self.assertEqual(fail_findings[0]["layer_id"], 1)
+        self.assertEqual(fail_findings[0]["target"], "NET_A<->NET_B")
+        self.assertAlmostEqual(fail_findings[0]["clearance_mm"], 0.040, delta=1e-4)
+        self.assertEqual(fail_findings[0]["evidence"]["segment_hit_count"], 2)
+        self.assertEqual(
+            sum(f["evidence"]["segment_hit_count"] for f in fail_findings),
+            dfm05["raw_fail_pair_count"],
+        )
+        self.assertEqual(dfm05["raw_fail_pair_count"], dfm["summary"]["raw_fail_pair_count"])
+        self.assertEqual(dfm05["raw_fail_pair_count"], 2)
+        self.assertEqual(dfm05["short_count"], 0)
+        self.assertEqual(dfm05["clearance_fail_count"], 1)
+
+        self.assertEqual(len(warn_findings), 1)
+        self.assertEqual(len(warn_findings), dfm05["grouped_warn_count"])
+        self.assertEqual(dfm05["grouped_warn_count"], dfm05["clearance_warn_count"])
+        self.assertEqual(dfm05["grouped_warn_count"], dfm["summary"]["grouped_warn_count"])
+        self.assertEqual(warn_findings[0]["code"], "CROSS_NET_CLEARANCE_WARN")
+        self.assertEqual(warn_findings[0]["layer_id"], 1)
+        self.assertEqual(warn_findings[0]["target"], "NET_A<->NET_B")
+        self.assertAlmostEqual(warn_findings[0]["clearance_mm"], 0.095, delta=1e-4)
+        self.assertEqual(warn_findings[0]["evidence"]["base_primitive_ids"], ["t_warn_a", "t_warn_b"])
+        self.assertEqual(warn_findings[0]["evidence"]["unique_primitive_pair_count"], 1)
+        self.assertEqual(
+            sum(f["evidence"]["violation_pair_count"] for f in warn_findings),
+            dfm05["raw_warn_pair_count"],
+        )
+        self.assertEqual(dfm05["raw_warn_pair_count"], dfm["summary"]["raw_warn_pair_count"])
+        self.assertEqual(dfm05["raw_warn_pair_count"], 2)
+
+    def test_multiple_fail_pairs_never_collapsed(self):
+        # Same (layer_id=1, NET_A<->NET_B) with 2 distinct FAIL primitive pairs:
+        # Pair 1: crossing tracks -> CROSS_NET_SHORT (1 hit)
+        # Pair 2: 2 non-adjacent clearance-fail segments -> CROSS_NET_CLEARANCE_FAIL (2 hits)
+        tracks_by_net = {
+            "NET_A": [
+                _track("t_short_a", 1, 2.0, 5.0, 4.0, 5.0, 0.2),
+                {**_track("t_clr_a#0", 1, 10.0, 5.0, 11.0, 5.0, 0.2), "parent_id": "t_clr_a"},
+                {**_track("t_clr_a#1", 1, 12.0, 5.0, 13.0, 5.0, 0.2), "parent_id": "t_clr_a"},
+            ],
+            "NET_B": [
+                _track("t_short_b", 1, 3.0, 4.0, 3.0, 6.0, 0.2),
+                {**_track("t_clr_b#0", 1, 10.0, 5.250, 11.0, 5.250, 0.2), "parent_id": "t_clr_b"},
+                {**_track("t_clr_b#1", 1, 12.0, 5.240, 13.0, 5.240, 0.2), "parent_id": "t_clr_b"},
+            ],
+        }
+        dfm = check_pcb_dfm(_base_inspection(tracks_by_net=tracks_by_net))
+        dfm05 = next(c for c in dfm["checks"] if c["rule_id"] == "DFM-05")
+        fail_findings = [f for f in dfm05["findings"] if f["severity"] == "fail"]
+        warn_findings = [f for f in dfm05["findings"] if f["severity"] == "warn"]
+
+        self.assertEqual(dfm05["status"], "FAIL")
+        self.assertEqual(len(fail_findings), 2)
+        self.assertEqual({f["code"] for f in fail_findings}, {"CROSS_NET_SHORT", "CROSS_NET_CLEARANCE_FAIL"})
+        self.assertTrue(all(f["layer_id"] == 1 and f["target"] == "NET_A<->NET_B" for f in fail_findings))
+        self.assertEqual(dfm05["short_count"], 1)
+        self.assertEqual(dfm05["clearance_fail_count"], 1)
+        self.assertEqual(dfm["summary"]["cross_net_short_count"], 1)
+        self.assertEqual(dfm["summary"]["cross_net_clearance_fail_count"], 1)
+        self.assertEqual(
+            sum(f["evidence"]["segment_hit_count"] for f in fail_findings),
+            dfm05["raw_fail_pair_count"],
+        )
+        self.assertEqual(dfm05["raw_fail_pair_count"], dfm["summary"]["raw_fail_pair_count"])
+        self.assertEqual(dfm05["raw_fail_pair_count"], 3)
+
+        by_code = {f["code"]: f for f in fail_findings}
+        self.assertEqual(by_code["CROSS_NET_SHORT"]["clearance_mm"], 0.0)
+        self.assertEqual(by_code["CROSS_NET_SHORT"]["evidence"]["segment_hit_count"], 1)
+        self.assertAlmostEqual(by_code["CROSS_NET_CLEARANCE_FAIL"]["clearance_mm"], 0.040, delta=1e-4)
+        self.assertEqual(by_code["CROSS_NET_CLEARANCE_FAIL"]["evidence"]["segment_hit_count"], 2)
+
+        self.assertEqual(warn_findings, [])
+        self.assertEqual(dfm05["grouped_warn_count"], 0)
+        self.assertEqual(dfm05["raw_warn_pair_count"], 0)
+        self.assertEqual(dfm05["clearance_warn_count"], 0)
+        self.assertEqual(dfm["summary"]["grouped_warn_count"], 0)
+        self.assertEqual(dfm["summary"]["raw_warn_pair_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

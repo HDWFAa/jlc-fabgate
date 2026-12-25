@@ -2,22 +2,23 @@
 
 > 严格遵循项目原则：**未完成自动化测试、存在检查边界缺口或待人工补录的项目一律如实标为 `partial`，绝不虚报通过。**
 >
+> - **立项对齐确认**：已由项目作者确认，立创活动页获批立项表的核心目标与权重**与本表 `G1–G5`（各 20%，合计 100%）逐条完全一致**。
 > - **软件版本**：`v1.1.0`（`src/jlc_fabgate/__init__.py`、`pyproject.toml`）
-> - **规则版本**：`2026-cn-v4.1`（`data/rules_2026_cn.json`，核验日 `2026-12-20`）
-> - **当前本地基线**：在 [`6d0ed36`](https://github.com/HDWFAa/jlc-fabgate/commit/6d0ed36) 基线上完成 T1.0 工程卫生改动（`.gitattributes` 锁定 LF、`pyproject.toml` 移除未用 `mcp` 可选依赖、`cli.py` 收紧异常边界并新增 `--debug`、校准当前测试基线口径）；当前全量 `unittest discover` **`152/152`** 通过（`run_acceptance.py` `test_summary.unique_tests_total = 145`，不含新增 `tests/test_cli_errors.py` `7` 项）。
+> - **规则与快照路径（包内只读资源）**：规则版本 `2026-cn-v4.1`（`src/jlc_fabgate/data/rules_2026_cn.json`，核验日 `2026-12-20`）；离线库快照 `src/jlc_fabgate/data/catalog_snapshot.sqlite`（由根构建种子 `data/catalog_seed_cn.json` 生成，安装后经 `importlib.resources` 只读加载）。
+> - **当前本地基线**：在 [`4e85c03`](https://github.com/HDWFAa/jlc-fabgate/commit/4e85c03)（`T2.1`）之上合入本轮 `T2.0` 文档收口、`run_acceptance.py` 20 模块全覆盖与 `DFM-05` 计数守恒回归单测；全量 `unittest discover` **`231/231`** 通过，`run_acceptance.py` 去重 `test_summary.unique_tests_total = 231`（动态扫描全部 `20` 个 `tests/test_*.py` 模块，`uncovered_test_modules = []`）。
 
 ## 五段加权量化目标（总权重 100%）
 
 > [!NOTE]
-> **独立单测统计口径**：G1（`29`）、G2（`26`）、G4（`48`）共用 `tests/test_fixtures_e2e.py`（`10` 项），因此**各门禁 `tests_run` 不可直接相加**；`run_acceptance.py` 去重后的 `test_summary.unique_tests_total` 为 **`145`**（另 `tests/test_cli_errors.py` `7` 项未纳入门禁列表，全量 `unittest discover` 共 **`152`** 项）。
+> **独立单测统计口径**：`scripts/run_acceptance.py` 已将仓库全部 **`20` 个** `tests/test_*.py` 模块完整归入 `G1–G5`；其中 `G1`（`29`）、`G2`（`42`）、`G4`（`76`）共用 `tests/test_fixtures_e2e.py`（`10` 项），因此**各门禁 `tests_run`（`29+42+43+76+61=251`）不可直接相加**，应以去重后的 `test_summary.unique_tests_total = 231` 为准（与全量 `unittest discover` **`231`** 项完全一致，`uncovered_test_modules = []`）。
 
 | 编号与目标 | 权重 | 量化验收断言（独立模块机检） | 验证入口 | 当前状态（`run_acceptance.py`） |
 | --- | --- | --- | --- | --- |
 | **G1：`.eprj3` 真实工程只读解析** | **20%** | 解析 ≥ 3 块真实 `.eprj3` 工程（通过环境变量注入本地路径复核 `NE555 呼吸灯 (CLI)`、`prompt-badge-4layer`、`RA6E2-eprj3` `PCB1`），**三板统一尺寸误差 ≤ `0.03 mm`**，逐板校验 `project_name`/`pcb_title`/`pcb_file`/有效铜层身份、空 `Footprint` 属性回退 `DEVICE.attributes.Footprint`、坏行精确定位与源工程 SHA-256 零变动 | `python -B -X utf8 -m unittest tests/test_parser.py tests/test_fixtures_e2e.py -v`（**`29/29`**） | **`pass`（三板全接入）/ `partial`（缺省路径）**（三板均 `readonly_sha256_verified = true`、`identity_ok = true`；`--simulate-missing-board` 如实报 `partial`） |
-| **G2：2026 国内站工艺与免费打样券门禁** | **20%** | 落实 `2026-cn-v4.1`：单/四/六层仅绿油、单面板禁沉金免费、**2026-08 取消喷锡券并由 OSP 替代**、**`allowed_free_surface_finish` 白名单拦截**（未知值如 `OSPP` 标 `SURFACE_FINISH_UNKNOWN` 退出码 `2`；已知不支持值如 `IMMERSION_SILVER` 拒券）、6 层沉金免晒图与 1–4 层沉金免考试提示、`9.99/10/69.99/70/100/100.01 mm` 边界、10 层+ `<3.5 mil` `+30%`、超 60 cm / `<15 mm` / 飞针 ≥8000 / 锣槽 / 潮敏等经济型踢出与隐性加价 | `python -B -X utf8 -m unittest tests/test_fab_gates.py tests/test_fixtures_e2e.py -v`（**`26/26`**） | **`partial`**（机检通过；尚未在线核验官网现行免费券/SMT 最新政策条款与图片表规则） |
-| **G3：1,424 料国内校准离线库核价与实单对账** | **20%** | 内置 `1,424` 颗料离线 SQLite 快照（`353` 基础 / `1,071` 扩展，`417,792 B` / `408.0 KB < 500 KB`，URL 追踪参数已规范化去参；**`catalog_seed_cn.json` 锁定 LF 行尾**，`source_sha256 = 48b8fceda3bcfe07325e6280b042a3c94081987233a4974d07c0292f31be61b3`）；`freshness` 分层：`verified = 1,211`（`fresh_<=6mo = 499` / `stale_or_unknown_crawl = 485` / `unknown_crawl_date = 210` / `freshness_untagged = 230` 含旧未标注 `202`、待核实 `11` 及未补抓取日期旧 verified `17`），`pending_login = 9` 与 `pending_source = 2`（`C6637747`/`C82868`）及 `C60490` 原状态严守不覆盖；`run_acceptance.py` 以 `file:...?mode=ro` 只读校验全表零差异并累计 500 批 `total_hits = 5000 / 5000`；23 组替换对零降级 + 176,850 组整数分算术全通过 + 合入 2026 官方 `wiki.lckfb.com` 公开实单参考（`lckfb-tspi3-20260209-1170`、`lckfb-fdb-1000`） | `python -B -X utf8 -m unittest tests/test_cost.py tests/test_catalog_swaps.py -v`（**`27/27`**）及 `python -B -X utf8 scripts/build_catalog_snapshot.py --check` | **`partial`**（机检通过；仍缺本人登录 `jlc-smt.com` 同板经济型 vs 标准型对照截图含差价费明细、9 颗 `pending_login` 与 2 颗 `pending_source` 核验；`stale_or_unknown_crawl`/`unknown_crawl_date` 自动推荐排在 `fresh_<=6mo` 之后并附二次确认提示；10 料逐条查询本次三板模式中位数 `0.574 ms` / P95 `1.058 ms` / 最大 `3.942 ms`（`463/500 < 1 ms`），**不承诺稳定 P95 `< 1 ms`**） |
-| **G4：PCB 物理级 DFM 几何门禁** | **20%** | `check_pcb_dfm` 校验 `DFM-01`–`DFM-05`：板边安全距（0.30/0.50 mm；`circle`/`rect`/`oval` 均采用 `exact` 解析几何）、板框闭合性（0.05 mm 容差）、IPC-2221 电源载流温升、按层 Union-Find 连通性（含 `POURED.pourFill` 自适应弦高 `<= 0.005 mm` 圆弧离散化、奇偶规则多子路径挖空洞与热焊盘辐条；未闭合/自交/未知指令/空 `pourFill` 仍 fail-closed 报 `POUR_GEOMETRY_UNKNOWN` 退出码 `2`；修正内嵌封装 `CANVAS.originX/originY`）、以及 `DFM-05` 跨网短路与最小铜距（空间哈希网格 `1.0 mm` + 4 类精确基元，阈值 `0.001 / 0.0889 / 0.127 mm`）；JSON/Markdown/MCP/SKILL 全部显式声明 `uncovered_checks: ["pour_to_other_net_clearance", "solder_mask_bridge", "silkscreen_over_pad"]` 与 `requires_native_drc: true` | `python -B -X utf8 -m unittest tests/test_dfm.py tests/test_dfm_v5.py tests/test_fixtures_e2e.py -v`（**`48/48`**） | **`partial`（三种验收模式均退出码 `0`）**（三板均无 `POUR_GEOMETRY_UNKNOWN`、无 `CROSS_NET_SHORT`/`CROSS_NET_CLEARANCE_FAIL`；`prompt-badge-4layer` 与 `RA6E2` 为 `passed_with_warn`，且仍余 3 项未覆盖 DRC 边界） |
-| **G5：安全护栏、CLI/MCP 7 工具、Eval Harness 与 AI 生态闭环** | **20%** | 阻容安全护栏精确归因（TI `LM1117` SNOS412Q `0.3–22 Ω` vs `AMS1117` `22 µF solid tantalum`；ST `CD00221665` 晶振公式；Type-C `CC1/CC2` 二手引用说明）；CLI 与 MCP 7 工具（新增第 7 工具 `diff_gate_reports` ↔ `jlc-fabgate diff`）共用 `validation.py` 严格校验，显式区分 `isError` 与 `_meta.exit_code`；`eval_metrics` 量化上下文压缩比；Top 5 `electrical_margins` 缺参严格标 `skipped_missing_input` 且不改变退出码；`emit-lceda-script` 100% 只读防 shell 注入且拒写源目录内；`agent_actions` 防换行/Markdown 标题注入 | `python -B -X utf8 -m unittest tests/test_guardrails.py tests/test_mcp.py tests/test_eval_harness.py -v`（**`35/35`**） | **`partial`**（机检通过；150 秒 1080p 演示视频、AI 客户端连续修板录屏与立创开源平台提交待人工补录） |
+| **G2：2026 国内站工艺与免费打样券门禁** | **20%** | 落实 `2026-cn-v4.1`（`policy.py` 统一判定与不可制造阻断、`validation.py` 严格白名单与 `difflib` 拼写建议、未舍入尺寸门禁）：单/四/六层仅绿油、单面板禁沉金免费、**2026-08 取消喷锡券并由 OSP 替代**、**`allowed_free_surface_finish` 白名单拦截**（未知值如 `OSPP` 标 `SURFACE_FINISH_UNKNOWN` 退出码 `2`；已知不支持值如 `IMMERSION_SILVER` 拒券）、6 层沉金免晒图与 1–4 层沉金免考试提示、`9.99/10/69.99/70/100/100.01 mm` 边界、10 层+ `<3.5 mil` `+30%`、超 60 cm / `<15 mm` / 飞针 ≥8000 / 锣槽 / 潮敏等经济型踢出与隐性加价 | `python -B -X utf8 -m unittest tests/test_fab_gates.py tests/test_order_config_validation.py tests/test_policy.py tests/test_fixtures_e2e.py -v`（**`42/42`**） | **`partial`**（机检通过；尚未在线核验官网现行免费券/SMT 最新政策条款与图片表规则） |
+| **G3：1,424 料国内校准离线库核价与实单对账** | **20%** | 内置 `1,424` 颗料离线 SQLite 快照（`src/jlc_fabgate/data/catalog_snapshot.sqlite`，`353` 基础 / `1,071` 扩展，`417,792 B` / `408.0 KB < 500 KB`，URL 追踪参数已规范化去参；**根构建种子 `data/catalog_seed_cn.json` 锁定 LF 行尾**，`source_sha256 = 48b8fceda3bcfe07325e6280b042a3c94081987233a4974d07c0292f31be61b3`）；`freshness` 分层：`verified = 1,211`（`fresh_<=6mo = 499` / `stale_or_unknown_crawl = 485` / `unknown_crawl_date = 210` / `freshness_untagged = 230` 含旧未标注 `202`、待核实 `11` 及未补抓取日期旧 verified `17`），`pending_login = 9` 与 `pending_source = 2`（`C6637747`/`C82868`）及 `C60490` 原状态严守不覆盖；`T2.1` 完成 `importlib.resources` 入包加载、`--rules`/`--catalog`（MCP `rules_path`/`catalog_path`）覆写与 `cross_tier_quote_basis` / `cross_tier_confidence` / `cross_tier_confidence_note` 分级；`run_acceptance.py` 以 `file:...?mode=ro` 只读校验全表零差异并累计 500 批 `total_hits = 5000 / 5000`；23 组替换对零降级 + 176,850 组整数分算术全通过 + 合入 2026 官方 `wiki.lckfb.com` 公开实单参考（`lckfb-tspi3-20260209-1170`、`lckfb-fdb-1000`） | `python -B -X utf8 -m unittest tests/test_cost.py tests/test_catalog_swaps.py tests/test_packaging_and_cost_confidence.py tests/test_m1_fix2_invariants.py -v`（**`43/43`**）及 `python -B -X utf8 scripts/build_catalog_snapshot.py --check` | **`partial`**（机检通过；仍缺本人登录 `jlc-smt.com` 同板经济型 vs 标准型双档实单对账截图含差价费明细、9 颗 `pending_login` 与 2 颗 `pending_source` 核验；`stale_or_unknown_crawl`/`unknown_crawl_date` 自动推荐排在 `fresh_<=6mo` 之后并附二次确认提示；本次三板模式 10 料逐条查询中位数 `0.329 ms` / P95 `0.470 ms` / 最大 `1.067 ms`（`499/500 < 1 ms`），**不承诺稳定 P95 `< 1 ms`**） |
+| **G4：PCB 物理级 DFM 几何门禁** | **20%** | `check_pcb_dfm` 校验 `DFM-01`–`DFM-05`：精确圆角板框与板边安全距（0.30/0.50 mm；`circle`/`rect`/`oval` 解析几何、走线实体宽板边距与圆弧极值）、板框闭合性（0.05 mm 容差）、IPC-2221 电源载流温升、按层 Union-Find 连通性（含 `POURED.pourFill` 自适应弦高 `<= 0.005 mm` 圆弧离散化、奇偶规则多子路径挖空洞、热焊盘辐条与板框裁剪；板外路径排除出连通性；未闭合/自交/未知指令/空 `pourFill` 仍 fail-closed 报 `POUR_GEOMETRY_UNKNOWN` 退出码 `2`；修正内嵌封装 `CANVAS.originX/originY`）、以及 `DFM-05` 跨网短路与最小铜距（空间哈希网格 `1.0 mm` + 4 类精确基元，阈值 `0.001 / 0.0889 / 0.127 mm`，按 `(layer_id, net_lo, net_hi)` 聚簇 WARN 且绝不折叠/吞掉 FAIL，并由 `T2.0` 新增 3 项计数守恒回归单测锁死）；JSON/Markdown/MCP/SKILL 全部显式声明 `uncovered_checks: ["pour_to_other_net_clearance", "solder_mask_bridge", "silkscreen_over_pad"]` 与 `requires_native_drc: true` | `python -B -X utf8 -m unittest tests/test_dfm.py tests/test_dfm_v5.py tests/test_dfm_track_boundary.py tests/test_dfm_pour_and_arc_strict.py tests/test_m1_fix3_geometry.py tests/test_fixtures_e2e.py -v`（**`76/76`**） | **`partial`（三种验收模式均退出码 `0`）**（三板均无 `POUR_GEOMETRY_UNKNOWN`、无 `CROSS_NET_SHORT`/`CROSS_NET_CLEARANCE_FAIL`；`prompt-badge-4layer` 与 `RA6E2` 为 `passed_with_warn`，且仍余 3 项未覆盖 DRC 边界） |
+| **G5：安全护栏、CLI/MCP 7 工具、Eval Harness 与 AI 生态闭环** | **20%** | 阻容安全护栏精确归因（TI `LM1117` SNOS412Q `0.3–22 Ω` vs `AMS1117` `22 µF solid tantalum`；ST `CD00221665` 晶振公式；Type-C `CC1/CC2` 二手引用说明）；CLI 与 MCP 7 工具（含 `diff_gate_reports` ↔ `jlc-fabgate diff`、`revision`/`cross_project` 身份与上下文门禁、跨工程空板卡身份拦截与 `policy.py` 支柱复核）共用 `validation.py` 严格校验，显式区分 `isError` 与 `_meta.exit_code`；`eval_metrics` 量化上下文压缩比；Top 5 `electrical_margins` 缺参严格标 `skipped_missing_input` 且不改变退出码；`emit-lceda-script` 100% 只读防 shell 注入且拒写源目录内；`agent_actions` 防换行/Markdown 标题注入 | `python -B -X utf8 -m unittest tests/test_guardrails.py tests/test_mcp.py tests/test_eval_harness.py tests/test_diff_identity_context.py tests/test_m1_fix4_diff_policy.py tests/test_cli_errors.py -v`（**`61/61`**） | **`partial`**（机检通过；2–3 名外部用户独立试用、150 秒 1080p 演示视频、AI 客户端连续修板录屏与立创开源平台正式提交待人工补录） |
 
 > [!WARNING]
 > **检查边界、退出码与 `partial` 输出说明**
@@ -27,19 +28,19 @@
 
 > [!NOTE]
 > **已保留的严格解析/硬化改动与三板验收口径**：
-> - 工作区已保留全部硬化改动并完成最终 6 项收口（含 `P1-NEW-01` `std_diff_fee_*` 非负与 `rail_*` 对称校验、`P2-NEW-01` `POWER_TRACE_OVERCURRENT` 双坐标、`P2-NEW-02` 宽≠高 `ELLIPSE` 映射跑道形 `oval`、`P2-NEW-03` `bom_cost.summary` 非经济型/待确认分支清理、`P2-NEW-04` 文档与示例快照同步，以及 `run_acceptance.py` `G4` 区分已知曲线铺铜 fail-closed 与真阻断），合计 **`103/103`** 独立单测通过。
+> - 工作区已保留全部硬化改动与 Milestone 1（`T1.0`–`M1-fix4`）及 `T2.1`（`4e85c03`）收口：运行时数据经 `importlib.resources` 入包加载、支持 `--rules`/`--catalog`（MCP `rules_path`/`catalog_path`）、增加 `cross_tier_quote_basis` / `cross_tier_confidence` / `cross_tier_confidence_note` 分级、`wheel-isolated` CI，并保留严格 `pourFill`/圆角板框/走线实体宽板边距与身份门禁。
 > - `parser.py` / `dfm.py` 对非法/未闭合/自交/未知指令/空 `pourFill` 铺铜仍严格 fail-closed 报 `POUR_GEOMETRY_UNKNOWN`（退出码 `2`）；对真实合法的含弧/带洞 `POURED.pourFill` 与热焊盘辐条已实现精确拓扑判定。
-> - `scripts/run_acceptance.py` 三种模式（默认 / `--simulate-missing-board` / 三板全接入）均返回退出码 `0`、`all_automated_checks_passed = true`、`full_acceptance_status = "partial"`；三板全接入模式中 `G1 = pass`、`G2/G3/G4/G5 = partial`（`G4` 明确列出 `prompt-badge-4layer, RA6E2-eprj3` 的 `WARN` 复核与 3 项剩余未覆盖 DRC 检查）。当前 `run_acceptance.py` 去重单测为 **`145/145`**（全量 `unittest discover` 含 `tests/test_cli_errors.py` 为 **`152/152`**）；10 料查询历史三板模式中位数 `0.300 ms` / P95 `0.490 ms` / 最大 `1.384 ms`（默认模式中位数 `0.315 ms` / P95 `0.534 ms` / 最大 `1.237 ms`，均 `5000/5000` 命中）。
+> - `scripts/run_acceptance.py` 三种模式（默认 / `--simulate-missing-board` / 三板全接入）均返回退出码 `0`、`all_automated_checks_passed = true`、`full_acceptance_status = "partial"`（且 `uncovered_test_modules = []`）；三板全接入模式中 `G1 = pass`、`G2/G3/G4/G5 = partial`（`G4` 明确列出 `prompt-badge-4layer, RA6E2-eprj3` 的 `WARN` 复核与 3 项剩余未覆盖 DRC 检查）。当前 `run_acceptance.py` 去重单测为 **`231/231`**（与全量 `unittest discover` **`231/231`** 完全一致）；本次三板全接入 500 批 10 料查询中位数 `0.329 ms` / P95 `0.470 ms` / 最大 `1.067 ms`（`499/500 < 1 ms`，`5000/5000` 命中）。
 
 ## 三块真实 `.eprj3` 工程本地只读复测汇总（统一误差门槛 `≤ 0.03 mm`）
 
-| 工程名称 | 板卡身份校验（`selected_board`） | 实测尺寸 / 有效层 | 当前 `pcb_dfm` 状态与 `run_acceptance.py` 分类 | `dfm_summary` 关键指标 | `exit_code`（CLI 实测） | 只读 SHA-256 零变动 |
+| 工程名称 | 板卡身份校验（`selected_board`） | 实测尺寸 / 有效层 | 当前 `pcb_dfm` 状态与 `run_acceptance.py` 分类 | `dfm_summary` 与上下文压缩比关键指标（`4e85c03` 实测） | `exit_code`（CLI 实测） | 只读 SHA-256 零变动 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `NE555 呼吸灯 (CLI)` | `NE555 呼吸灯 (CLI)` / `PCB1` (`pcb/PCB1.epcb2`) ✓ | `40.64 × 30.48 mm` / 2 层 | **`DFM PASS`**（`board_status = passed`） | `5 PASS / 0 WARN / 0 FAIL`，`8/8` 连通，`DFM-05` 最小 `0.15615 mm`（120 对），`parse=19.4 ms / dfm=8.8 ms` | **`2`**（护栏 `needs_review=1`；DFM 本身 PASS） | `true` |
-| `prompt-badge-4layer` | `prompt-badge-4layer` / `PCB1` (`pcb/PCB1.epcb2`) ✓ | `96.52 × 49.53 mm` / 4 层（误差 ≤ 0.03 mm） | **`DFM WARN（待人工复核，无 P0 阻断）`**（`board_status = passed_with_warn`） | `4 PASS / 1 WARN / 0 FAIL`，**`74/74` 连通**，`DFM-05 PASS` 最小 `0.15748 mm`（7,315 对），`dfm=858.9 ms` / `DFM-05=29.5 ms` | **`2`**（护栏 `needs_review=1`；DFM 无阻断） | `true` |
-| `RA6E2-eprj3`（`PCB1`） | `RA6E2` / `PCB1` (`pcb/PCB1.epcb2`) ✓ | `53.34 × 22.86 mm` / 2 层 | **`DFM WARN（待人工复核，无 P0 阻断）`**（`board_status = passed_with_warn`） | `3 PASS / 2 WARN / 0 FAIL`，**`46/46` 连通**，`DFM-05 WARN` 0 短路/0 FAIL/1,017 WARN 最小 `0.10151 mm`（32,927 对），`dfm=407.3 ms` / `DFM-05=55.4 ms` | **`2`**（未知料号 `C84263`/`C84266` 与护栏 `needs_review=5`；DFM 无阻断） | `true` |
+| `NE555 呼吸灯 (CLI)` | `NE555 呼吸灯 (CLI)` / `PCB1` (`pcb/PCB1.epcb2`) ✓ | `40.64 × 30.48 mm` / 2 层 | **`DFM PASS`**（`board_status = passed`） | `5 PASS / 0 WARN / 0 FAIL`，`8/8` 连通，最小板边 `2.402 mm`，`DFM-05 PASS` 最小 `0.15615 mm`（120 对）；`agent_actions = 2,768 B`（`279.9×`），`audit JSON = 79,345 B`（`9.8×`） | **`2`**（护栏 `needs_review=1`；DFM 本身 PASS） | `true` |
+| `prompt-badge-4layer` | `prompt-badge-4layer` / `PCB1` (`pcb/PCB1.epcb2`) ✓ | `96.52 × 49.53 mm` / 4 层（误差 ≤ 0.03 mm） | **`DFM WARN（待人工复核，无 P0 阻断）`**（`board_status = passed_with_warn`） | `3 PASS / 2 WARN / 0 FAIL`（`DFM-01` 精确圆角板框 4 条铺铜边距 `0.358 mm` WARN + `DFM-03` 4 条细电源线 WARN），**`74/74` 连通**，`DFM-05 PASS` 最小 `0.15748 mm`（7,315 对）；`agent_actions = 12,786 B`（`989.7×`），`audit JSON = 1,865,773 B`（`6.8×`） | **`2`**（护栏 `needs_review=1`；DFM 无阻断） | `true` |
+| `RA6E2-eprj3`（`PCB1`） | `RA6E2` / `PCB1` (`pcb/PCB1.epcb2`) ✓ | `53.34 × 22.86 mm` / 2 层 | **`DFM WARN（待人工复核，无 P0 阻断）`**（`board_status = passed_with_warn`） | `2 PASS / 3 WARN / 0 FAIL`（`DFM-01` 精确圆角板框 2 条走线 + 2 条铺铜边距 `0.358 mm` WARN + `DFM-03` 2 条细电源线 WARN + **`DFM-05 WARN` 0 短路 / 0 FAIL / 原始 `180` 对已按 `(层, 网络对)` 聚簇为 `10` 组、最小 `0.10159 mm`**，共 `8,083` 对），**`46/46` 连通**；`agent_actions = 29,566 B`（`261.7×`），`audit JSON = 758,909 B`（`10.2×`） | **`2`**（未知料号 `C84263`/`C84266` 与护栏 `needs_review=5`；DFM 无阻断） | `true` |
 
-## 仓库发布与三阶段整改记录
+## 仓库发布与整改记录
 
 | 阶段 / 里程碑 | 当前状态 | 核验记录 / 备注 |
 | --- | --- | --- |
@@ -47,11 +48,22 @@
 | **3 阶段整改 — 第 1–2 阶段**（解析器/DFM/规则/计费/护栏/离线库，`4005cf0`） | **已完成** | 对照 `easyeda-viewer` 修复底层镜像 `R(θ)·M_y` 并移除误叠加钻孔偏移（`prompt-badge-4layer` 最小板边 `1.165 → 0.965 mm`、`RA6E2` 断路 `8 → 0`）；DNP 物理铜焊盘计入 DFM-01/DFM-04；空 `ATTR Footprint` 回退 `DEVICE.attributes.Footprint`（`RA6E2` 悬空 `26 → 0`） |
 | **3 阶段整改 — 第 3/3 阶段及最终收口（`541feea`）** | **已完成（人工/边界项维持 `partial`）** | 完成 `P1-06`/`P1-NEW-01`/`P1-07`/`P2-03`–`P2-05`/`P2-NEW-01`–`04` 全部整改与 G4 已知曲线铺铜 fail-closed 分类（`103/103`） |
 | **Muse v2 国内库扩充与 2026 公开实单合入（`e5fea82`）** | **已完成（G3 维持 `partial`）** | 零冲突合入 `catalog_1000.json` 纯国内 `szlcsc.com` 1,197 条记录（`488 → 1,424`）；`NE555` 已核验料从 `3/10` 升至 `8/10`；独立单测升至 `106/106` |
-| **v5.0 阶段 A：物理几何 DFM 攻坚（`6a48fc5`）** | **已完成（G4 维持 `partial`）** | 纯标准库实现含弧/带洞 `POURED.pourFill` 离散化（弦高 `<= 0.005 mm`、奇偶规则、`fill: false` 热焊盘辐条）、修正内嵌封装 `CANVAS.originX/originY`（`RA6E2 C0402` 消除 10 处误报短路与 23 处误报 FAIL）、新增 `DFM-05` 跨网短路与最小铜距检查（空间哈希 `1.0 mm` + 4 类精确基元，4 层板 29.5 ms）；清理 `fixture3/4/6` 合成走线短路；三板连通率 `8/8`、`74/74`、`46/46`，零误报短路；独立单测升至 `117/117` |
-| **v5.0 阶段 B：AI-Native Hardware Eval Harness（本次提交）** | **已完成（G5 维持 `partial`）** | 新增 `eval_harness.py`（纯标准库零 `/100` 浮点）：`diff_gate_reports`（CLI `diff` + MCP 第 7 工具）、`eval_metrics`（三板压缩比实测 `NE555 279.9×` / `prompt-badge-4layer 1,433.1×` / `RA6E2 7.8×`）、Top 5 `electrical_margins`（只读建议不改退出码，缺参严格 `skipped_missing_input`）、`emit-lceda-script`（100% 只读防 shell 注入并拦截目录内 `--out`）；AST 扫描零第三方依赖与零 `/100` 浮点；独立单测升至 **`128/128`** |
-| **P0 待人工补录**：国内站实单对照报价截图（闭环 G3） | **待人工补录（`partial`）** | 需登录嘉立创国内站，截取单面 20–40 种物料、扩展 >65%、`qty=5` 的经济型 vs 标准型明细（重点含**差价费**），回填 `fixtures/real_order_reconciliation.example.json` |
-| **P1 待人工补录**：官网图片表规则 + 9 颗 `pending_login` + 2 颗 `pending_source` 复核 | **待人工补录（`partial`）** | 核对 `server_guide_30669/53841` 图片表；登录 `jlc-smt.com` 复核 9 颗 `pending_login`（`C106258`、`C135339`、`C20353637`、`C20617584`、`C25111`、`C25776`、`C32713270`、`C412944`、`C882568`），补录 `C6637747`/`C82868` 官方 `szlcsc.com` URL |
-| **P2 待人工提交/补录**：立创开源平台投稿 + 150 秒演示视频（闭环 G5） | **待人工补录（`partial`）** | 投稿 `oshwhub.com/activities/ai-hardware-tool-ecosystem` 并录屏回填 `README.md` |
+| **v5.0 阶段 A：物理几何 DFM 攻坚（`6a48fc5`）** | **已完成（G4 维持 `partial`）** | 纯标准库实现含弧/带洞 `POURED.pourFill` 离散化（弦高 `<= 0.005 mm`、奇偶规则、`fill: false` 热焊盘辐条）、修正内嵌封装 `CANVAS.originX/originY`（`RA6E2 C0402` 消除 10 处误报短路与 23 处误报 FAIL）、新增 `DFM-05` 跨网短路与最小铜距检查（空间哈希 `1.0 mm` + 4 类精确基元）；清理 `fixture3/4/6` 合成走线短路；三板连通率 `8/8`、`74/74`、`46/46`，零误报短路；独立单测升至 `117/117` |
+| **v5.0 阶段 B：AI-Native Hardware Eval Harness（`60cbead`、`f6c0d3f`、`3510210`）** | **已完成（G5 维持 `partial`）** | 新增 `eval_harness.py`（纯标准库零 `/100` 浮点）：`diff_gate_reports`（CLI `diff` + MCP 第 7 工具）、`eval_metrics`（当前压缩比见上方三板实测表）、Top 5 `electrical_margins`、`emit-lceda-script`（100% 只读防 shell 注入）；`f6c0d3f` 补充铺铜孤岛拆分、自适应 `ARC` 走线与 `DFM-05` 按 `(层, 网络对)` WARN 聚簇；`3510210` 硬化 `diff`/裕量与有条件节省拆分 |
+| **Milestone 1 · `T1.0` 工程卫生收口（`6bb17ee`，2026-12-22）** | **已完成** | `.gitattributes` 锁定 LF、`pyproject.toml` 移除未用 `mcp` 可选依赖、`cli.py` 收紧异常边界并新增 `--debug` |
+| **Milestone 1 · `F02` 统一门禁策略层（`e8e44ea`，2026-12-22）** | **已完成** | 新增 `policy.py`，统一核心/CLI/MCP 门禁判定并阻断不可制造场景 |
+| **Milestone 1 · `F04` 订单配置严格白名单（`b2f8072`，2026-12-23）** | **已完成** | `validation.py` 强制 `order_config` 白名单校验并附 `difflib` 拼写建议 |
+| **Milestone 1 · `F03` `diff` 身份与上下文门禁（`9420ae1`，2026-12-23）** | **已完成** | `diff_gate_reports` 强制工程/板卡身份与评估上下文校验，支持 `revision` 与 `cross_project` 模式 |
+| **Milestone 1 · `M1-fix1` 铺铜裁剪与严格弧解析（`01f94df`，2026-12-23）** | **已完成** | 修复 `P0-01`/`P0-02`/`P2-01`：强制铺铜板框裁剪与严格走线/圆弧解析 |
+| **Milestone 1 · `M1-fix2` 尺寸/金额/报告完整性硬化（`0bcbfb9`，2026-12-23）** | **已完成** | 修复 `P1-01`–`P1-05`：未舍入尺寸门禁、精确 `Decimal` 转分与 `diff` 报告完整性校验 |
+| **Milestone 1 · `F01` 走线实体宽板边距与板外连通过滤（`b026237`，2026-12-24）** | **已完成** | `DFM-01` 核查走线实体宽板边安全距（如 `fixture1` `4.928 mm`），`DFM-04` 将板外路径排除出连通性 |
+| **Milestone 1 · `M1-fix3` 精确圆角板框与 Layer 11 账本（`66fc7ac`，2026-12-25）** | **已完成** | 修复 `P0-A/B/C`、`P1-D`：精确圆角板框（`badge`/`RA6E2` `0.358 mm`）、严格 `pourFill`、Layer 11 账本与圆弧极值 |
+| **Milestone 1 · `M1-fix4` 空身份拦截与支柱复核（`91db099`，2026-12-25）** | **已完成** | 修复 `P1-E`、`P1-F`：跨工程 `diff` 拦截空板卡身份并经 `policy.py` 复核五段支柱 |
+| **Milestone 2 · `T2.1` 运行时资源入包与报价置信度（`4e85c03`，2026-12-25）** | **已完成（G3 维持 `partial`）** | 运行时 `rules_2026_cn.json` 与 `catalog_snapshot.sqlite` 迁入 `src/jlc_fabgate/data/` 经 `importlib.resources` 加载；新增 `--rules`/`--catalog`（MCP `rules_path`/`catalog_path`）、`wheel-isolated` CI 及 `cross_tier_quote_basis` / `cross_tier_confidence` / `cross_tier_confidence_note` 分级 |
+| **Milestone 2 · `T2.0` 文档对齐、20 模块覆盖与 `DFM-05` 守恒回归（2026-12-25）** | **已完成（人工/边界项维持 `partial`）** | 对齐立项表 `G1–G5`、`README.md` 副标题与 3 条离线案例、补齐 `run_acceptance.py` 全部 20 模块覆盖与 `uncovered_test_modules` 检查、新增 `DFM-05` 3 项聚簇计数守恒回归单测并同步全部文档实测数字（`231/231`） |
+| **P0 待人工补录**：国内站双档实单对照报价截图（闭环 G3） | **待人工补录（`partial`）** | 需登录嘉立创国内站，截取单面 20–40 种物料、扩展 >65%、`qty=5` 的经济型 vs 标准型明细（重点含**差价费**与全部其他费用差额），回填 `fixtures/real_order_reconciliation.example.json` |
+| **P1 待人工补录**：官网图片表规则 + 9 颗 `pending_login` + 2 颗 `pending_source` 复核（G2/G3） | **待人工补录（`partial`）** | 核对 `server_guide_30669/53841` 图片表；登录 `jlc-smt.com` 复核 9 颗 `pending_login`（`C106258`、`C135339`、`C20353637`、`C20617584`、`C25111`、`C25776`、`C32713270`、`C412944`、`C882568`），补录 `C6637747`/`C82868` 官方 `szlcsc.com` URL |
+| **P2 待人工提交/补录**：2–3 名外部用户独立试用 + 150 秒演示视频 + 立创开源平台正式投稿（闭环 G5） | **待人工补录（`partial`）** | 完成外部用户试用记录、150 秒演示视频录屏（回填 `README.md` 时间码）并提交 `oshwhub.com/activities/ai-hardware-tool-ecosystem` |
 
 ## 一键复现验收命令
 
@@ -59,21 +71,24 @@
 # 1. 只读校验已提交快照与种子 LF SHA-256 及逐条记录一致（不修改文件）
 python -B -X utf8 scripts/build_catalog_snapshot.py --check
 
-# 2. 全量独立单元测试（当前 discover 共 152 项；以实际运行输出为准）
+# 2. 全量独立单元测试（当前 discover 共 231 项；以实际运行输出为准）
 $env:PYTHONDONTWRITEBYTECODE = "1"
-python -B -X utf8 -m unittest discover -s tests -v
+$env:PYTHONUTF8 = "1"
+python -B -X utf8 -m unittest discover -s tests -q
 
 # 3. 验收脚本三种模式（缺省 / 模拟缺板 / 三板全接入）
 python -B -X utf8 scripts/run_acceptance.py
 python -B -X utf8 scripts/run_acceptance.py --simulate-missing-board
+$env:JLC_FABGATE_PROMPT_BADGE_DIR = "<prompt-badge-4layer/board/rev3-4layer 路径>"
+$env:JLC_FABGATE_RA6E2_DIR = "<RA6E2-eprj3 路径>"
+python -B -X utf8 scripts/run_acceptance.py
 
-# 4. 检视 6 类受控夹具 CLI 输出与退出码（0 / 2 / 3）
-$env:PYTHONPATH = "src"
-python -X utf8 -m jlc_fabgate.cli audit fixtures/fixture1_small_2layer --order fixtures/order_eco.json --format md
-python -X utf8 -m jlc_fabgate.cli audit fixtures/fixture2_complex_4layer_multiboard --format md
-python -X utf8 -m jlc_fabgate.cli audit fixtures/fixture3_fab_gate_traps --order fixtures/order_osp_trap.json --format md
-python -X utf8 -m jlc_fabgate.cli audit fixtures/fixture4_safety_guardrails --order fixtures/order_eco.json --format md
-python -X utf8 -m jlc_fabgate.cli audit fixtures/fixture5_fault_corrupt --format md
-python -X utf8 -m jlc_fabgate.cli audit fixtures/fixture5_fault_unknown_injection --format md
-python -X utf8 -m jlc_fabgate.cli audit fixtures/fixture6_dfm_geometry_traps --order fixtures/order_dfm_trap.json --format md
+# 4. 检视 6 类受控夹具 CLI 输出与退出码（0 / 2 / 3；pip install . / pip install -e . 后免 PYTHONPATH）
+jlc-fabgate audit fixtures/fixture1_small_2layer --order fixtures/order_eco.json --format md
+jlc-fabgate audit fixtures/fixture2_complex_4layer_multiboard --format md
+jlc-fabgate audit fixtures/fixture3_fab_gate_traps --order fixtures/order_osp_trap.json --format md
+jlc-fabgate audit fixtures/fixture4_safety_guardrails --order fixtures/order_eco.json --format md
+jlc-fabgate audit fixtures/fixture5_fault_corrupt --format md
+jlc-fabgate audit fixtures/fixture5_fault_unknown_injection --format md
+jlc-fabgate audit fixtures/fixture6_dfm_geometry_traps --order fixtures/order_dfm_trap.json --format md
 ```
