@@ -28,6 +28,7 @@ from .guardrails import (
     _extract_declared_rail_voltage,
     _net_looks_like_power_rail,
 )
+from .policy import GateDecision, decide_audit, decide_fab_gates
 from .validation import (
     DATA_TRUST_NOTICE,
     ensure_markdown_escaped,
@@ -362,6 +363,120 @@ def _schema_version_tuple(report: dict[str, Any]) -> tuple[int, int] | None:
     return (parts[0], parts[1] if len(parts) > 1 else 0)
 
 
+def _is_opt_nonneg_strict_int(val: Any) -> bool:
+    return val is None or (_is_strict_int(val) and val >= 0)
+
+
+def _validate_gate_decision_dict(
+    gd: Any,
+    *,
+    expected: GateDecision | None = None,
+) -> bool:
+    """Validate serialized ``GateDecision`` shape and optional parity with ``policy.py`` output."""
+    if not isinstance(gd, dict):
+        return False
+    gd_exit = gd.get("exit_code")
+    gd_status = gd.get("status")
+    if not _is_strict_int(gd_exit) or gd_exit not in ALLOWED_EXIT_CODES:
+        return False
+    if not isinstance(gd_status, str) or not gd_status.strip():
+        return False
+    gd_status_s = gd_status.strip()
+    if gd_status_s not in _EXIT_CODE_ALLOWED_STATUSES[gd_exit]:
+        return False
+
+    for rk in ("blocking_reasons", "review_reasons", "advisory_reasons"):
+        rval = gd.get(rk)
+        if rval is not None:
+            if not isinstance(rval, list) or not all(isinstance(item, dict) for item in rval):
+                return False
+
+    if gd_exit == 0 or gd_status_s == "ok":
+        for rk in ("blocking_reasons", "review_reasons"):
+            rval = gd.get(rk)
+            if rval is not None and len(rval) > 0:
+                return False
+
+    if expected is not None:
+        if gd_exit != expected.exit_code or gd_status_s != expected.status:
+            return False
+        if expected.blocking_reasons:
+            br = gd.get("blocking_reasons")
+            if not isinstance(br, list) or len(br) == 0:
+                return False
+        if expected.review_reasons:
+            rr = gd.get("review_reasons")
+            if not isinstance(rr, list) or len(rr) == 0:
+                return False
+
+    return True
+
+
+def _has_corrupt_policy_inputs(
+    *,
+    insp: dict[str, Any] | None,
+    fab_gates: Any,
+    pcb_dfm: Any,
+    guardrails: Any,
+    bom_cost: Any,
+) -> bool:
+    """Safely verify pillar container types and non-negative strict-int counters read by ``policy.py``."""
+    if insp is not None:
+        if "canvas" in insp and insp["canvas"] is not None and not isinstance(insp["canvas"], dict):
+            return True
+        if "warnings" in insp and insp["warnings"] is not None and not isinstance(insp["warnings"], list):
+            return True
+
+    if fab_gates is not None:
+        if not isinstance(fab_gates, dict):
+            return True
+        manuf = fab_gates.get("fab_manufacturability")
+        if manuf is not None:
+            if not isinstance(manuf, dict):
+                return True
+            notes = manuf.get("notes")
+            if notes is not None and not isinstance(notes, list):
+                return True
+        for section_key in ("free_pcb_coupon_2026", "economic_smt_2026"):
+            sec = fab_gates.get(section_key)
+            if sec is not None:
+                if not isinstance(sec, dict):
+                    return True
+                if not _is_opt_nonneg_strict_int(sec.get("review_count")):
+                    return True
+                findings = sec.get("findings")
+                if findings is not None and not isinstance(findings, list):
+                    return True
+
+    if isinstance(pcb_dfm, dict):
+        checks = pcb_dfm.get("checks")
+        if checks is not None and not isinstance(checks, list):
+            return True
+        ug = pcb_dfm.get("unverified_geometry")
+        if ug is not None:
+            if not isinstance(ug, dict):
+                return True
+            if not _is_opt_nonneg_strict_int(ug.get("unverified_outline_count")):
+                return True
+
+    if guardrails is not None:
+        if not isinstance(guardrails, dict):
+            return True
+        gsum = guardrails.get("summary")
+        if gsum is not None:
+            if not isinstance(gsum, dict):
+                return True
+            if not _is_opt_nonneg_strict_int(gsum.get("needs_review_count")):
+                return True
+
+    if isinstance(bom_cost, dict):
+        unk_reasons = bom_cost.get("unknown_reasons")
+        if unk_reasons is not None and not isinstance(unk_reasons, list):
+            return True
+
+    return False
+
+
 def _check_report_integrity(
     report: dict[str, Any],
     *,
@@ -369,7 +484,7 @@ def _check_report_integrity(
     exit_code: int,
     status: str,
 ) -> list[str]:
-    """Validate identity-source completeness and internal decision/evidence consistency (P1-02 & P1-03)."""
+    """Validate identity-source completeness and internal decision/evidence consistency (P1-02, P1-03, P1-E, P1-F)."""
     reasons: list[str] = []
 
     def _add(code: str) -> None:
@@ -382,7 +497,7 @@ def _check_report_integrity(
     has_non_empty_bi = isinstance(raw_bi, dict) and bool(raw_bi)
     is_normal_single_board = status in _NORMAL_SINGLE_BOARD_STATUSES
 
-    # P1-02: identity source completeness & cross-check
+    # P1-02 & P1-E: identity source completeness, non-empty verifiable board identity & cross-check
     if has_insp_key and insp is not None and not isinstance(insp, dict):
         _add("missing_or_invalid_inspection")
 
@@ -394,6 +509,13 @@ def _check_report_integrity(
                 _add("missing_or_invalid_inspection")
             elif not isinstance(insp.get("selected_board"), dict):
                 _add("missing_or_invalid_selected_board")
+            else:
+                insp_ident = _extract_identity_from_inspection(insp)
+                if not _has_board_identity(insp_ident):
+                    _add("missing_or_invalid_selected_board")
+                    _add("insufficient_board_identity")
+                elif not _has_verifiable_board_identity(insp_ident) or not _has_project_identity(insp_ident):
+                    _add("insufficient_board_identity")
         elif is_v12_plus and not isinstance(insp, dict):
             _add("missing_or_invalid_inspection")
 
@@ -405,7 +527,7 @@ def _check_report_integrity(
         elif insp.get("status") == "needs_board_selection" and _has_board_identity(bi_ident):
             _add("board_identity_inspection_conflict")
 
-    # P1-03: internal gate_decision & blocking-evidence consistency
+    # P1-03 & P1-F: internal gate_decision structure and unified policy.py pillar verification
     is_pass = exit_code == 0 or status == "ok"
     has_gd_key = "gate_decision" in report
     gd = report.get("gate_decision")
@@ -413,29 +535,68 @@ def _check_report_integrity(
     if is_v12_plus and not isinstance(gd, dict):
         _add("missing_or_invalid_gate_decision")
     elif has_gd_key and gd is not None:
-        if not isinstance(gd, dict):
+        if (
+            not _validate_gate_decision_dict(gd)
+            or gd["exit_code"] != exit_code
+            or gd["status"].strip() != status
+        ):
             _add("report_internal_inconsistency")
-        else:
-            gd_exit = gd.get("exit_code")
-            gd_status = gd.get("status")
-            if (
-                not _is_strict_int(gd_exit)
-                or gd_exit != exit_code
-                or not isinstance(gd_status, str)
-                or gd_status.strip() != status
-            ):
-                _add("report_internal_inconsistency")
-            elif is_pass:
-                for rk in ("blocking_reasons", "review_reasons"):
-                    rval = gd.get(rk)
-                    if rval is not None and (not isinstance(rval, list) or len(rval) > 0):
-                        _add("report_internal_inconsistency")
 
     if report.get("readonly_sha256_verified") is False and (status != "readonly_violation" or exit_code != 3):
         _add("report_internal_inconsistency")
 
+    fab_gates = report.get("fab_gates")
+    pcb_dfm = report.get("pcb_dfm")
+    guardrails = report.get("guardrails")
+    bom_cost = report.get("bom_cost")
+
+    if is_normal_single_board:
+        insp_dict = insp if isinstance(insp, dict) else None
+        if _has_corrupt_policy_inputs(
+            insp=insp_dict,
+            fab_gates=fab_gates,
+            pcb_dfm=pcb_dfm,
+            guardrails=guardrails,
+            bom_cost=bom_cost,
+        ):
+            _add("report_internal_inconsistency")
+        else:
+            expected_dec = decide_audit(
+                insp_dict,
+                fab_gates if isinstance(fab_gates, dict) else None,
+                pcb_dfm if isinstance(pcb_dfm, dict) else None,
+                guardrails if isinstance(guardrails, dict) else None,
+                bom_cost if isinstance(bom_cost, dict) else None,
+            )
+            has_all_four_pillars = all(
+                isinstance(p, dict) for p in (fab_gates, pcb_dfm, guardrails, bom_cost)
+            )
+            if expected_dec.exit_code != 0 and (
+                exit_code != expected_dec.exit_code or status != expected_dec.status
+            ):
+                _add("report_internal_inconsistency")
+            if is_v12_plus and has_all_four_pillars and (
+                exit_code != expected_dec.exit_code or status != expected_dec.status
+            ):
+                _add("report_internal_inconsistency")
+            if isinstance(gd, dict):
+                expected_gd = (
+                    expected_dec
+                    if (expected_dec.exit_code != 0 or (is_v12_plus and has_all_four_pillars))
+                    else None
+                )
+                if expected_gd is not None and not _validate_gate_decision_dict(gd, expected=expected_gd):
+                    _add("report_internal_inconsistency")
+            if isinstance(fab_gates, dict):
+                expected_fg_dec = decide_fab_gates(insp_dict, fab_gates)
+                fg_gd = fab_gates.get("gate_decision")
+                if is_v12_plus and not isinstance(fg_gd, dict):
+                    _add("report_internal_inconsistency")
+                elif "gate_decision" in fab_gates and fg_gd is not None:
+                    if not _validate_gate_decision_dict(fg_gd, expected=expected_fg_dec):
+                        _add("report_internal_inconsistency")
+
     if is_pass:
-        pcb_dfm = report.get("pcb_dfm")
         if isinstance(pcb_dfm, dict):
             dfm_st = pcb_dfm.get("status")
             if isinstance(dfm_st, str) and dfm_st.strip() == "FAIL":
@@ -454,7 +615,6 @@ def _check_report_integrity(
                             _add("report_internal_inconsistency")
                             break
 
-        fab_gates = report.get("fab_gates")
         if isinstance(fab_gates, dict):
             manuf = fab_gates.get("fab_manufacturability")
             if isinstance(manuf, dict) and manuf.get("manufacturable") in ("ineligible", "needs_review"):
@@ -531,6 +691,11 @@ def _has_project_identity(ident: dict[str, str | None]) -> bool:
 
 def _has_board_identity(ident: dict[str, str | None]) -> bool:
     return any(ident[k] for k in ("board_uuid", "selected_board_id", "board_name", "pcb_title", "pcb_file"))
+
+
+def _has_verifiable_board_identity(ident: dict[str, str | None]) -> bool:
+    """Require at least one non-empty key beyond ``selected_board_id`` (avoids shared ``b1`` collisions)."""
+    return any(ident[k] for k in _WEAK_BOARD_KEY_FIELDS)
 
 
 def _compare_board_identities(
@@ -725,10 +890,10 @@ _INCOMPARABLE_REASON_LABELS: dict[str, str] = {
     "unsupported_report_schema_version": "报告 Schema 主版本不受支持或两侧不兼容",
     "missing_board_identity": "报告缺少有效的顶层 board_identity 对象",
     "missing_or_invalid_inspection": "报告缺少有效的 inspection 对象或字段类型损坏",
-    "missing_or_invalid_selected_board": "正常单板报告的 inspection.selected_board 缺失或类型损坏",
+    "missing_or_invalid_selected_board": "正常单板报告的 inspection.selected_board 缺失、为空或类型损坏",
     "board_identity_inspection_conflict": "报告内 board_identity 与 inspection 关键身份字段冲突",
     "missing_or_invalid_gate_decision": "1.2+ 报告缺少有效的内部 gate_decision 对象",
-    "report_internal_inconsistency": "报告顶层状态/退出码与内部决策、DFM 或只读校验结果自相矛盾",
+    "report_internal_inconsistency": "报告顶层状态/退出码与内部决策、各支柱证据（policy.py 复核）或只读校验结果自相矛盾",
     "unselected_board": "存在未选定目标板卡的多板报告（needs_board_selection）",
     "insufficient_board_identity": "工程或板卡身份标识不足，无法确认是否为同一块板",
     "project_uuid_mismatch": "工程 project_uuid 不一致",
@@ -869,6 +1034,17 @@ def diff_gate_reports(
             identity_match = False
             identity_confidence = "none"
             incomparable_reasons = ["unselected_board"]
+        elif (
+            not _has_project_identity(b_ident)
+            or not _has_verifiable_board_identity(b_ident)
+            or not _has_project_identity(a_ident)
+            or not _has_verifiable_board_identity(a_ident)
+        ):
+            is_not_comparable = True
+            comparable = False
+            identity_match = False
+            identity_confidence = "none"
+            incomparable_reasons = ["insufficient_board_identity"]
         else:
             is_cross_project = True
             comparable = True
@@ -1113,7 +1289,14 @@ def diff_gate_reports(
             verdict_reason = f"报告不可比：{detail}（schema {safe_bv} vs {safe_av}）"
         else:
             verdict_reason = f"报告不可比：{detail} {pair_txt}"
-            if mode == "revision" and not integrity_reasons and not any_unselected and not before_fatal and not after_fatal:
+            if (
+                mode == "revision"
+                and not integrity_reasons
+                and not any_unselected
+                and not before_fatal
+                and not after_fatal
+                and "insufficient_board_identity" not in incomparable_reasons
+            ):
                 verdict_reason += "；若确需跨工程横向对照，请显式传入 comparison_mode='cross_project' / --mode cross_project"
     elif is_cross_project:
         verdict = "cross_project_comparison"
