@@ -9,9 +9,10 @@ on:
 jobs:
   test:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        python-version: ["3.12"]
+        python-version: ["3.12", "3.13"]
     runs-on: ${{ matrix.os }}
     env:
       PYTHONUTF8: "1"
@@ -36,9 +37,10 @@ jobs:
 
   wheel-isolated:
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-        python-version: ["3.12"]
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.12", "3.13"]
     runs-on: ${{ matrix.os }}
     env:
       PYTHONUTF8: "1"
@@ -59,6 +61,108 @@ jobs:
           import tempfile
           import venv
           import zipfile
+          from xml.sax.saxutils import escape as xml_escape
+
+          def col_letter(idx):
+              chars = []
+              while idx > 0:
+                  idx, rem = divmod(idx - 1, 26)
+                  chars.append(chr(ord("A") + rem))
+              return "".join(reversed(chars))
+
+          def make_inline_sheet_xml(rows):
+              ns_main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+              row_xml = []
+              for r_idx, vals in enumerate(rows, start=1):
+                  cells = []
+                  for c_idx, val in enumerate(vals, start=1):
+                      ref = f"{col_letter(c_idx)}{r_idx}"
+                      cells.append(
+                          f'<c r="{ref}" s="1" t="inlineStr"><is><t xml:space="preserve">{xml_escape(val)}</t></is></c>'
+                      )
+                  row_xml.append(f'<row r="{r_idx}">{"".join(cells)}</row>')
+              return (
+                  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                  f'<worksheet xmlns="{ns_main}"><sheetData>{"".join(row_xml)}</sheetData></worksheet>'
+              ).encode("utf-8")
+
+          def write_synthetic_pcb_xlsx(dest):
+              ns_main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+              ns_rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+              ns_pkg_rel = "http://schemas.openxmlformats.org/package/2006/relationships"
+              ns_ct = "http://schemas.openxmlformats.org/package/2006/content-types"
+              s1_rows = [
+                  ["嘉立创 PCB DFM 检查报告"],
+                  ["检查时间", "2026/12/25 13:44:10"],
+                  ["板材", "FR4"],
+                  ["板厚", "1.6mm"],
+                  ["检查结果", "通过"],
+                  ["错误数量", "0"],
+                  ["警告数量", "0"],
+                  [],
+                  ["编号", "检测项目", "标准值", "实际值", "结果"],
+                  ["1", "板材类型", "FR4 / HDI板 / 高频板 / 铝基板 / 铜基板", "FR4", "OK"],
+                  ["2", "层数", "1-64层", "2层", "OK"],
+                  ["3", "纵横尺寸", "3x3 - 670x600mm", "50.25x40.25mm", "OK"],
+                  ["4", "板厚", "0.4-4.8mm", "1.6mm", "OK"],
+                  ["5", "外层铜厚", "（1oz，2oz）", "1oz", "OK"],
+                  ["6", "内层铜厚", "无内层", "无内层", "OK"],
+                  ["7", "过孔类型", "仅通孔", "通孔 2", "OK"],
+                  ["8", "钻孔直径", "0.15-6.3mm (双面板)", "0.305-1.100mm", "OK"],
+                  ["9", "过孔/焊盘外径", "最小0.25mm", "最小0.610mm", "OK"],
+                  ["10", "有铜槽孔", "最小槽宽0.5mm, 槽长1mm", "无槽孔", "OK"],
+                  ["11", "无铜槽孔", "最小槽宽1mm", "无槽孔", "OK"],
+                  ["12", "最小线宽", "最小0.1mm (单双面板)", "最小0.254mm", "OK"],
+                  ["13", "最小线距", "最小0.1mm (单双面板)", "线对线0.176mm", "OK"],
+                  ["14", "焊盘/过孔到线间距", "最小0.1mm", "最小0.155mm", "OK"],
+                  ["15", "有铜插件焊盘焊环", "建议≥0.25 / 极限0.18mm(双面板)", "最小0.350mm", "OK"],
+                  ["16", "无铜插件焊盘焊环", "建议≥0.45mm", "无无铜插件焊盘", "OK"],
+                  ["17", "BGA焊盘", "直径≥0.2 / 到线≥0.1mm", "无BGA焊盘", "OK"],
+                  ["18", "丝印字符", "高度≥0.8mm, 粗细≥0.15mm", "检查12个字符,最小高度1.143/粗细0.152mm", "OK"],
+              ]
+              s2_rows = [["编号", "坐标", "原因"], ["无违规项,全部通过", "", ""]]
+              content_types = (
+                  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                  f'<Types xmlns="{ns_ct}">'
+                  '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                  '<Default Extension="xml" ContentType="application/xml"/>'
+                  '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+                  '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+                  "</Types>"
+              ).encode("utf-8")
+              root_rels = (
+                  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                  f'<Relationships xmlns="{ns_pkg_rel}">'
+                  f'<Relationship Id="rId1" Type="{ns_rel}/officeDocument" Target="xl/workbook.xml"/>'
+                  "</Relationships>"
+              ).encode("utf-8")
+              workbook_xml = (
+                  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                  f'<workbook xmlns="{ns_main}" xmlns:r="{ns_rel}"><sheets>'
+                  '<sheet name="检查结果" sheetId="1" r:id="rId1"/>'
+                  '<sheet name="违规明细" sheetId="2" r:id="rId2"/>'
+                  "</sheets></workbook>"
+              ).encode("utf-8")
+              workbook_rels_xml = (
+                  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                  f'<Relationships xmlns="{ns_pkg_rel}">'
+                  f'<Relationship Id="rId1" Type="{ns_rel}/worksheet" Target="worksheets/sheet1.xml"/>'
+                  f'<Relationship Id="rId2" Type="{ns_rel}/worksheet" Target="worksheets/sheet2.xml"/>'
+                  f'<Relationship Id="rId3" Type="{ns_rel}/styles" Target="styles.xml"/>'
+                  "</Relationships>"
+              ).encode("utf-8")
+              styles_xml = (
+                  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                  f'<styleSheet xmlns="{ns_main}"/>'
+              ).encode("utf-8")
+              with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                  zf.writestr("[Content_Types].xml", content_types)
+                  zf.writestr("_rels/.rels", root_rels)
+                  zf.writestr("xl/workbook.xml", workbook_xml)
+                  zf.writestr("xl/_rels/workbook.xml.rels", workbook_rels_xml)
+                  zf.writestr("xl/styles.xml", styles_xml)
+                  zf.writestr("xl/worksheets/sheet1.xml", make_inline_sheet_xml(s1_rows))
+                  zf.writestr("xl/worksheets/sheet2.xml", make_inline_sheet_xml(s2_rows))
 
           repo_root = pathlib.Path.cwd().resolve()
           with tempfile.TemporaryDirectory(prefix="fabgate-wheel-ci-") as tmp_str:
@@ -75,6 +179,7 @@ jobs:
                   names = zf.namelist()
               assert "jlc_fabgate/data/rules_2026_cn.json" in names, f"Missing rules in wheel: {names}"
               assert "jlc_fabgate/data/catalog_snapshot.sqlite" in names, f"Missing catalog in wheel: {names}"
+              assert "jlc_fabgate/jlc_dfm_report.py" in names, f"Missing jlc_dfm_report.py in wheel: {names}"
               forbidden = [
                   n for n in names
                   if "catalog_seed_cn.json" in n or n.startswith("fixtures/") or n.startswith("tests/")
@@ -147,6 +252,51 @@ jobs:
               dfm_data = json.loads(dfm_run.stdout)
               assert dfm_data["status"] == "FAIL", f"Unexpected DFM status: {dfm_data['status']}"
 
+              order_cfg = json.loads((work_dir / "order_eco.json").read_text(encoding="utf-8"))
+              synthetic_xlsx = work_dir / "synthetic_pcb.xlsx"
+              write_synthetic_pcb_xlsx(synthetic_xlsx)
+
+              jlc_audit_run = subprocess.run(
+                  [
+                      str(cli_exe),
+                      "audit",
+                      "fixture1_small_2layer",
+                      "--order",
+                      "order_eco.json",
+                      "--jlc-dfm-report",
+                      "synthetic_pcb.xlsx",
+                      "--format",
+                      "json",
+                  ],
+                  cwd=work_dir,
+                  env=clean_env,
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+              )
+              assert jlc_audit_run.returncode == 0, jlc_audit_run.stderr
+              cli_jlc_audit = json.loads(jlc_audit_run.stdout)
+              jlc_meta = cli_jlc_audit["jlc_dfm_reports"]
+              assert jlc_meta["provided"] is True, jlc_meta
+              assert jlc_meta["binding_status"] == "unbound_reference_only", jlc_meta
+              assert jlc_meta["affects_exit_code"] is False, jlc_meta
+              assert jlc_meta["can_override_local"] is False, jlc_meta
+              assert jlc_meta["cross_checks"][0]["dimensions"]["status"] == "likely_outline_stroke_bbox_delta", jlc_meta["cross_checks"]
+
+              audit_a_path = work_dir / "audit_a.json"
+              audit_a_path.write_text(json.dumps(cli_audit, ensure_ascii=False), encoding="utf-8")
+              diff_run = subprocess.run(
+                  [str(cli_exe), "diff", "audit_a.json", "audit_a.json", "--format", "json"],
+                  cwd=work_dir,
+                  env=clean_env,
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+              )
+              assert diff_run.returncode == 0, diff_run.stderr
+              diff_data = json.loads(diff_run.stdout)
+              assert diff_data["verdict"] == "unchanged", diff_data
+
               reqs = [
                   {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
                   {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
@@ -158,7 +308,21 @@ jobs:
                           "name": "audit_board",
                           "arguments": {
                               "project_path": "fixture1_small_2layer",
-                              "order_config": json.loads((work_dir / "order_eco.json").read_text(encoding="utf-8")),
+                              "order_config": order_cfg,
+                              "format": "json",
+                          },
+                      },
+                  },
+                  {
+                      "jsonrpc": "2.0",
+                      "id": 4,
+                      "method": "tools/call",
+                      "params": {
+                          "name": "audit_board",
+                          "arguments": {
+                              "project_path": "fixture1_small_2layer",
+                              "order_config": order_cfg,
+                              "jlc_dfm_reports": ["synthetic_pcb.xlsx"],
                               "format": "json",
                           },
                       },
@@ -175,11 +339,15 @@ jobs:
               )
               assert mcp_run.returncode == 0, mcp_run.stderr
               resps = [json.loads(line) for line in mcp_run.stdout.strip().splitlines()]
-              assert len(resps) == 3
+              assert len(resps) == 4
               tools = [t["name"] for t in resps[1]["result"]["tools"]]
               assert len(tools) == 7, tools
               assert resps[2]["result"]["isError"] is False
               assert resps[2]["result"]["_meta"]["exit_code"] == 0
               mcp_audit = json.loads(resps[2]["result"]["content"][0]["text"])
               assert cli_audit == mcp_audit, "CLI and MCP audit outputs diverged in isolated wheel install"
+              assert resps[3]["result"]["isError"] is False
+              assert resps[3]["result"]["_meta"]["exit_code"] == 0
+              mcp_jlc_audit = json.loads(resps[3]["result"]["content"][0]["text"])
+              assert cli_jlc_audit == mcp_jlc_audit, "CLI and MCP JLC DFM audit outputs diverged in isolated wheel install"
               print("WHEEL_ISOLATED_OK:", whl.name, len(names), "entries")

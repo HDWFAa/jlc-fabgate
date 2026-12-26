@@ -60,7 +60,7 @@ function createDfmScenes(viewer) {
       pads(top)+
       (after ? group(0,0,
         trace("M110 207V117m-10 10 10-10 10 10",mint,3,step(z,0,.8))+
-        label(110,242,"内移","bold",mint)+label(110,270,two(shift)+" mm","sm bold",mint),z):
+        label(110,242,"间距净增","bold",mint)+label(110,270,"+"+two(shift)+" mm","sm bold",mint),z):
         repeat(2,i=>group(0,0,box(160+i*160,top-6,92,92,"none",5,c,2.7),focus)))+
       group(0,0,segment(408,foot,536,foot,c,2)+segment(464,edge,536,edge,c,2),measure)+
       dimension(501,foot,edge,c,measure)+

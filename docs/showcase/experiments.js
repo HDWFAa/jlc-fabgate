@@ -31,7 +31,7 @@ function replayStages() {
         ["板框 · 电源", "闭合缺口，走线加宽至 34 mil"],
         ["SIG_BROKEN", "补线至 R2.1"]
       ],
-      note: "J1 的两个焊盘各报了一次错。这里展示对照板采用的改法，FabGate 只提供建议，不写回工程。",
+      note: "J1 的两个焊盘（0.15 mm）与相连的两段 GND 走线（0.252 mm）均低于 0.30 mm 红线，加上板框缺口、电源线过流与 SIG_BROKEN 断路共 7 条。FabGate 仅输出只读建议，不写回源工程。",
       source: "初检返回的 P0 任务原文。这里读取第一次调用的结果，改板由外部完成。",
       data: {agent_actions: before.agent_actions.filter(item => item.priority === "P0_BLOCKER")}
     },
