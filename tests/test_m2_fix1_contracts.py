@@ -644,7 +644,7 @@ class M2Fix1ContractsTest(unittest.TestCase):
                         "warning_count": 1,
                         "items": _default_pcb_items(
                             dims="50.00x40.00mm",
-                            item_overrides={15: ("焊环", "≥0.25", "0.20", "警告")},
+                            item_overrides={15: ("有铜插件焊盘焊环", "≥0.25", "0.20", "警告")},
                         ),
                         "violations": [["1", "(1,1)", "警告"]],
                     },
@@ -657,7 +657,7 @@ class M2Fix1ContractsTest(unittest.TestCase):
                         "warning_count": 1,
                         "items": _default_pcb_items(
                             dims="50.00x40.00mm",
-                            item_overrides={15: ("焊环", "≥0.25", "0.20", "警告")},
+                            item_overrides={15: ("有铜插件焊盘焊环", "≥0.25", "0.20", "警告")},
                         ),
                         "violations": [["1", "(1,1)", "警告"]],
                     },
@@ -683,7 +683,7 @@ class M2Fix1ContractsTest(unittest.TestCase):
                         "warning_count": 2,
                         "items": _default_pcb_items(
                             dims="50.00x40.00mm",
-                            item_overrides={15: ("焊环", "≥0.25", "0.20", "警告")},
+                            item_overrides={15: ("有铜插件焊盘焊环", "≥0.25", "0.20", "警告")},
                         ),
                         "violations": [["1", "(1,1)", "警告"]],
                     },

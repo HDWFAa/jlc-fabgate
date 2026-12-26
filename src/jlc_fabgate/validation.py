@@ -275,6 +275,47 @@ def _is_finite_real(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
 
 
+def normalize_rail_map(
+    mapping: Any,
+    *,
+    field_name: str,
+    non_negative: bool = False,
+) -> dict[str, float]:
+    """Normalize a rail voltage/current mapping to sorted uppercase keys and finite floats.
+
+    Rejects non-dict values (except None -> {}), blank/non-string keys, non-finite/bool/non-numeric
+    values, negative values when `non_negative=True`, and conflicting values for keys that collide
+    after `strip().upper()`. Identical normalized values (including -0.0 vs 0) are deduplicated.
+    """
+    if mapping is None:
+        return {}
+    if not isinstance(mapping, dict):
+        value_desc = "网名→非负有限电流A" if non_negative else "网名→有限数值"
+        raise ValueError(f"{field_name} 必须是 JSON 对象（{value_desc}），当前类型：{type(mapping).__name__}")
+
+    seen: dict[str, tuple[str, float]] = {}
+    for k, v in mapping.items():
+        if not isinstance(k, str) or not k.strip():
+            raise ValueError(f"{field_name} 键必须是非空字符串，当前值：{k!r}")
+        if not _is_finite_real(v):
+            raise ValueError(f"{field_name}[{k!r}] 必须是有限数值，当前值：{v!r}")
+        val = float(v)
+        if non_negative and val < 0.0:
+            raise ValueError(f"{field_name}[{k!r}] 必须是非负有限数值，当前值：{v!r}")
+        norm_val = 0.0 if val == 0.0 else val
+        canon = k.strip().upper()
+        if canon in seen:
+            prev_key, prev_val = seen[canon]
+            if prev_val != norm_val:
+                raise ValueError(
+                    f"{field_name} 存在等价轨名异值冲突（规范化轨名 '{canon}'）："
+                    f"{prev_key!r}={prev_val} 与 {k!r}={norm_val}"
+                )
+            continue
+        seen[canon] = (k, norm_val)
+    return {canon: val for canon, (_raw_k, val) in sorted(seen.items())}
+
+
 def validate_project_path(raw: Any) -> str:
     """Validate project_path input from CLI/MCP callers."""
     if isinstance(raw, Path):
@@ -513,36 +554,18 @@ def validate_order_config(order_config: Any, *, strict: bool = True) -> dict[str
                 raise ValueError(f"order_config.{key} 必须是大于 0 的有限数值，当前值：{val!r}")
 
     if "rail_voltages" in out:
-        rv = out["rail_voltages"]
-        if rv is None:
-            out["rail_voltages"] = {}
-        elif not isinstance(rv, dict):
-            raise ValueError(
-                f"order_config.rail_voltages 必须是 JSON 对象（网名→电压），当前类型：{type(rv).__name__}"
-            )
-        else:
-            for k, v in rv.items():
-                if not isinstance(k, str) or not k.strip():
-                    raise ValueError(f"order_config.rail_voltages 键必须是非空字符串，当前值：{k!r}")
-                if not _is_finite_real(v):
-                    raise ValueError(f"order_config.rail_voltages[{k!r}] 必须是有限数值，当前值：{v!r}")
+        out["rail_voltages"] = normalize_rail_map(
+            out["rail_voltages"],
+            field_name="order_config.rail_voltages",
+            non_negative=False,
+        )
 
     if "rail_currents_a" in out:
-        rc = out["rail_currents_a"]
-        if rc is None:
-            out["rail_currents_a"] = {}
-        elif not isinstance(rc, dict):
-            raise ValueError(
-                f"order_config.rail_currents_a 必须是 JSON 对象（网名→电流A），当前类型：{type(rc).__name__}"
-            )
-        else:
-            for k, v in rc.items():
-                if not isinstance(k, str) or not k.strip():
-                    raise ValueError(f"order_config.rail_currents_a 键必须是非空字符串，当前值：{k!r}")
-                if not _is_finite_real(v) or float(v) < 0.0:
-                    raise ValueError(
-                        f"order_config.rail_currents_a[{k!r}] 必须是非负有限数值，当前值：{v!r}"
-                    )
+        out["rail_currents_a"] = normalize_rail_map(
+            out["rail_currents_a"],
+            field_name="order_config.rail_currents_a",
+            non_negative=True,
+        )
 
     if "actual_quote" in out and out["actual_quote"] is not None:
         aq = out["actual_quote"]

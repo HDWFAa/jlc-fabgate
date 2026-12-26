@@ -15,7 +15,7 @@ import re
 from typing import Any
 
 from .catalog import describe_freshness_note, is_part_fresh_verified, is_part_verified
-from .validation import validate_order_config
+from .validation import normalize_rail_map, validate_order_config
 
 SENSITIVE_PIN_TOKENS = {
     "FB",
@@ -45,7 +45,7 @@ SENSITIVE_NET_RE = re.compile(
     re.IGNORECASE,
 )
 
-LDO_1117_RE = re.compile(r"(?<![A-Z])(AMS|LM|LD|AZ|AS|AP|NCP)[-\s]?1117", re.IGNORECASE)
+LDO_1117_RE = re.compile(r"(?<![A-Z0-9])(AMS|LM|LD|AZ|AS|AP|NCP)[-\s]?1117(?!\d)", re.IGNORECASE)
 CRYSTAL_DEV_RE = re.compile(r"(XTAL|晶振|谐振器|XL2SI|X3225|X3215|HC-?49|OSCILLATOR)", re.IGNORECASE)
 GROUND_NET_RE = re.compile(r"^(GND|AGND|DGND|PGND|VSS|GND_.*|.*_GND)$", re.IGNORECASE)
 POWER_RAIL_NET_RE = re.compile(r"^(\+?\d+(?:\.\d+)?V\d*|V(?:CC|DD|BUS|BAT|IN|SYS|RAW|MOT|OUT|CORE|REF|CL|CAP|EE|PP)\w*|\d+V\d+)$", re.IGNORECASE)
@@ -96,18 +96,33 @@ def _is_rc_component(comp: dict[str, Any], cat_entry: dict[str, Any] | None) -> 
 def _extract_declared_rail_voltage(net_name: str, user_rails: dict[str, float]) -> float | None:
     """Extract explicitly declared signed potential (V) from net name or user rail map.
 
+    Checks all keys equivalent to `net_name.strip().upper()` to reject conflicting values
+    regardless of dictionary insertion order.
     Only treats `-` as a negative sign at the start of the net name or immediately after
     `_`, `/`, or whitespace (so names like `VCC-5V` remain positive +5.0 V).
     Never guesses unlabeled nets (returns None).
     """
-    if net_name in user_rails:
-        val = float(user_rails[net_name])
-        return 0.0 if val == 0.0 else val
     upper = net_name.strip().upper()
+    matched_key: str | None = None
+    matched_val: float | None = None
     for k, v in user_rails.items():
+        if not isinstance(k, str) or not k.strip():
+            continue
         if k.strip().upper() == upper:
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+                raise ValueError(f"rail_voltages[{k!r}] 必须是有限数值，当前值：{v!r}")
             val = float(v)
-            return 0.0 if val == 0.0 else val
+            norm_val = 0.0 if val == 0.0 else val
+            if matched_val is not None and matched_val != norm_val:
+                raise ValueError(
+                    f"rail_voltages 存在等价轨名异值冲突（规范化轨名 '{upper}'）："
+                    f"{matched_key!r}={matched_val} 与 {k!r}={norm_val}"
+                )
+            if matched_val is None:
+                matched_key = k
+                matched_val = norm_val
+    if matched_val is not None:
+        return matched_val
     if GROUND_NET_RE.match(upper):
         return 0.0
     # Handle explicit negative fractional rail notation (e.g. -3V3, -1V8, VEE_-3V3, PWR_-1V8)
@@ -221,11 +236,11 @@ def check_safety_guardrails(
     if type(eco_extended_fee_fen) is not int or eco_extended_fee_fen < 0:
         raise ValueError(f"eco_extended_fee_fen 必须是非负整数（分），当前值：{eco_extended_fee_fen!r}")
     order = validate_order_config(order_config)
-    user_rails: dict[str, float] = {}
-    for k, v in (order.get("rail_voltages") or {}).items():
-        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
-            raise ValueError(f"rail_voltages[{k!r}] 必须是有限数值，当前值：{v!r}")
-        user_rails[str(k)] = float(v)
+    user_rails = normalize_rail_map(
+        order.get("rail_voltages"),
+        field_name="order_config.rail_voltages",
+        non_negative=False,
+    )
     overrides = {k.strip().upper(): v.strip().lower() for k, v in (overrides or {}).items()}
 
     components = board_inspection.get("components", [])

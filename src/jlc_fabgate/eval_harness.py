@@ -28,11 +28,29 @@ from .guardrails import (
     _extract_declared_rail_voltage,
     _net_looks_like_power_rail,
 )
-from .jlc_dfm_report import compute_jlc_dfm_reports_sha256
+from .jlc_dfm_report import (
+    CANONICAL_ITEM_NAMES,
+    _EPS as _JLC_EPS,
+    _EXPECTED_ITEM_COUNTS as _JLC_DFM_EXPECTED_ITEM_COUNTS,
+    _ITEM_RESULT_MAP as _JLC_ITEM_RESULT_MAP,
+    _REQUIRED_METADATA_KEYS as _JLC_REQUIRED_METADATA_KEYS,
+    _RESULT_META_MAP as _JLC_RESULT_META_MAP,
+    _SMT_STANDARD_MAP as _JLC_SMT_STANDARD_MAP,
+    _THICKNESS_TOL_MM as _JLC_THICKNESS_TOL_MM,
+    classify_dimensions_cross_check,
+    compute_jlc_dfm_reports_sha256,
+    is_valid_jlc_item_name,
+    normalize_jlc_item_name,
+    parse_jlc_dimensions_mm,
+    parse_jlc_layers,
+    parse_jlc_mounting_sides,
+    parse_jlc_thickness_mm,
+)
 from .policy import GateDecision, decide_audit, decide_fab_gates
 from .validation import (
     DATA_TRUST_NOTICE,
     ensure_markdown_escaped,
+    normalize_rail_map,
     sanitize_markdown_code,
     sanitize_untrusted_text,
     validate_order_config,
@@ -86,7 +104,6 @@ _OPTIONAL_EVALUATION_CONTEXT_FIELDS: tuple[str, ...] = ("jlc_dfm_reports_sha256"
 _JLC_DFM_BINDING_STATUSES: frozenset[str] = frozenset(
     {"not_provided", "unbound_reference_only", "verified_bound", "binding_mismatch"}
 )
-_JLC_DFM_EXPECTED_ITEM_COUNTS: dict[str, int] = {"pcb": 18, "smt": 7}
 _JLC_DFM_REPORT_TYPES: frozenset[str] = frozenset({"pcb", "smt"})
 _JLC_DFM_RESULT_STATUSES: frozenset[str] = frozenset({"pass", "fail"})
 _JLC_DFM_ITEM_STATUSES: frozenset[str] = frozenset({"ok", "warning", "error"})
@@ -96,9 +113,23 @@ _JLC_DFM_DIM_STATUSES: frozenset[str] = frozenset(
 _JLC_DFM_MATCH_STATUSES: frozenset[str] = frozenset({"match", "mismatch", "missing_data"})
 _JLC_DFM_MS_STATUSES: frozenset[str] = frozenset({"match", "mismatch", "missing_data", "skipped_local_none"})
 _JLC_DFM_POS_INT_STR_RE = re.compile(r"^[1-9][0-9]*$")
+_JLC_DFM_NON_NEG_INT_STR_RE = re.compile(r"^[0-9]+$")
+_ALLOWED_MOUNTING_SIDES_SET: frozenset[str] = frozenset({"top", "bottom", "both", "none"})
 _GUARDRAIL_ITEM_STATES: frozenset[str] = frozenset({"CANDIDATE", "NEEDS_REVIEW", "BLOCKED", "ALREADY_BASIC"})
 _BOM_COST_STATUSES: frozenset[str] = frozenset({"ok", "unknown"})
+_BOM_NON_NEG_INT_FIELDS: tuple[str, ...] = (
+    "eco_subtotal_fen",
+    "eco_after_safe_swap_fen",
+    "std_subtotal_fen",
+    "std_start_for_sides_fen",
+    "total_safe_saving_fen",
+    "conditional_saving_fen",
+    "eco_after_conditional_swap_fen",
+    "eliminable_extended_parts",
+    "conditional_eliminable_parts",
+)
 _DFM_STATUSES: frozenset[str] = frozenset({"PASS", "WARN", "FAIL"})
+_DFM_FINDING_SEVERITIES: frozenset[str] = frozenset({"fail", "warn", "info"})
 _FAB_GATE_STATUSES: frozenset[str] = frozenset({"eligible", "needs_review", "ineligible"})
 _FAB_FINDING_SEVERITIES: frozenset[str] = frozenset({"error", "warning", "info"})
 _REASON_BUCKET_SEVERITIES: tuple[tuple[str, str], ...] = (
@@ -547,10 +578,18 @@ def _validate_jlc_dfm_reports_section(
     seen_types: set[str] = set()
     seen_shas: set[str] = set()
     rep_keys: set[tuple[str, str]] = set()
+    rep_by_key: dict[tuple[str, str], dict[str, Any]] = {}
     total_errors = 0
     total_warnings = 0
     total_violations = 0
     sha_entries: list[dict[str, str]] = []
+
+    def _opt_float_close(a: Any, b: Any, tol: float = 1e-6) -> bool:
+        if a is None and b is None:
+            return True
+        if _is_finite_real(a) and _is_finite_real(b):
+            return abs(float(a) - float(b)) <= tol
+        return False
 
     for rep in reports:
         if not isinstance(rep, dict):
@@ -567,19 +606,66 @@ def _validate_jlc_dfm_reports_section(
         if fsha_norm in seen_shas:
             return False
         seen_shas.add(fsha_norm)
-        rep_keys.add((rtype, fsha_norm))
+        rep_pair = (rtype, fsha_norm)
+        rep_keys.add(rep_pair)
+        rep_by_key[rep_pair] = rep
         sha_entries.append({"report_type": rtype, "file_sha256": fsha_norm})
 
         res_status = rep.get("result_status")
         if not isinstance(res_status, str) or res_status not in _JLC_DFM_RESULT_STATUSES:
+            return False
+        res_label = rep.get("result_label")
+        if not isinstance(res_label, str) or _JLC_RESULT_META_MAP.get(res_label.strip()) != res_status:
             return False
         err_cnt = rep.get("error_count")
         warn_cnt = rep.get("warning_count")
         if not _is_strict_int(err_cnt) or err_cnt < 0 or not _is_strict_int(warn_cnt) or warn_cnt < 0:
             return False
 
+        meta = rep.get("metadata")
+        if not isinstance(meta, dict):
+            return False
+        req_meta_keys = _JLC_REQUIRED_METADATA_KEYS[rtype]
+        for mk in req_meta_keys:
+            mv = meta.get(mk)
+            if not isinstance(mv, str) or not mv.strip():
+                return False
+        if _JLC_RESULT_META_MAP.get(meta["检查结果"].strip()) != res_status:
+            return False
+        meta_err_s = meta["错误数量"].strip()
+        meta_warn_s = meta["警告数量"].strip()
+        if not _JLC_DFM_NON_NEG_INT_STR_RE.fullmatch(meta_err_s) or int(meta_err_s) != err_cnt:
+            return False
+        if not _JLC_DFM_NON_NEG_INT_STR_RE.fullmatch(meta_warn_s) or int(meta_warn_s) != warn_cnt:
+            return False
+
+        if rtype == "pcb":
+            meta_thick_mm = parse_jlc_thickness_mm(meta["板厚"].strip())
+            rep_thick_mm = rep.get("thickness_mm")
+            if meta_thick_mm is not None:
+                if (
+                    not _is_finite_real(rep_thick_mm)
+                    or float(rep_thick_mm) <= 0.0
+                    or abs(meta_thick_mm - float(rep_thick_mm)) > _JLC_THICKNESS_TOL_MM + _JLC_EPS
+                ):
+                    return False
+            elif rep_thick_mm is not None:
+                return False
+            rep_mat = rep.get("board_material")
+            if not isinstance(rep_mat, str) or rep_mat.strip().casefold() != meta["板材"].strip().casefold():
+                return False
+        elif rtype == "smt":
+            meta_std = meta["使用标准"].strip()
+            rep_std_lbl = rep.get("smt_standard_label")
+            if not isinstance(rep_std_lbl, str) or rep_std_lbl.strip() != meta_std:
+                return False
+            mapped_std = _JLC_SMT_STANDARD_MAP.get(meta_std)
+            if rep.get("smt_standard") != mapped_std:
+                return False
+
+        expected_item_count = _JLC_DFM_EXPECTED_ITEM_COUNTS[rtype]
         items = rep.get("items")
-        if not isinstance(items, list) or len(items) != _JLC_DFM_EXPECTED_ITEM_COUNTS[rtype]:
+        if not isinstance(items, list) or len(items) != expected_item_count:
             return False
         actual_item_err = 0
         actual_item_warn = 0
@@ -590,21 +676,75 @@ def _validate_jlc_dfm_reports_section(
             ist = it.get("status")
             if not isinstance(ist, str) or ist not in _JLC_DFM_ITEM_STATUSES:
                 return False
-            if "index" in it:
-                raw_idx = it["index"]
-                if _is_strict_int(raw_idx) and raw_idx > 0:
-                    idx_val = raw_idx
-                elif isinstance(raw_idx, str) and _JLC_DFM_POS_INT_STR_RE.fullmatch(raw_idx.strip()):
-                    idx_val = int(raw_idx.strip())
-                else:
+            it_res_lbl = it.get("result_label")
+            if not isinstance(it_res_lbl, str) or _JLC_ITEM_RESULT_MAP.get(it_res_lbl.strip()) != ist:
+                return False
+            if "index" not in it:
+                return False
+            raw_idx = it["index"]
+            if _is_strict_int(raw_idx) and raw_idx > 0:
+                idx_val = raw_idx
+            elif isinstance(raw_idx, str) and _JLC_DFM_POS_INT_STR_RE.fullmatch(raw_idx.strip()):
+                idx_val = int(raw_idx.strip())
+            else:
+                return False
+            if idx_val in seen_item_indices or not (1 <= idx_val <= expected_item_count):
+                return False
+            seen_item_indices.add(idx_val)
+
+            it_name = it.get("item")
+            if not isinstance(it_name, str) or not is_valid_jlc_item_name(rtype, idx_val, it_name):
+                return False
+            it_actual = it.get("actual")
+            if not isinstance(it_actual, str) or not it_actual.strip():
+                return False
+            it_actual_s = it_actual.strip()
+
+            canon_name = normalize_jlc_item_name(CANONICAL_ITEM_NAMES[rtype][idx_val])
+            if canon_name == "层数":
+                parsed_layers = parse_jlc_layers(it_actual_s)
+                if parsed_layers is None:
+                    if rep.get("layers_count") is not None:
+                        return False
+                elif not _is_strict_int(rep.get("layers_count")) or rep.get("layers_count") != parsed_layers:
                     return False
-                if idx_val in seen_item_indices:
+            elif canon_name == "板厚":
+                parsed_thick = parse_jlc_thickness_mm(it_actual_s)
+                rep_thick = rep.get("thickness_mm")
+                if parsed_thick is None:
+                    if rep_thick is not None:
+                        return False
+                    if rtype == "pcb" and it_actual_s.casefold() != meta["板厚"].strip().casefold():
+                        return False
+                elif not _is_finite_real(rep_thick) or abs(parsed_thick - float(rep_thick)) > 1e-6:
                     return False
-                seen_item_indices.add(idx_val)
+            elif canon_name == "纵横尺寸":
+                parsed_w, parsed_h = parse_jlc_dimensions_mm(it_actual_s)
+                rep_w, rep_h = rep.get("width_mm"), rep.get("height_mm")
+                if parsed_w is None or parsed_h is None:
+                    if rep_w is not None or rep_h is not None:
+                        return False
+                elif (
+                    not _is_finite_real(rep_w)
+                    or not _is_finite_real(rep_h)
+                    or abs(parsed_w - float(rep_w)) > 1e-6
+                    or abs(parsed_h - float(rep_h)) > 1e-6
+                ):
+                    return False
+            elif canon_name == "焊接面" and rtype == "smt":
+                if rep.get("mounting_sides") != parse_jlc_mounting_sides(it_actual_s):
+                    return False
+            elif canon_name == "板材类型" and rtype == "pcb":
+                if it_actual_s.casefold() != meta["板材"].strip().casefold():
+                    return False
+
             if ist == "error":
                 actual_item_err += 1
             elif ist == "warning":
                 actual_item_warn += 1
+
+        if seen_item_indices != set(range(1, expected_item_count + 1)):
+            return False
 
         if err_cnt != actual_item_err or warn_cnt != actual_item_warn:
             return False
@@ -650,9 +790,10 @@ def _validate_jlc_dfm_reports_section(
         if not isinstance(cc_sha, str) or not _SHA256_HEX_RE.fullmatch(cc_sha):
             return False
         cc_pair = (cc_rtype, cc_sha.lower())
-        if cc_pair in cc_keys:
+        if cc_pair in cc_keys or cc_pair not in rep_by_key:
             return False
         cc_keys.add(cc_pair)
+        rep_obj = rep_by_key[cc_pair]
 
         dim = cc.get("dimensions")
         ly = cc.get("layers")
@@ -672,6 +813,59 @@ def _validate_jlc_dfm_reports_section(
         if not isinstance(th_st, str) or th_st not in _JLC_DFM_MATCH_STATUSES:
             return False
 
+        # Cross-section physical value & status recomputation against matched report
+        off_ly = ly.get("official_layers_count")
+        fab_ly = ly.get("fabgate_declared_copper_count")
+        if off_ly is not None and not _is_strict_int(off_ly):
+            return False
+        if fab_ly is not None and (not _is_strict_int(fab_ly) or fab_ly <= 0):
+            return False
+        if off_ly != rep_obj.get("layers_count"):
+            return False
+        exp_ly_st = (
+            "missing_data"
+            if (off_ly is None or fab_ly is None)
+            else ("match" if off_ly == fab_ly else "mismatch")
+        )
+        if ly_st != exp_ly_st:
+            return False
+
+        off_th = th.get("official_thickness_mm")
+        fab_th = th.get("fabgate_thickness_mm")
+        if fab_th is not None and (not _is_finite_real(fab_th) or float(fab_th) <= 0.0):
+            return False
+        if not _opt_float_close(off_th, rep_obj.get("thickness_mm")):
+            return False
+        if off_th is None or fab_th is None:
+            exp_th_st = "missing_data"
+        elif abs(float(off_th) - float(fab_th)) <= _JLC_THICKNESS_TOL_MM + _JLC_EPS:
+            exp_th_st = "match"
+        else:
+            exp_th_st = "mismatch"
+        if th_st != exp_th_st:
+            return False
+
+        off_w = dim.get("official_width_mm")
+        off_h = dim.get("official_height_mm")
+        fab_w = dim.get("fabgate_width_mm")
+        fab_h = dim.get("fabgate_height_mm")
+        if (fab_w is not None and (not _is_finite_real(fab_w) or float(fab_w) <= 0.0)) or (
+            fab_h is not None and (not _is_finite_real(fab_h) or float(fab_h) <= 0.0)
+        ):
+            return False
+        if not _opt_float_close(off_w, rep_obj.get("width_mm")) or not _opt_float_close(
+            off_h, rep_obj.get("height_mm")
+        ):
+            return False
+        exp_dim_st, _dw, _dh, exp_bta, _hits = classify_dimensions_cross_check(
+            float(fab_w) if fab_w is not None else None,
+            float(fab_h) if fab_h is not None else None,
+            float(off_w) if off_w is not None else None,
+            float(off_h) if off_h is not None else None,
+        )
+        if dim_st != exp_dim_st or dim_bta is not exp_bta:
+            return False
+
         expected_mc: set[str] = set()
         if dim_st == "significant_mismatch":
             expected_mc.add("dimension_significant_mismatch")
@@ -688,6 +882,22 @@ def _validate_jlc_dfm_reports_section(
                 return False
             ms_st = ms.get("status")
             if not isinstance(ms_st, str) or ms_st not in _JLC_DFM_MS_STATUSES:
+                return False
+            off_ms = ms.get("official_mounting_sides")
+            fab_ms = ms.get("fabgate_mounting_sides")
+            if fab_ms is not None and (not isinstance(fab_ms, str) or fab_ms not in _ALLOWED_MOUNTING_SIDES_SET):
+                return False
+            if off_ms != rep_obj.get("mounting_sides"):
+                return False
+            if off_ms is None or fab_ms is None:
+                exp_ms_st = "missing_data"
+            elif fab_ms == "none":
+                exp_ms_st = "skipped_local_none"
+            elif off_ms == fab_ms:
+                exp_ms_st = "match"
+            else:
+                exp_ms_st = "mismatch"
+            if ms_st != exp_ms_st:
                 return False
             if ms_st == "mismatch":
                 expected_mc.add("mounting_sides_mismatch")
@@ -896,6 +1106,26 @@ def _validate_bom_cost_internals(bom_cost: dict[str, Any]) -> bool:
         return False
     if bsum.get("cross_tier_recommendation") == "not_applicable_until_panelized" and status != "unknown":
         return False
+
+    for nn_key in _BOM_NON_NEG_INT_FIELDS:
+        if nn_key in bsum and bsum[nn_key] is not None:
+            val = bsum[nn_key]
+            if not _is_strict_int(val) or val < 0:
+                return False
+
+    eco_sub = bsum.get("eco_subtotal_fen")
+    safe_sav = bsum.get("total_safe_saving_fen")
+    eco_after_safe = bsum.get("eco_after_safe_swap_fen")
+    if _is_strict_int(eco_sub) and _is_strict_int(safe_sav) and _is_strict_int(eco_after_safe):
+        if eco_after_safe != eco_sub - safe_sav:
+            return False
+
+    cond_sav = bsum.get("conditional_saving_fen")
+    eco_after_cond = bsum.get("eco_after_conditional_swap_fen")
+    if _is_strict_int(eco_after_safe) and _is_strict_int(cond_sav) and _is_strict_int(eco_after_cond):
+        if eco_after_cond != eco_after_safe - cond_sav:
+            return False
+
     return True
 
 
@@ -919,6 +1149,24 @@ def _validate_pcb_dfm_internals(pcb_dfm: dict[str, Any]) -> bool:
         if not isinstance(rid, str) or not rid.strip() or rid in seen_rule_ids:
             return False
         if not isinstance(cst, str) or cst not in _DFM_STATUSES:
+            return False
+        findings = chk.get("findings")
+        if not isinstance(findings, list):
+            return False
+        chk_fail = 0
+        chk_warn = 0
+        for f in findings:
+            if not isinstance(f, dict):
+                return False
+            fsev = f.get("severity")
+            if not isinstance(fsev, str) or fsev not in _DFM_FINDING_SEVERITIES:
+                return False
+            if fsev == "fail":
+                chk_fail += 1
+            elif fsev == "warn":
+                chk_warn += 1
+        expected_chk_status = "FAIL" if chk_fail > 0 else ("WARN" if chk_warn > 0 else "PASS")
+        if cst != expected_chk_status:
             return False
         seen_rule_ids.add(rid)
         if cst == "PASS":
@@ -1016,6 +1264,137 @@ def _extract_jlc_evidence_signature(report: dict[str, Any]) -> tuple[str, set[st
             if isinstance(rt, str) and rt in _JLC_DFM_REPORT_TYPES:
                 types.add(rt)
     return bs, types
+
+
+def _validate_agent_actions_consistency(report: dict[str, Any]) -> bool:
+    """Verify bidirectional consistency between `agent_actions`, pillar evidence, and `gate_decision` (v1.2+)."""
+    actions = report.get("agent_actions")
+    gd = report.get("gate_decision")
+    pcb_dfm = report.get("pcb_dfm")
+    fab_gates = report.get("fab_gates")
+    guardrails = report.get("guardrails")
+    jlc = report.get("jlc_dfm_reports")
+    if not (
+        isinstance(actions, list)
+        and isinstance(gd, dict)
+        and isinstance(gd.get("blocking_reasons"), list)
+        and isinstance(pcb_dfm, dict)
+        and isinstance(fab_gates, dict)
+        and isinstance(guardrails, dict)
+    ):
+        return False
+
+    all_p0 = [a for a in actions if a.get("priority") == "P0_BLOCKER"]
+
+    # pcb_dfm: 1 P0_BLOCKER per fail finding across all checks
+    expected_dfm_p0 = sum(
+        1
+        for chk in pcb_dfm["checks"]
+        for f in chk["findings"]
+        if f["severity"] == "fail"
+    )
+    p0_dfm = [a for a in all_p0 if a.get("pillar") == "pcb_dfm"]
+    if len(p0_dfm) != expected_dfm_p0:
+        return False
+
+    # fab_gates: 1 P0_BLOCKER iff fab_manufacturability.manufacturable == "ineligible"
+    manuf_ineligible = fab_gates["fab_manufacturability"]["manufacturable"] == "ineligible"
+    p0_fab = [a for a in all_p0 if a.get("pillar") == "fab_gates"]
+    if manuf_ineligible:
+        if len(p0_fab) != 1 or p0_fab[0].get("rule_code") != "FAB_MANUFACTURABILITY_INELIGIBLE":
+            return False
+    elif len(p0_fab) != 0:
+        return False
+
+    # jlc_dfm_reports: binding_mismatch or verified_bound official error reports
+    p0_jlc = [a for a in all_p0 if a.get("pillar") == "jlc_dfm_reports"]
+    if isinstance(jlc, dict) and jlc.get("provided") is True:
+        bs = jlc.get("binding_status")
+        if bs == "binding_mismatch":
+            expected_jlc_p0 = max(1, len(jlc.get("binding_mismatches") or []))
+            if len(p0_jlc) != expected_jlc_p0 or any(
+                a.get("rule_code") != "JLC_DFM_BINDING_MISMATCH" for a in p0_jlc
+            ):
+                return False
+        elif bs == "verified_bound":
+            expected_jlc_p0 = sum(
+                1 for r in (jlc.get("reports") or []) if _is_strict_int(r.get("error_count")) and r["error_count"] > 0
+            )
+            if len(p0_jlc) != expected_jlc_p0 or any(
+                a.get("rule_code") != "JLC_DFM_OFFICIAL_ERROR" for a in p0_jlc
+            ):
+                return False
+        elif len(p0_jlc) != 0:
+            return False
+    elif len(p0_jlc) != 0:
+        return False
+
+    # Reject unknown-source P0_BLOCKER actions
+    if len(all_p0) != len(p0_dfm) + len(p0_fab) + len(p0_jlc):
+        return False
+
+    if bool(gd["blocking_reasons"]) != (len(all_p0) > 0):
+        return False
+
+    # guardrails review & hard-lock action parity
+    gr_items = guardrails.get("items") or []
+    expected_gr_review = sum(1 for it in gr_items if it.get("state") == "NEEDS_REVIEW")
+    expected_gr_blocked = sum(1 for it in gr_items if it.get("state") == "BLOCKED")
+    gr_review_actions = [
+        a for a in actions if a.get("pillar") == "guardrails" and a.get("rule_code") == "GUARDRAIL_NEEDS_REVIEW"
+    ]
+    gr_blocked_actions = [
+        a for a in actions if a.get("pillar") == "guardrails" and a.get("rule_code") == "GUARDRAIL_BLOCKED"
+    ]
+    if len(gr_review_actions) != expected_gr_review or len(gr_blocked_actions) != expected_gr_blocked:
+        return False
+
+    return True
+
+
+def _has_conflicting_same_input_results(before: dict[str, Any], after: dict[str, Any]) -> bool:
+    """Return True if two same-version/same-board/same-input reports disagree on deterministic outcomes."""
+    if int(before["exit_code"]) != int(after["exit_code"]):
+        return True
+    if str(before["status"]).strip() != str(after["status"]).strip():
+        return True
+
+    b_gd = before["gate_decision"]
+    a_gd = after["gate_decision"]
+    for rk, _sev in _REASON_BUCKET_SEVERITIES:
+        if _reason_key_set(b_gd[rk]) != _reason_key_set(a_gd[rk]):
+            return True
+
+    b_ds = before["pcb_dfm"]["summary"]
+    a_ds = after["pcb_dfm"]["summary"]
+    if b_ds.get("fail_count") != a_ds.get("fail_count") or b_ds.get("warn_count") != a_ds.get("warn_count"):
+        return True
+    if _extract_dfm_checks_map(before) != _extract_dfm_checks_map(after):
+        return True
+
+    b_acts = {str(a["action_id"]).strip(): a for a in before["agent_actions"]}
+    a_acts = {str(a["action_id"]).strip(): a for a in after["agent_actions"]}
+    b_p0 = sum(1 for a in b_acts.values() if a["priority"] == "P0_BLOCKER")
+    a_p0 = sum(1 for a in a_acts.values() if a["priority"] == "P0_BLOCKER")
+    if b_p0 != a_p0:
+        return True
+    if set(b_acts) != set(a_acts):
+        return True
+    for aid, b_act in b_acts.items():
+        a_act = a_acts[aid]
+        if str(b_act.get("priority") or "") != str(a_act.get("priority") or ""):
+            return True
+        if str(b_act.get("rule_code") or "") != str(a_act.get("rule_code") or ""):
+            return True
+
+    b_bs = before["bom_cost"]["summary"]
+    a_bs = after["bom_cost"]["summary"]
+    for fk in ("eco_subtotal_fen", "eco_after_safe_swap_fen", "total_safe_saving_fen"):
+        bv, av = b_bs.get(fk), a_bs.get(fk)
+        if type(bv) is not type(av) or bv != av:
+            return True
+
+    return False
 
 
 def _evaluate_revision_attribution(
@@ -1321,6 +1700,9 @@ def _check_report_integrity(
                         fg_gd, expected=expected_fg_dec, require_all_buckets=is_v12_plus
                     ):
                         _add("report_internal_inconsistency")
+            if is_v12_plus and "report_internal_inconsistency" not in reasons:
+                if not _validate_agent_actions_consistency(report):
+                    _add("report_internal_inconsistency")
 
     if is_pass:
         if isinstance(pcb_dfm, dict):
@@ -1648,6 +2030,7 @@ _INCOMPARABLE_REASON_LABELS: dict[str, str] = {
     "board_identity_inspection_conflict": "报告内 board_identity 与 inspection 关键身份字段冲突",
     "missing_or_invalid_gate_decision": "1.2+ 报告缺少有效的内部 gate_decision 对象",
     "report_internal_inconsistency": "报告顶层状态/退出码与内部决策、各支柱证据（policy.py 复核）或只读校验结果自相矛盾",
+    "same_input_conflicting_reports": "同软件版本、同 Schema、同板卡、同源工程摘要与同评估上下文下出现互相矛盾的确定性审计结果",
     "unselected_board": "存在未选定目标板卡的多板报告（needs_board_selection）",
     "insufficient_board_identity": "工程或板卡身份标识不足，无法确认是否为同一块板",
     "project_uuid_mismatch": "工程 project_uuid 不一致",
@@ -1805,6 +2188,29 @@ def diff_gate_reports(
     context_consistent, context_changes, context_notice, eval_ctx_cmp = _compare_evaluation_contexts(
         before, after
     )
+    b_ro_pre = _extract_valid_readonly_sha256(before)
+    a_ro_pre = _extract_valid_readonly_sha256(after)
+    same_readonly_project = (b_ro_pre == a_ro_pre) if (b_ro_pre is not None and a_ro_pre is not None) else None
+    b_sw_ver = _clean_opt_str(before.get("version"))
+    a_sw_ver = _clean_opt_str(after.get("version"))
+    same_input_conflict = (
+        not schema_incompatible
+        and not integrity_reasons
+        and not any_unselected
+        and not before_fatal
+        and not after_fatal
+        and b_is_v12_plus
+        and a_is_v12_plus
+        and before_status in _NORMAL_SINGLE_BOARD_STATUSES
+        and after_status in _NORMAL_SINGLE_BOARD_STATUSES
+        and ident_match_raw is True
+        and b_sw_ver is not None
+        and b_sw_ver == a_sw_ver
+        and b_ver == a_ver
+        and same_readonly_project is True
+        and context_consistent is True
+        and _has_conflicting_same_input_results(before, after)
+    )
 
     before_actions_map: dict[str, dict[str, Any]] = {
         str(a["action_id"]).strip(): a for a in before["agent_actions"]
@@ -1835,6 +2241,12 @@ def diff_gate_reports(
         identity_match = False
         identity_confidence = "none"
         incomparable_reasons = list(integrity_reasons)
+    elif same_input_conflict:
+        is_not_comparable = True
+        comparable = False
+        identity_match = False
+        identity_confidence = "none"
+        incomparable_reasons = ["same_input_conflicting_reports"]
     elif mode == "cross_project":
         if before_fatal or after_fatal:
             is_not_comparable = True
@@ -2120,6 +2532,7 @@ def diff_gate_reports(
             if (
                 mode == "revision"
                 and not integrity_reasons
+                and not same_input_conflict
                 and not any_unselected
                 and not before_fatal
                 and not after_fatal
@@ -3236,13 +3649,28 @@ def _check_em03_mcu_strap(
 
 
 def _lookup_rail_current(net_name: str, user_currents: dict[str, float]) -> float | None:
-    if net_name in user_currents:
-        return float(user_currents[net_name])
     upper = net_name.strip().upper()
+    matched_key: str | None = None
+    matched_val: float | None = None
     for k, v in user_currents.items():
+        if not isinstance(k, str) or not k.strip():
+            continue
         if k.strip().upper() == upper:
-            return float(v)
-    return None
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+                raise ValueError(f"rail_currents_a[{k!r}] 必须是有限数值，当前值：{v!r}")
+            val = float(v)
+            if val < 0.0:
+                raise ValueError(f"rail_currents_a[{k!r}] 必须是非负有限数值，当前值：{v!r}")
+            norm_val = 0.0 if val == 0.0 else val
+            if matched_val is not None and matched_val != norm_val:
+                raise ValueError(
+                    f"rail_currents_a 存在等价轨名异值冲突（规范化轨名 '{upper}'）："
+                    f"{matched_key!r}={matched_val} 与 {k!r}={norm_val}"
+                )
+            if matched_val is None:
+                matched_key = k
+                matched_val = norm_val
+    return matched_val
 
 
 def _check_em04_ldo_thermal(
@@ -3428,8 +3856,8 @@ def _check_em05_cap_derating(
             skipped_missing_rail += 1
             continue
 
-        pos_rails = [(n, v) for n, v in pin_voltages if v > 0.0]
-        if not pos_rails:
+        nonzero_rails = [(n, v) for n, v in pin_voltages if v != 0.0]
+        if not nonzero_rails:
             skipped_missing_rail += 1
             continue
 
@@ -3533,8 +3961,16 @@ def evaluate_electrical_margins(
 ) -> dict[str, Any]:
     """Run Top 5 deterministic read-only electrical margin checks without guessing missing inputs."""
     order = validate_order_config(order_config)
-    user_rails = {str(k): float(v) for k, v in (order.get("rail_voltages") or {}).items()}
-    user_currents = {str(k): float(v) for k, v in (order.get("rail_currents_a") or {}).items()}
+    user_rails = normalize_rail_map(
+        order.get("rail_voltages"),
+        field_name="order_config.rail_voltages",
+        non_negative=False,
+    )
+    user_currents = normalize_rail_map(
+        order.get("rail_currents_a"),
+        field_name="order_config.rail_currents_a",
+        non_negative=True,
+    )
 
     components: list[dict[str, Any]] = list(inspection.get("components") or [])
     netlist: dict[str, list[dict[str, str]]] = dict(inspection.get("netlist") or {})

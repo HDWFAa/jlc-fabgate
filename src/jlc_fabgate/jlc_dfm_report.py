@@ -75,6 +75,38 @@ _SMT_STANDARD_MAP: dict[str, str] = {
 }
 
 _EXPECTED_ITEM_COUNTS: dict[str, int] = {"pcb": 18, "smt": 7}
+CANONICAL_ITEM_NAMES: dict[str, dict[int, str]] = {
+    "pcb": {
+        1: "板材类型",
+        2: "层数",
+        3: "纵横尺寸",
+        4: "板厚",
+        5: "外层铜厚",
+        6: "内层铜厚",
+        7: "过孔类型",
+        8: "钻孔直径",
+        9: "过孔/焊盘外径",
+        10: "有铜槽孔",
+        11: "无铜槽孔",
+        12: "最小线宽",
+        13: "最小线距",
+        14: "焊盘/过孔到线间距",
+        15: "有铜插件焊盘焊环",
+        16: "无铜插件焊盘焊环",
+        17: "BGA焊盘",
+        18: "丝印字符",
+    },
+    "smt": {
+        1: "焊接面",
+        2: "层数",
+        3: "板厚",
+        4: "纵横尺寸",
+        5: "最小封装",
+        6: "最小IC引脚间距",
+        7: "BGA球径间距",
+    },
+}
+_ITEM_NAME_WS_RE = re.compile(r"\s+")
 _REQUIRED_ITEM_NAMES: dict[str, frozenset[str]] = {
     "pcb": frozenset({"板材类型", "层数", "纵横尺寸", "板厚"}),
     "smt": frozenset({"焊接面", "层数", "板厚", "纵横尺寸"}),
@@ -572,6 +604,63 @@ def _parse_mounting_sides(text: str) -> str | None:
     return None
 
 
+def normalize_jlc_item_name(raw: str) -> str:
+    """Gently normalize whitespace and full-width slash/parens for v1.0.5 item names."""
+    return _ITEM_NAME_WS_RE.sub("", raw).replace("／", "/").replace("（", "(").replace("）", ")")
+
+
+def is_valid_jlc_item_name(report_type: str, item_id: int, raw_name: str) -> bool:
+    """Return True iff `raw_name` matches the canonical v1.0.5 item name for `(report_type, item_id)`."""
+    expected = CANONICAL_ITEM_NAMES.get(report_type, {}).get(item_id)
+    if expected is None or not isinstance(raw_name, str) or not raw_name.strip():
+        return False
+    return normalize_jlc_item_name(raw_name) == normalize_jlc_item_name(expected)
+
+
+def parse_jlc_layers(text: str) -> int | None:
+    return _parse_positive_int_match(_LAYERS_RE, text)
+
+
+def parse_jlc_thickness_mm(text: str) -> float | None:
+    return _parse_positive_float_match(_THICKNESS_RE, text)
+
+
+def parse_jlc_dimensions_mm(text: str) -> tuple[float | None, float | None]:
+    return _parse_dimensions(text)
+
+
+def parse_jlc_mounting_sides(text: str) -> str | None:
+    return _parse_mounting_sides(text)
+
+
+def classify_dimensions_cross_check(
+    fab_w: float | None,
+    fab_h: float | None,
+    off_w: float | None,
+    off_h: float | None,
+) -> tuple[str, float | None, float | None, bool, list[float]]:
+    """Classify local vs official outer dimensions and boundary threshold hits (single source of truth)."""
+    thresholds_hit = _check_boundary_thresholds([(fab_w, off_w), (fab_h, off_h)])
+    boundary_attention = bool(thresholds_hit)
+    if fab_w is None or fab_h is None or off_w is None or off_h is None:
+        return "missing_data", None, None, boundary_attention, thresholds_hit
+    raw_dw = float(off_w) - float(fab_w)
+    raw_dh = float(off_h) - float(fab_h)
+    delta_w = round(raw_dw, 3)
+    delta_h = round(raw_dh, 3)
+    max_abs = max(abs(raw_dw), abs(raw_dh))
+    if max_abs <= _DIM_CLOSE_TOL_MM + _EPS:
+        return "exact_or_close", delta_w, delta_h, boundary_attention, thresholds_hit
+    if (
+        max_abs <= _DIM_STROKE_MAX_MM + _EPS
+        and raw_dw >= _DIM_STROKE_MIN_DELTA_MM - _EPS
+        and raw_dh >= _DIM_STROKE_MIN_DELTA_MM - _EPS
+        and abs(raw_dw - raw_dh) <= _DIM_STROKE_SYM_TOL_MM + _EPS
+    ):
+        return "likely_outline_stroke_bbox_delta", delta_w, delta_h, boundary_attention, thresholds_hit
+    return "significant_mismatch", delta_w, delta_h, boundary_attention, thresholds_hit
+
+
 def _parse_strict_non_neg_int(raw: str, field_label: str) -> int:
     if not _NON_NEG_INT_RE.fullmatch(raw):
         raise ValueError(f"官方报告元数据 {field_label!r} 必须为非负整数，当前值：{raw!r}")
@@ -683,6 +772,8 @@ def _parse_results_sheet(raw_xml: bytes, entry_name: str) -> dict[str, Any]:
     mounting_sides: str | None = None
     item_material_raw: str | None = None
 
+    expected_count = _EXPECTED_ITEM_COUNTS[report_type]
+    expected_name_map = CANONICAL_ITEM_NAMES[report_type]
     for rnum, cells in non_empty[header_pos + 1 :]:
         if _has_extra_content(cells, 5):
             raise ValueError(
@@ -701,12 +792,28 @@ def _parse_results_sheet(raw_xml: bytes, entry_name: str) -> dict[str, Any]:
 
         if not name_raw:
             raise ValueError(f"工作表 {_RESULT_SHEET_NAME!r} 第 {rnum} 行检测项目为空")
-        if name_raw in seen_names:
+        expected_item_name = expected_name_map.get(item_id)
+        if expected_item_name is None:
+            raise ValueError(
+                f"官方 {report_type.upper()} 报告明细编号超出契约范围 1..{expected_count}：{item_id}"
+            )
+        norm_name = normalize_jlc_item_name(name_raw)
+        if norm_name in seen_names:
             raise ValueError(
                 f"工作表 {_RESULT_SHEET_NAME!r} 存在重复检测项目："
                 f"{sanitize_untrusted_text(name_raw, max_len=_TEXT_ITEM_MAX)!r}"
             )
-        seen_names.add(name_raw)
+        if norm_name != normalize_jlc_item_name(expected_item_name):
+            raise ValueError(
+                f"官方 {report_type.upper()} 报告第 {rnum} 行（编号 {item_id}）检测项目名称不符合 v1.0.5 契约："
+                f"期望 {expected_item_name!r}，实际 {sanitize_untrusted_text(name_raw, max_len=_TEXT_ITEM_MAX)!r}"
+            )
+        seen_names.add(norm_name)
+
+        if not actual_raw:
+            raise ValueError(
+                f"官方 {report_type.upper()} 报告第 {rnum} 行（编号 {item_id} {expected_item_name!r}）实际值不得为空"
+            )
 
         status = _ITEM_RESULT_MAP.get(res_raw)
         if status is None:
@@ -714,16 +821,16 @@ def _parse_results_sheet(raw_xml: bytes, entry_name: str) -> dict[str, Any]:
                 f"工作表 {_RESULT_SHEET_NAME!r} 第 {rnum} 行含未识别结果标签："
                 f"{sanitize_untrusted_text(res_raw, max_len=40)!r}"
             )
-        if name_raw == "层数" and layers_count is None:
+        if expected_item_name == "层数" and layers_count is None:
             layers_count = _parse_positive_int_match(_LAYERS_RE, actual_raw)
-        elif name_raw == "板厚" and thickness_mm is None:
+        elif expected_item_name == "板厚" and thickness_mm is None:
             item_thickness_raw = actual_raw
             thickness_mm = _parse_positive_float_match(_THICKNESS_RE, actual_raw)
-        elif name_raw == "纵横尺寸" and width_mm is None and height_mm is None:
+        elif expected_item_name == "纵横尺寸" and width_mm is None and height_mm is None:
             width_mm, height_mm = _parse_dimensions(actual_raw)
-        elif name_raw == "焊接面" and report_type == "smt" and mounting_sides is None:
+        elif expected_item_name == "焊接面" and report_type == "smt" and mounting_sides is None:
             mounting_sides = _parse_mounting_sides(actual_raw)
-        elif name_raw == "板材类型" and item_material_raw is None and actual_raw:
+        elif expected_item_name == "板材类型" and item_material_raw is None:
             item_material_raw = actual_raw
 
         items.append(
@@ -740,7 +847,6 @@ def _parse_results_sheet(raw_xml: bytes, entry_name: str) -> dict[str, Any]:
     if not items:
         raise ValueError(f"工作表 {_RESULT_SHEET_NAME!r} 明细项为空")
 
-    expected_count = _EXPECTED_ITEM_COUNTS[report_type]
     if len(items) != expected_count:
         raise ValueError(
             f"官方 {report_type.upper()} 报告明细项数量必须恰好为 {expected_count} 项（v1.0.5 契约），"
@@ -768,43 +874,35 @@ def _parse_results_sheet(raw_xml: bytes, entry_name: str) -> dict[str, Any]:
             else None
         )
         item_thickness_mm = thickness_mm
-        if meta_thickness_mm is not None and item_thickness_mm is not None:
-            if abs(meta_thickness_mm - item_thickness_mm) > _THICKNESS_TOL_MM + _EPS:
+        if meta_thickness_raw:
+            if meta_thickness_mm is not None:
+                if (
+                    item_thickness_mm is None
+                    or abs(meta_thickness_mm - item_thickness_mm) > _THICKNESS_TOL_MM + _EPS
+                ):
+                    raise ValueError(
+                        f"官方 PCB 报告内部矛盾：顶部元数据板厚（{sanitize_untrusted_text(meta_thickness_raw, max_len=_TEXT_META_MAX)!r}）"
+                        f"与明细行板厚（{sanitize_untrusted_text(item_thickness_raw or '', max_len=_TEXT_VALUE_MAX)!r}）不一致或不可解析"
+                    )
+            elif (
+                item_thickness_mm is not None
+                or not item_thickness_raw
+                or meta_thickness_raw.casefold() != item_thickness_raw.strip().casefold()
+            ):
                 raise ValueError(
-                    f"官方 PCB 报告内部矛盾：顶部元数据板厚（{meta_thickness_mm}mm）"
-                    f"与明细行板厚（{item_thickness_mm}mm）不一致"
+                    f"官方 PCB 报告内部矛盾：顶部元数据板厚（{sanitize_untrusted_text(meta_thickness_raw, max_len=_TEXT_META_MAX)!r}）"
+                    f"与明细行板厚（{sanitize_untrusted_text(item_thickness_raw or '', max_len=_TEXT_VALUE_MAX)!r}）不一致或不可解析"
                 )
-        elif (
-            meta_thickness_mm is not None
-            and item_thickness_mm is None
-            and item_thickness_raw
-        ):
-            raise ValueError(
-                f"官方 PCB 报告内部矛盾：顶部元数据板厚（{sanitize_untrusted_text(meta_thickness_raw, max_len=_TEXT_META_MAX)!r}）"
-                f"与明细行板厚（{sanitize_untrusted_text(item_thickness_raw, max_len=_TEXT_VALUE_MAX)!r}）不一致"
-            )
-        elif (
-            meta_thickness_mm is None
-            and meta_thickness_raw
-            and item_thickness_mm is not None
-        ):
-            raise ValueError(
-                f"官方 PCB 报告内部矛盾：顶部元数据板厚（{sanitize_untrusted_text(meta_thickness_raw, max_len=_TEXT_META_MAX)!r}）"
-                f"与明细行板厚（{sanitize_untrusted_text(item_thickness_raw or '', max_len=_TEXT_VALUE_MAX)!r}）不一致"
-            )
 
         meta_material_raw = raw_metadata.get("板材", "").strip()
-        if meta_material_raw and item_material_raw:
-            if meta_material_raw.casefold() != item_material_raw.strip().casefold():
+        if meta_material_raw:
+            if not item_material_raw or meta_material_raw.casefold() != item_material_raw.strip().casefold():
                 raise ValueError(
                     "官方 PCB 报告内部矛盾：顶部元数据板材"
                     f"（{sanitize_untrusted_text(meta_material_raw, max_len=_TEXT_META_MAX)!r}）"
                     "与明细行板材类型"
-                    f"（{sanitize_untrusted_text(item_material_raw, max_len=_TEXT_VALUE_MAX)!r}）不一致"
+                    f"（{sanitize_untrusted_text(item_material_raw or '', max_len=_TEXT_VALUE_MAX)!r}）不一致"
                 )
-
-    if thickness_mm is None and raw_metadata.get("板厚"):
-        thickness_mm = _parse_positive_float_match(_THICKNESS_RE, raw_metadata["板厚"])
 
     board_material_raw = raw_metadata.get("板材") or item_material_raw
     board_material = (
@@ -1080,38 +1178,21 @@ def _build_report_cross_check(
     off_w = report.get("width_mm")
     off_h = report.get("height_mm")
 
-    thresholds_hit = _check_boundary_thresholds([(fab_w, off_w), (fab_h, off_h)])
-    boundary_attention = bool(thresholds_hit)
-
-    if fab_w is None or fab_h is None or off_w is None or off_h is None:
-        dim_status = "missing_data"
-        delta_w = None
-        delta_h = None
+    dim_status, delta_w, delta_h, boundary_attention, thresholds_hit = classify_dimensions_cross_check(
+        fab_w, fab_h, off_w, off_h
+    )
+    if dim_status == "missing_data":
         dim_note = "缺少本地或官方尺寸，无法执行尺寸跨源比对。"
+    elif dim_status == "exact_or_close":
+        dim_note = "本地与官方外廓尺寸一致或偏差在 0.05 mm 以内。"
+    elif dim_status == "likely_outline_stroke_bbox_delta":
+        dim_note = (
+            "疑似外包框线宽口径差：嘉立创官方插件 getPrimitivesBBox 可能计入板框线宽"
+            "（实测 NE555 10 mil 线宽对应约 +0.25 mm）；本工具不作自动扣减，请核对板框线宽与出货尺寸。"
+        )
     else:
-        raw_dw = off_w - fab_w
-        raw_dh = off_h - fab_h
-        delta_w = round(raw_dw, 3)
-        delta_h = round(raw_dh, 3)
-        max_abs = max(abs(raw_dw), abs(raw_dh))
-        if max_abs <= _DIM_CLOSE_TOL_MM + _EPS:
-            dim_status = "exact_or_close"
-            dim_note = "本地与官方外廓尺寸一致或偏差在 0.05 mm 以内。"
-        elif (
-            max_abs <= _DIM_STROKE_MAX_MM + _EPS
-            and raw_dw >= _DIM_STROKE_MIN_DELTA_MM - _EPS
-            and raw_dh >= _DIM_STROKE_MIN_DELTA_MM - _EPS
-            and abs(raw_dw - raw_dh) <= _DIM_STROKE_SYM_TOL_MM + _EPS
-        ):
-            dim_status = "likely_outline_stroke_bbox_delta"
-            dim_note = (
-                "疑似外包框线宽口径差：嘉立创官方插件 getPrimitivesBBox 可能计入板框线宽"
-                "（实测 NE555 10 mil 线宽对应约 +0.25 mm）；本工具不作自动扣减，请核对板框线宽与出货尺寸。"
-            )
-        else:
-            dim_status = "significant_mismatch"
-            dim_note = "本地与官方尺寸存在显著差异，疑似异板报告或旧版导出，请人工核对。"
-            mismatch_codes.append("dimension_significant_mismatch")
+        dim_note = "本地与官方尺寸存在显著差异，疑似异板报告或旧版导出，请人工核对。"
+        mismatch_codes.append("dimension_significant_mismatch")
 
     if boundary_attention:
         th_text = ", ".join(f"{t:g}mm" for t in thresholds_hit)

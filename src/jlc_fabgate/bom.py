@@ -56,6 +56,59 @@ class _JsonObjectPairs(list):
     """Sentinel list produced by json.loads(object_pairs_hook=...) to keep duplicate keys."""
 
 
+def _parse_json_object_with_lines(text: str) -> list[tuple[str, int, Any]]:
+    """Parse a top-level JSON object strictly while recording 1-based line numbers for each key."""
+    # First validate complete JSON syntax with standard json.loads semantics.
+    parsed = json.loads(text, object_pairs_hook=_JsonObjectPairs)
+    if not isinstance(parsed, _JsonObjectPairs):
+        raise ValueError("JSON 校准文件应为 {LCSC料号: basic|extended} 对象")
+
+    decoder = json.JSONDecoder()
+    n = len(text)
+    ws = " \t\n\r"
+
+    def skip_ws(pos: int) -> int:
+        while pos < n and text[pos] in ws:
+            pos += 1
+        return pos
+
+    def line_at(pos: int) -> int:
+        return text[:pos].count("\n") + 1
+
+    pos = skip_ws(0)
+    if pos >= n or text[pos] != "{":
+        raise ValueError("JSON 校准文件应为 {LCSC料号: basic|extended} 对象")
+    pos = skip_ws(pos + 1)
+    pairs: list[tuple[str, int, Any]] = []
+    if pos < n and text[pos] == "}":
+        return pairs
+
+    while True:
+        if pos >= n or text[pos] != '"':
+            raise ValueError(f"JSON 第 {line_at(pos)} 行期望字符串键")
+        key_line = line_at(pos)
+        key, pos = json.decoder.scanstring(text, pos + 1)
+        pos = skip_ws(pos)
+        if pos >= n or text[pos] != ":":
+            raise ValueError(f"JSON 第 {key_line} 行键后缺少冒号 ':'")
+        pos = skip_ws(pos + 1)
+        val, pos = decoder.raw_decode(text, pos)
+        pairs.append((key, key_line, val))
+        pos = skip_ws(pos)
+        if pos >= n:
+            raise ValueError("JSON 校准文件意外结束")
+        ch = text[pos]
+        if ch == "}":
+            pos = skip_ws(pos + 1)
+            if pos != n:
+                raise ValueError(f"JSON 第 {line_at(pos)} 行存在多余内容")
+            break
+        if ch != ",":
+            raise ValueError(f"JSON 第 {line_at(pos)} 行期望 ',' 或 '}}'")
+        pos = skip_ws(pos + 1)
+    return pairs
+
+
 def load_catalog_overrides(path: Path) -> dict[str, str]:
     """Load user-supplied LCSC domestic library overrides from JSON or CSV.
 
@@ -77,29 +130,33 @@ def load_catalog_overrides(path: Path) -> dict[str, str]:
     suffix = path.suffix.lower()
     result: dict[str, str] = {}
     if suffix == ".json":
-        raw = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=_JsonObjectPairs)
-        if not isinstance(raw, _JsonObjectPairs):
-            raise ValueError("JSON 校准文件应为 {LCSC料号: basic|extended} 对象")
-        for key, val in raw:
+        text = path.read_text(encoding="utf-8-sig")
+        raw_pairs = _parse_json_object_with_lines(text)
+        seen_line: dict[str, int] = {}
+        for key, line_no, val in raw_pairs:
             if not isinstance(key, str):
-                raise ValueError(f"JSON 校准文件键必须是字符串，当前类型：{type(key).__name__}")
+                raise ValueError(f"JSON 第 {line_no} 行校准文件键必须是字符串，当前类型：{type(key).__name__}")
             if not isinstance(val, str):
                 raise ValueError(
-                    f"料号 {key!r} 的库分类必须是字符串 'basic' 或 'extended'，当前类型：{type(val).__name__}"
+                    f"JSON 第 {line_no} 行：料号 {key!r} 的库分类必须是字符串 'basic' 或 'extended'，当前类型：{type(val).__name__}"
                 )
             lcsc = key.strip().upper()
             if not lcsc:
-                raise ValueError("JSON 校准文件存在空或纯空白 LCSC 料号键")
+                raise ValueError(f"JSON 第 {line_no} 行存在空或纯空白 LCSC 料号键")
             lib = val.strip().lower()
             if lib not in {"basic", "extended"}:
-                raise ValueError(f"料号 {lcsc} 的库分类必须为 basic 或 extended，当前为 {val!r}")
+                raise ValueError(
+                    f"JSON 第 {line_no} 行：料号 {lcsc} 的库分类必须为 basic 或 extended，当前为 {val!r}"
+                )
             if lcsc in result:
                 if result[lcsc] != lib:
                     raise ValueError(
-                        f"JSON 校准文件对料号 {lcsc} 的库分类冲突（{result[lcsc]} vs {lib}）"
+                        f"JSON 第 {seen_line[lcsc]} 行与第 {line_no} 行对料号 {lcsc} 的库分类冲突"
+                        f"（{result[lcsc]} vs {lib}）"
                     )
                 continue
             result[lcsc] = lib
+            seen_line[lcsc] = line_no
         return result
     if suffix == ".csv":
         seen_line: dict[str, int] = {}
@@ -107,10 +164,10 @@ def load_catalog_overrides(path: Path) -> dict[str, str]:
             reader = csv.DictReader(f, strict=True)
             raw_fields = reader.fieldnames
             if not raw_fields:
-                raise ValueError("CSV 校准文件缺少表头（必需表头：lcsc,library）")
+                raise ValueError("CSV 第 1 行表头缺失（必需表头：lcsc,library）")
             norm_fields = [col.strip().lower() for col in raw_fields]
             if any(not col for col in norm_fields):
-                raise ValueError(f"CSV 校准文件表头包含空列名：{raw_fields!r}（必需表头：lcsc,library）")
+                raise ValueError(f"CSV 第 1 行表头包含空列名：{raw_fields!r}（必需表头：lcsc,library）")
             seen_cols: set[str] = set()
             dup_cols: list[str] = []
             for col in norm_fields:
@@ -121,12 +178,12 @@ def load_catalog_overrides(path: Path) -> dict[str, str]:
                     seen_cols.add(col)
             if dup_cols:
                 raise ValueError(
-                    f"CSV 校准文件表头存在重复列名（规范化后）：{dup_cols}（原始表头：{raw_fields!r}）"
+                    f"CSV 第 1 行表头存在重复列名（规范化后）：{dup_cols}（原始表头：{raw_fields!r}）"
                 )
             missing_cols = sorted({"lcsc", "library"} - seen_cols)
             if missing_cols:
                 raise ValueError(
-                    f"CSV 校准文件表头缺少必需列 {missing_cols}；实际表头：{raw_fields!r}（必需表头：lcsc,library）"
+                    f"CSV 第 1 行表头缺少必需列 {missing_cols}；实际表头：{raw_fields!r}（必需表头：lcsc,library）"
                 )
             reader.fieldnames = norm_fields
             for row in reader:
