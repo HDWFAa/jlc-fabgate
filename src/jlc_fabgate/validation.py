@@ -702,9 +702,14 @@ def validate_jlc_dfm_binding(raw: Any) -> dict[str, Any] | None:
     raw_reports = raw["reports"]
     if not isinstance(raw_reports, list) or not raw_reports:
         raise ValueError("jlc_dfm_binding.reports 必须是非空列表")
+    if len(raw_reports) > 2:
+        raise ValueError(
+            f"jlc_dfm_binding.reports 最多允许 2 份报告（PCB 与 SMT 各至多 1 份），当前数量：{len(raw_reports)}"
+        )
 
     norm_reports: list[dict[str, Any]] = []
     seen_shas: set[str] = set()
+    seen_types: set[str] = set()
     for idx, entry in enumerate(raw_reports):
         prefix = f"jlc_dfm_binding.reports[{idx}]"
         if not isinstance(entry, dict):
@@ -731,6 +736,11 @@ def validate_jlc_dfm_binding(raw: Any) -> dict[str, Any] | None:
                 raise ValueError(
                     f"{prefix}.report_type 必须是 'pcb'、'smt' 或 null，当前值：{report_type!r}"
                 )
+            if report_type in seen_types:
+                raise ValueError(
+                    f"jlc_dfm_binding.reports 存在重复 report_type：{report_type!r}"
+                )
+            seen_types.add(report_type)
 
         norm_entry: dict[str, Any] = {"sha256": sha, "report_type": report_type}
         for opt_key in ("plugin_version", "exported_at"):

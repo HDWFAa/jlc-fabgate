@@ -406,10 +406,45 @@ def _reason_codes(gd: Any, bucket: str | None = None) -> set[str]:
 
 
 def _assert_no_abs_paths_in_json(testcase: unittest.TestCase, data: Any, forbidden: list[Path]) -> None:
-    dumped = json.dumps(data, ensure_ascii=False)
+    candidates: list[str] = []
+    seen_cand: set[str] = set()
     for p in forbidden:
-        for cand in {str(p), str(p.resolve()), p.as_posix(), p.resolve().as_posix()}:
-            testcase.assertNotIn(cand, dumped, f"Absolute path leaked into JSON: {cand}")
+        for variant in (str(p), str(p.resolve()), p.as_posix(), p.resolve().as_posix()):
+            if not variant:
+                continue
+            win_variant = variant.replace("/", "\\")
+            posix_variant = variant.replace("\\", "/")
+            for form in (variant, win_variant, posix_variant):
+                if form not in seen_cand:
+                    seen_cand.add(form)
+                    candidates.append(form)
+
+    normalized_candidates = [(c, c.replace("\\", "/").lower()) for c in candidates]
+
+    def _check_str(s: str, where: str) -> None:
+        s_slash_lower = s.replace("\\", "/").lower()
+        for raw_cand, cand_slash_lower in normalized_candidates:
+            testcase.assertNotIn(raw_cand, s, f"Absolute path leaked into JSON at {where}: {raw_cand}")
+            testcase.assertNotIn(
+                cand_slash_lower,
+                s_slash_lower,
+                f"Absolute path (normalized) leaked into JSON at {where}: {raw_cand}",
+            )
+
+    def _walk(node: Any, where: str = "$") -> None:
+        if isinstance(node, dict):
+            testcase.assertNotIn("project_root", node, f"Forbidden 'project_root' key found at {where}")
+            for k, v in node.items():
+                if isinstance(k, str):
+                    _check_str(k, f"{where}.<key:{k}>")
+                _walk(v, f"{where}.{k}")
+        elif isinstance(node, (list, tuple, set)):
+            for idx, item in enumerate(node):
+                _walk(item, f"{where}[{idx}]")
+        elif isinstance(node, str):
+            _check_str(node, where)
+
+    _walk(data)
 
 
 class JlcDfmReportTest(unittest.TestCase):
@@ -1442,7 +1477,7 @@ class JlcDfmReportTest(unittest.TestCase):
             self.assertEqual(json.loads(cli_dual.stdout), core_dual)
             self.assertEqual(json.loads(mcp_dual_resps[0]["result"]["content"][0]["text"]), core_dual)
             self.assertTrue(core_dual["readonly_sha256_verified"])
-            _assert_no_abs_paths_in_json(self, core_dual, [pcb_ok, smt_ok])
+            _assert_no_abs_paths_in_json(self, core_dual, [self.f1, pcb_ok, smt_ok])
 
             # Case 2: verified_bound official error (exit 2)
             core_err = audit_board(

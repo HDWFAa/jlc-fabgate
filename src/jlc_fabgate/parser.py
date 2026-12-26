@@ -2866,19 +2866,25 @@ def _resolve_footprint_info(
 
 def _find_project_root_and_index(path: Path) -> tuple[Path, Path]:
     """Locate the project root folder and its .eprj3 index JSON file."""
+    safe_name = sanitize_untrusted_text(path.name or ".", max_len=120)
     if not path.exists():
-        raise FileNotFoundError(f"工程路径不存在：{path}")
+        raise FileNotFoundError(f"工程路径不存在：{safe_name}")
     if path.is_file():
         if path.suffix.lower() != ".eprj3":
-            raise ValueError(f"不支持的文件类型：{path.name}（请传入 .eprj3 工程目录或 .eprj3 索引文件）")
+            raise ValueError(f"不支持的文件类型：{safe_name}（请传入 .eprj3 工程目录或 .eprj3 索引文件）")
         return path.parent, path
     index_files = sorted(path.glob("*.eprj3"))
     if not index_files:
-        raise FileNotFoundError(f"目录 {path} 中未找到 .eprj3 工程索引文件")
+        raise FileNotFoundError(f"目录 {safe_name} 中未找到 .eprj3 工程索引文件")
     return path, index_files[0]
 
 
-def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict[str, Any]:
+def inspect_eprj3(
+    project_path: str | Path,
+    board_id: str | None = None,
+    *,
+    include_project_root: bool = False,
+) -> dict[str, Any]:
     """Read-only inspection of an EasyEDA Pro .eprj3 folder project.
 
     Returns a structured dictionary with:
@@ -3022,16 +3028,18 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
     # Multi-board selection check (order-independent, deterministic 3-tier unique match).
     selected: dict[str, Any] | None = None
     if len(pcb_targets) > 1 and not board_id:
-        return {
+        out: dict[str, Any] = {
             "status": "needs_board_selection",
             "project_uuid": project_uuid,
             "project_name": project_name,
-            "project_root": str(root),
             "message": f"检测到多板工程（共 {len(pcb_targets)} 个 PCB），请通过 --board / board_id 指定目标板卡",
             "available_boards": _format_board_candidates(pcb_targets),
             "parse_errors": [],
             "warnings": [],
         }
+        if include_project_root:
+            out["project_root"] = str(root)
+        return out
 
     if board_id:
         needle = board_id.strip()
@@ -3058,11 +3066,10 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
 
         if ambiguous_matches is not None:
             sorted_matches = _format_board_candidates(ambiguous_matches)
-            return {
+            out = {
                 "status": "needs_board_selection",
                 "project_uuid": project_uuid,
                 "project_name": project_name,
-                "project_root": str(root),
                 "ambiguous_board_id": needle,
                 "message": (
                     f"板卡标识 '{sanitize_untrusted_text(needle, max_len=64)}' 存在歧义，"
@@ -3072,6 +3079,9 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
                 "parse_errors": [],
                 "warnings": [],
             }
+            if include_project_root:
+                out["project_root"] = str(root)
+            return out
         if selected is None:
             sorted_boards = _format_board_candidates(pcb_targets)
             return {
@@ -3816,11 +3826,10 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
     else:
         status = "ok"
 
-    return {
+    result: dict[str, Any] = {
         "status": status,
         "project_uuid": project_uuid,
         "project_name": project_name,
-        "project_root": str(root),
         "selected_board": {
             "board_id": selected["board_id"],
             "board_title": selected["board_title"],
@@ -3894,3 +3903,6 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
         "parse_errors": parse_errors,
         "warnings": warnings,
     }
+    if include_project_root:
+        result["project_root"] = str(root)
+    return result

@@ -74,7 +74,13 @@ _SMT_STANDARD_MAP: dict[str, str] = {
     "标准型": "standard",
 }
 
+_EXPECTED_ITEM_COUNTS: dict[str, int] = {"pcb": 18, "smt": 7}
+_REQUIRED_ITEM_NAMES: dict[str, frozenset[str]] = {
+    "pcb": frozenset({"板材类型", "层数", "纵横尺寸", "板厚"}),
+    "smt": frozenset({"焊接面", "层数", "板厚", "纵横尺寸"}),
+}
 _NON_NEG_INT_RE = re.compile(r"^[0-9]+$")
+_POS_INT_RE = re.compile(r"^[1-9][0-9]*$")
 _CELL_REF_RE = re.compile(r"^([A-Za-z]+)([1-9][0-9]*)$")
 _LAYERS_RE = re.compile(r"^\s*([1-9][0-9]*)\s*层\s*$")
 _THICKNESS_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*mm\s*$", re.I)
@@ -90,6 +96,15 @@ _ALLOWED_WORKSHEET_REL_TYPES: frozenset[str] = frozenset(
         "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet",
         "http://purl.oclc.org/ooxml/officeDocument/relationships/worksheet",
     }
+)
+_ALLOWED_STYLES_REL_TYPES: frozenset[str] = frozenset(
+    {
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles",
+        "http://purl.oclc.org/ooxml/officeDocument/relationships/styles",
+    }
+)
+_ALLOWED_WORKBOOK_REL_TYPES: frozenset[str] = (
+    _ALLOWED_WORKSHEET_REL_TYPES | _ALLOWED_STYLES_REL_TYPES
 )
 _IDENTITY_ANCHOR_KEYS: tuple[str, ...] = (
     "project_uuid",
@@ -159,14 +174,19 @@ def _read_xlsx_entries(raw_bytes: bytes) -> dict[str, bytes]:
                 f"官方 .xlsx ZIP 条目数超出上限（{len(infos)} > {MAX_ZIP_ENTRIES}）"
             )
         for info in infos:
-            name = info.filename
-            _validate_zip_entry_name(name)
-            folded = name.lower()
-            if folded in seen_lower:
-                raise ValueError(f"官方 .xlsx ZIP 存在重复条目名：{name!r}")
-            seen_lower.add(folded)
+            raw_name = getattr(info, "orig_filename", info.filename)
+            norm_name = info.filename
+            _validate_zip_entry_name(raw_name)
+            _validate_zip_entry_name(norm_name)
+            raw_folded = raw_name.lower()
+            norm_folded = norm_name.lower()
+            if raw_folded in seen_lower or norm_folded in seen_lower:
+                raise ValueError(f"官方 .xlsx ZIP 存在重复条目名：{raw_name!r}")
+            seen_lower.add(raw_folded)
+            seen_lower.add(norm_folded)
+            name = norm_name
 
-            if folded == "xl/sharedstrings.xml":
+            if norm_folded == "xl/sharedstrings.xml" or raw_folded == "xl/sharedstrings.xml":
                 raise ValueError(
                     "不支持含 xl/sharedStrings.xml 的 .xlsx 报告；"
                     "当前仅支持嘉立创下单检查 v1.0.5 原生导出的 inlineStr .xlsx"
@@ -234,17 +254,27 @@ def _parse_xml_bytes(raw: bytes, entry_name: str) -> ET.Element:
         raise ValueError(f"官方 .xlsx XML 解析失败：{entry_name!r} ({exc})") from exc
 
 
-def _resolve_worksheet_rel_target(target: str, rel_id: str) -> str:
+def _reject_formula_elements(root: ET.Element, entry_name: str) -> None:
+    for elem in root.iter():
+        if _local_name(elem.tag) == "f":
+            raise ValueError(f"不支持含公式元素 <f> 的 .xlsx 部件：{entry_name!r}")
+
+
+def _validate_rel_target_safe(target: str, context: str) -> None:
     if not target or "\x00" in target:
-        raise ValueError(f"workbook.xml.rels 关系 {rel_id!r} 的 Target 为空或含 NUL")
+        raise ValueError(f"{context} 的 Target 为空或含 NUL")
     if "\\" in target:
-        raise ValueError(f"workbook.xml.rels 关系 {rel_id!r} 的 Target 含非法反斜杠：{target!r}")
+        raise ValueError(f"{context} 的 Target 含非法反斜杠：{target!r}")
     if target.startswith("/"):
-        raise ValueError(f"workbook.xml.rels 关系 {rel_id!r} 的 Target 禁止使用绝对路径：{target!r}")
+        raise ValueError(f"{context} 的 Target 禁止使用绝对路径：{target!r}")
     if _URL_SCHEME_RE.match(target) or ":" in target:
-        raise ValueError(f"workbook.xml.rels 关系 {rel_id!r} 的 Target 含非法协议/盘符：{target!r}")
+        raise ValueError(f"{context} 的 Target 含非法协议/盘符：{target!r}")
     if ".." in target.split("/"):
-        raise ValueError(f"workbook.xml.rels 关系 {rel_id!r} 的 Target 含路径穿越 '..'：{target!r}")
+        raise ValueError(f"{context} 的 Target 含路径穿越 '..'：{target!r}")
+
+
+def _resolve_worksheet_rel_target(target: str, rel_id: str) -> str:
+    _validate_rel_target_safe(target, f"workbook.xml.rels 关系 {rel_id!r}")
     resolved = posixpath.normpath(posixpath.join("xl", target))
     if not resolved.startswith("xl/") or resolved == "xl/":
         raise ValueError(f"workbook.xml.rels 关系 {rel_id!r} 解析出 xl/ 目录之外：{resolved!r}")
@@ -258,22 +288,34 @@ def _resolve_sheet_paths(entries: dict[str, bytes]) -> dict[str, str]:
         raise ValueError("官方 .xlsx 缺失 xl/workbook.xml 或 xl/_rels/workbook.xml.rels")
 
     rels_root = _parse_xml_bytes(rels_raw, "xl/_rels/workbook.xml.rels")
+    _reject_formula_elements(rels_root, "xl/_rels/workbook.xml.rels")
     rel_map: dict[str, tuple[str, str, str]] = {}
-    for elem in rels_root:
+    for elem in rels_root.iter():
         if _local_name(elem.tag) != "Relationship":
             continue
         rid = elem.attrib.get("Id", "").strip()
         rel_type = elem.attrib.get("Type", "").strip()
         target = elem.attrib.get("Target", "").strip()
         target_mode = elem.attrib.get("TargetMode", "").strip()
-        if not rid:
-            raise ValueError("workbook.xml.rels 存在缺少 Id 的 Relationship")
+        if not rid or not rel_type or not target:
+            raise ValueError("workbook.xml.rels 存在缺少 Id/Type/Target 的 Relationship")
         if rid in rel_map:
             raise ValueError(f"workbook.xml.rels 存在重复 Id：{rid!r}")
-        rel_map[rid] = (rel_type, target, target_mode)
+        if target_mode and target_mode.lower() != "internal":
+            raise ValueError(
+                f"workbook.xml.rels 关系 {rid!r} 不允许非内部 TargetMode={target_mode!r}"
+            )
+        resolved_target = _resolve_worksheet_rel_target(target, rid)
+        if rel_type not in _ALLOWED_WORKBOOK_REL_TYPES:
+            raise ValueError(
+                f"workbook.xml.rels 关系 {rid!r} 的关系类型不受支持：{rel_type!r}"
+            )
+        rel_map[rid] = (rel_type, resolved_target, target_mode)
 
     wb_root = _parse_xml_bytes(wb_raw, "xl/workbook.xml")
+    _reject_formula_elements(wb_root, "xl/workbook.xml")
     sheet_paths: dict[str, str] = {}
+    referenced_rids: set[str] = set()
     for elem in wb_root.iter():
         if _local_name(elem.tag) != "sheet":
             continue
@@ -289,21 +331,68 @@ def _resolve_sheet_paths(entries: dict[str, bytes]) -> dict[str, str]:
             raise ValueError(f"xl/workbook.xml 存在重复工作表名：{sheet_name!r}")
         if rid not in rel_map:
             raise ValueError(f"工作表 {sheet_name!r} 引用的关系 {rid!r} 不存在")
-        rel_type, target, target_mode = rel_map[rid]
+        rel_type, resolved, target_mode = rel_map[rid]
         if target_mode and target_mode.lower() == "external":
             raise ValueError(f"工作表 {sheet_name!r} 不允许外部关系 TargetMode=External")
-        if rel_type and rel_type not in _ALLOWED_WORKSHEET_REL_TYPES:
+        if rel_type not in _ALLOWED_WORKSHEET_REL_TYPES:
             raise ValueError(f"工作表 {sheet_name!r} 的关系类型非法：{rel_type!r}")
-        resolved = _resolve_worksheet_rel_target(target, rid)
         if resolved not in entries:
             raise ValueError(f"工作表 {sheet_name!r} 指向的 XML 文件缺失：{resolved!r}")
         sheet_paths[sheet_name] = resolved
+        referenced_rids.add(rid)
 
+    expected_sheets = {_RESULT_SHEET_NAME, _VIOLATION_SHEET_NAME}
     if _RESULT_SHEET_NAME not in sheet_paths:
         raise ValueError(f"官方 .xlsx 缺失必需工作表：{_RESULT_SHEET_NAME!r}")
     if _VIOLATION_SHEET_NAME not in sheet_paths:
         raise ValueError(f"官方 .xlsx 缺失必需工作表：{_VIOLATION_SHEET_NAME!r}")
+    extra_sheets = sorted(set(sheet_paths) - expected_sheets)
+    if extra_sheets:
+        raise ValueError(
+            f"官方 .xlsx 包含超出契约的额外工作表：{extra_sheets}（仅允许 {sorted(expected_sheets)}）"
+        )
+
+    for rid, (rel_type, resolved_target, _target_mode) in rel_map.items():
+        if rel_type in _ALLOWED_WORKSHEET_REL_TYPES and rid not in referenced_rids:
+            raise ValueError(
+                f"workbook.xml.rels 存在未被工作簿引用的多余工作表关系：{rid!r} -> {resolved_target!r}"
+            )
+
+    consumed_sheet_paths_lower = {p.lower() for p in sheet_paths.values()}
+    for entry_name in entries:
+        folded = entry_name.lower()
+        if folded.startswith("xl/worksheets/") and folded not in consumed_sheet_paths_lower:
+            raise ValueError(
+                f"官方 .xlsx 包内存在未被两张合法工作表引用的多余工作表条目：{entry_name!r}"
+            )
+
     return sheet_paths
+
+
+def _validate_package_parts(entries: dict[str, bytes], consumed_sheet_paths: set[str]) -> None:
+    already_parsed = {"xl/workbook.xml", "xl/_rels/workbook.xml.rels"} | {
+        p.lower() for p in consumed_sheet_paths
+    }
+    for entry_name, raw in entries.items():
+        folded = entry_name.lower()
+        if folded in already_parsed:
+            continue
+        if folded.endswith(".rels"):
+            root = _parse_xml_bytes(raw, entry_name)
+            _reject_formula_elements(root, entry_name)
+            for elem in root.iter():
+                if _local_name(elem.tag) != "Relationship":
+                    continue
+                target_mode = elem.attrib.get("TargetMode", "").strip()
+                if target_mode and target_mode.lower() != "internal":
+                    raise ValueError(
+                        f"关系部件 {entry_name!r} 不允许非内部 TargetMode={target_mode!r}"
+                    )
+                target = elem.attrib.get("Target", "").strip()
+                _validate_rel_target_safe(target, f"关系部件 {entry_name!r}")
+        elif folded.endswith(".xml"):
+            root = _parse_xml_bytes(raw, entry_name)
+            _reject_formula_elements(root, entry_name)
 
 
 def _extract_inline_str_text(cell: ET.Element, entry_name: str, cell_ref: str) -> str:
@@ -421,6 +510,7 @@ def _parse_sheet_rows(raw_xml: bytes, entry_name: str) -> list[tuple[int, dict[i
 
         rows_by_num[row_num] = cells
 
+    _reject_formula_elements(root, entry_name)
     return sorted(rows_by_num.items(), key=lambda item: item[0])
 
 
@@ -488,7 +578,7 @@ def _parse_strict_non_neg_int(raw: str, field_label: str) -> int:
     return int(raw)
 
 
-def _parse_violations_sheet(raw_xml: bytes, entry_name: str) -> list[dict[str, str]]:
+def _parse_violations_sheet(raw_xml: bytes, entry_name: str) -> tuple[list[dict[str, str]], bool]:
     rows = _parse_sheet_rows(raw_xml, entry_name)
     non_empty = [(rnum, cells) for rnum, cells in rows if _row_is_non_empty(cells)]
     if not non_empty:
@@ -524,7 +614,7 @@ def _parse_violations_sheet(raw_xml: bytes, entry_name: str) -> list[dict[str, s
         raise ValueError(
             f"工作表 {_VIOLATION_SHEET_NAME!r} 同时包含无违规占位行与真实违规明细，报告内部矛盾"
         )
-    return violations
+    return violations, saw_placeholder
 
 
 def _parse_results_sheet(raw_xml: bytes, entry_name: str) -> dict[str, Any]:
@@ -583,8 +673,11 @@ def _parse_results_sheet(raw_xml: bytes, entry_name: str) -> dict[str, Any]:
     warning_count = _parse_strict_non_neg_int(raw_metadata["警告数量"], "警告数量")
 
     items: list[dict[str, str]] = []
+    seen_ids: set[int] = set()
+    seen_names: set[str] = set()
     layers_count: int | None = None
     thickness_mm: float | None = None
+    item_thickness_raw: str | None = None
     width_mm: float | None = None
     height_mm: float | None = None
     mounting_sides: str | None = None
@@ -596,8 +689,25 @@ def _parse_results_sheet(raw_xml: bytes, entry_name: str) -> dict[str, Any]:
                 f"工作表 {_RESULT_SHEET_NAME!r} 第 {rnum} 行明细包含超出 5 列的非空内容"
             )
         id_raw, name_raw, std_raw, actual_raw, res_raw = _row_tuple(cells, 5)
+        if not _POS_INT_RE.fullmatch(id_raw):
+            raise ValueError(
+                f"工作表 {_RESULT_SHEET_NAME!r} 第 {rnum} 行编号必须为严格正整数，当前值："
+                f"{sanitize_untrusted_text(id_raw, max_len=24)!r}"
+            )
+        item_id = int(id_raw)
+        if item_id in seen_ids:
+            raise ValueError(f"工作表 {_RESULT_SHEET_NAME!r} 存在重复检测编号：{item_id}")
+        seen_ids.add(item_id)
+
         if not name_raw:
             raise ValueError(f"工作表 {_RESULT_SHEET_NAME!r} 第 {rnum} 行检测项目为空")
+        if name_raw in seen_names:
+            raise ValueError(
+                f"工作表 {_RESULT_SHEET_NAME!r} 存在重复检测项目："
+                f"{sanitize_untrusted_text(name_raw, max_len=_TEXT_ITEM_MAX)!r}"
+            )
+        seen_names.add(name_raw)
+
         status = _ITEM_RESULT_MAP.get(res_raw)
         if status is None:
             raise ValueError(
@@ -607,6 +717,7 @@ def _parse_results_sheet(raw_xml: bytes, entry_name: str) -> dict[str, Any]:
         if name_raw == "层数" and layers_count is None:
             layers_count = _parse_positive_int_match(_LAYERS_RE, actual_raw)
         elif name_raw == "板厚" and thickness_mm is None:
+            item_thickness_raw = actual_raw
             thickness_mm = _parse_positive_float_match(_THICKNESS_RE, actual_raw)
         elif name_raw == "纵横尺寸" and width_mm is None and height_mm is None:
             width_mm, height_mm = _parse_dimensions(actual_raw)
@@ -628,6 +739,69 @@ def _parse_results_sheet(raw_xml: bytes, entry_name: str) -> dict[str, Any]:
 
     if not items:
         raise ValueError(f"工作表 {_RESULT_SHEET_NAME!r} 明细项为空")
+
+    expected_count = _EXPECTED_ITEM_COUNTS[report_type]
+    if len(items) != expected_count:
+        raise ValueError(
+            f"官方 {report_type.upper()} 报告明细项数量必须恰好为 {expected_count} 项（v1.0.5 契约），"
+            f"当前解析为 {len(items)} 项"
+        )
+    expected_ids = set(range(1, expected_count + 1))
+    if seen_ids != expected_ids:
+        missing_ids = sorted(expected_ids - seen_ids)
+        extra_ids = sorted(seen_ids - expected_ids)
+        raise ValueError(
+            f"官方 {report_type.upper()} 报告明细编号集合必须精确等于 1..{expected_count}"
+            f"（缺失={missing_ids}，多余={extra_ids}）"
+        )
+    missing_item_names = sorted(_REQUIRED_ITEM_NAMES[report_type] - seen_names)
+    if missing_item_names:
+        raise ValueError(
+            f"官方 {report_type.upper()} 报告缺失必需物理检测项目：{missing_item_names}"
+        )
+
+    if report_type == "pcb":
+        meta_thickness_raw = raw_metadata.get("板厚", "").strip()
+        meta_thickness_mm = (
+            _parse_positive_float_match(_THICKNESS_RE, meta_thickness_raw)
+            if meta_thickness_raw
+            else None
+        )
+        item_thickness_mm = thickness_mm
+        if meta_thickness_mm is not None and item_thickness_mm is not None:
+            if abs(meta_thickness_mm - item_thickness_mm) > _THICKNESS_TOL_MM + _EPS:
+                raise ValueError(
+                    f"官方 PCB 报告内部矛盾：顶部元数据板厚（{meta_thickness_mm}mm）"
+                    f"与明细行板厚（{item_thickness_mm}mm）不一致"
+                )
+        elif (
+            meta_thickness_mm is not None
+            and item_thickness_mm is None
+            and item_thickness_raw
+        ):
+            raise ValueError(
+                f"官方 PCB 报告内部矛盾：顶部元数据板厚（{sanitize_untrusted_text(meta_thickness_raw, max_len=_TEXT_META_MAX)!r}）"
+                f"与明细行板厚（{sanitize_untrusted_text(item_thickness_raw, max_len=_TEXT_VALUE_MAX)!r}）不一致"
+            )
+        elif (
+            meta_thickness_mm is None
+            and meta_thickness_raw
+            and item_thickness_mm is not None
+        ):
+            raise ValueError(
+                f"官方 PCB 报告内部矛盾：顶部元数据板厚（{sanitize_untrusted_text(meta_thickness_raw, max_len=_TEXT_META_MAX)!r}）"
+                f"与明细行板厚（{sanitize_untrusted_text(item_thickness_raw or '', max_len=_TEXT_VALUE_MAX)!r}）不一致"
+            )
+
+        meta_material_raw = raw_metadata.get("板材", "").strip()
+        if meta_material_raw and item_material_raw:
+            if meta_material_raw.casefold() != item_material_raw.strip().casefold():
+                raise ValueError(
+                    "官方 PCB 报告内部矛盾：顶部元数据板材"
+                    f"（{sanitize_untrusted_text(meta_material_raw, max_len=_TEXT_META_MAX)!r}）"
+                    "与明细行板材类型"
+                    f"（{sanitize_untrusted_text(item_material_raw, max_len=_TEXT_VALUE_MAX)!r}）不一致"
+                )
 
     if thickness_mm is None and raw_metadata.get("板厚"):
         thickness_mm = _parse_positive_float_match(_THICKNESS_RE, raw_metadata["板厚"])
@@ -682,6 +856,7 @@ def _check_internal_consistency(
     item_error_count: int,
     item_warning_count: int,
     violation_count: int,
+    saw_placeholder: bool = False,
 ) -> None:
     if error_count != item_error_count:
         raise ValueError(
@@ -696,10 +871,15 @@ def _check_internal_consistency(
             raise ValueError(
                 "官方报告内部矛盾：顶部错误/警告数量均为 0，但检查结果不是通过或违规明细非空"
             )
-    elif result_status != "fail":
-        raise ValueError(
-            "官方报告内部矛盾：存在错误或警告检查项，但顶部检查结果并非 '不通过'"
-        )
+    else:
+        if result_status != "fail":
+            raise ValueError(
+                "官方报告内部矛盾：存在错误或警告检查项，但顶部检查结果并非 '不通过'"
+            )
+        if saw_placeholder:
+            raise ValueError(
+                "官方报告内部矛盾：存在错误或警告检查项，但违规明细填写了无违规占位行"
+            )
 
 
 def parse_jlc_dfm_xlsx(path: str | Path) -> dict[str, Any]:
@@ -730,12 +910,13 @@ def parse_jlc_dfm_xlsx(path: str | Path) -> dict[str, Any]:
     file_sha256 = hashlib.sha256(raw_bytes).hexdigest().lower()
     entries = _read_xlsx_entries(raw_bytes)
     sheet_paths = _resolve_sheet_paths(entries)
+    _validate_package_parts(entries, set(sheet_paths.values()))
 
     parsed_result = _parse_results_sheet(
         entries[sheet_paths[_RESULT_SHEET_NAME]],
         sheet_paths[_RESULT_SHEET_NAME],
     )
-    violations = _parse_violations_sheet(
+    violations, saw_placeholder = _parse_violations_sheet(
         entries[sheet_paths[_VIOLATION_SHEET_NAME]],
         sheet_paths[_VIOLATION_SHEET_NAME],
     )
@@ -751,6 +932,7 @@ def parse_jlc_dfm_xlsx(path: str | Path) -> dict[str, Any]:
         item_error_count=item_error_count,
         item_warning_count=item_warning_count,
         violation_count=len(violations),
+        saw_placeholder=saw_placeholder,
     )
 
     return {
@@ -1121,8 +1303,9 @@ def evaluate_jlc_dfm_reports(
                     }
                 )
 
-        # 4. Each report's file_sha256 (and optional report_type)
+        # 4. Bidirectional exact set match between supplied reports and binding.reports
         binding_by_sha = {item["sha256"].lower(): item for item in validated_binding["reports"]}
+        supplied_by_sha = {r["file_sha256"].lower(): r for r in reports}
         for r in reports:
             sha = r["file_sha256"].lower()
             b_entry = binding_by_sha.get(sha)
@@ -1147,15 +1330,65 @@ def evaluate_jlc_dfm_reports(
                     }
                 )
 
-        # 5. Cross-check physical consistency hard checks
+        for item in sorted(
+            validated_binding["reports"],
+            key=lambda x: (x.get("report_type") or "", x["sha256"].lower()),
+        ):
+            expected_sha = item["sha256"].lower()
+            if expected_sha not in supplied_by_sha:
+                declared_type = item.get("report_type")
+                type_label = declared_type.upper() if declared_type else "未声明类型"
+                binding_mismatches.append(
+                    {
+                        "code": "BINDING_MANIFEST_REPORT_MISSING",
+                        "message": (
+                            f"binding.reports 声明的 {type_label} 官方报告 SHA-256（{expected_sha[:12]}）"
+                            "未在本次实传报告中提交。"
+                        ),
+                    }
+                )
+
+        # 5. Cross-check physical consistency hard checks & required evidence completeness
         for cc in cross_checks:
+            rtype_upper = cc["report_type"].upper()
             for mc in cc["mismatch_codes"]:
                 binding_mismatches.append(
                     {
                         "code": f"CROSS_CHECK_{mc.upper()}",
                         "message": (
-                            f"{cc['report_type'].upper()} 官方报告跨源物理一致性失配：{mc}"
+                            f"{rtype_upper} 官方报告跨源物理一致性失配：{mc}"
                         ),
+                    }
+                )
+            if cc["dimensions"]["status"] == "missing_data":
+                binding_mismatches.append(
+                    {
+                        "code": "CROSS_CHECK_DIMENSIONS_MISSING_DATA",
+                        "message": f"{rtype_upper} 官方报告缺少必需物理比对证据：纵横尺寸（missing_data）。",
+                    }
+                )
+            if cc["layers"]["status"] == "missing_data":
+                binding_mismatches.append(
+                    {
+                        "code": "CROSS_CHECK_LAYERS_MISSING_DATA",
+                        "message": f"{rtype_upper} 官方报告缺少必需物理比对证据：层数（missing_data）。",
+                    }
+                )
+            if cc["thickness"]["status"] == "missing_data":
+                binding_mismatches.append(
+                    {
+                        "code": "CROSS_CHECK_THICKNESS_MISSING_DATA",
+                        "message": f"{rtype_upper} 官方报告缺少必需物理比对证据：板厚（missing_data）。",
+                    }
+                )
+            if (
+                cc["report_type"] == "smt"
+                and cc["mounting_sides"]["status"] == "missing_data"
+            ):
+                binding_mismatches.append(
+                    {
+                        "code": "CROSS_CHECK_MOUNTING_SIDES_MISSING_DATA",
+                        "message": "SMT 官方报告缺少必需物理比对证据：焊接面（missing_data）。",
                     }
                 )
 

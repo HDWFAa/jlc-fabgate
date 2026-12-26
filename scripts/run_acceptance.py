@@ -479,6 +479,7 @@ def main(argv: list[str] | None = None) -> int:
             "test_m1_fix4_diff_policy.py",
             "test_cli_errors.py",
             "test_jlc_dfm_report.py",
+            "test_m2_fix1b_contracts.py",
         ]
     )
 

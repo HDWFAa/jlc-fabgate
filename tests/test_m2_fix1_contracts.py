@@ -444,7 +444,11 @@ class M2Fix1ContractsTest(unittest.TestCase):
             insp_zh = json.loads(frames_zh[0]["result"]["content"][0]["text"])
             audit_zh = json.loads(frames_zh[1]["result"]["content"][0]["text"])
             self.assertEqual(insp_zh["status"], "ok")
-            self.assertIn("中文 路径 测试板", insp_zh["project_root"])
+            self.assertNotIn("project_root", insp_zh)
+            self.assertNotIn(str(zh_proj).lower(), json.dumps(insp_zh, ensure_ascii=False).lower())
+            self.assertNotIn(zh_proj.as_posix().lower(), json.dumps(insp_zh, ensure_ascii=False).replace("\\\\", "/").lower())
+            insp_zh_with_root = inspect_eprj3(zh_proj, include_project_root=True)
+            self.assertIn("中文 路径 测试板", insp_zh_with_root["project_root"])
             self.assertEqual(audit_zh["exit_code"], 0)
             self.assertEqual(compute_dir_sha256(zh_proj), sha_before)
 
