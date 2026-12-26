@@ -470,7 +470,46 @@ def handle_jsonrpc_message(msg: Any) -> dict[str, Any] | None:
 
 
 def run_stdio_server() -> int:
-    """Run MCP stdio server (line-delimited JSON-RPC 2.0 over stdin/stdout)."""
+    """Run MCP stdio server (UTF-8 line-delimited JSON-RPC 2.0 over stdin/stdout)."""
+    stdin_buf = getattr(sys.stdin, "buffer", None)
+    stdout_buf = getattr(sys.stdout, "buffer", None)
+
+    if stdin_buf is not None and stdout_buf is not None:
+        def _write_utf8(payload: dict[str, Any]) -> None:
+            stdout_buf.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+            stdout_buf.flush()
+
+        for raw_bytes in stdin_buf:
+            if not raw_bytes.strip():
+                continue
+            try:
+                line = raw_bytes.decode("utf-8").strip()
+            except UnicodeDecodeError as exc:
+                _write_utf8(_rpc_error(None, -32700, f"Parse error: invalid UTF-8 ({exc.reason})"))
+                continue
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError as exc:
+                _write_utf8(_rpc_error(None, -32700, f"Parse error: {exc.msg}"))
+                continue
+            try:
+                response = handle_jsonrpc_message(msg)
+            except Exception as exc:
+                response = _rpc_error(None, -32603, f"Internal error: {exc}")
+            if response is not None:
+                _write_utf8(response)
+        return 0
+
+    for stream in (sys.stdin, sys.stdout):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8")
+            except (OSError, ValueError):
+                pass
+
     for raw_line in sys.stdin:
         line = raw_line.strip()
         if not line:

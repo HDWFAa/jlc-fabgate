@@ -756,19 +756,22 @@ class JlcDfmReportTest(unittest.TestCase):
             self.assertIn("`(10.0, 20.0)`", err_md)
             self.assertNotIn("坐标 ``", err_md)
 
-            # Bound warning-only (0 err, 1 warn) + local PASS -> exit 0 + JLC_DFM_OFFICIAL_WARNING + P2_DFM_WARN
+            # Bound warning-only (0 err, 1 warn, top "不通过", 2 violation rows) + local PASS -> exit 0 + JLC_DFM_OFFICIAL_WARNING + P2_DFM_WARN
             pcb_warn, pcb_warn_sha = _build_xlsx(
                 tmp / "pcb_warn.xlsx",
                 kind="pcb",
                 dims="50.00x40.00mm",
-                result_label="警告",
+                result_label="不通过",
                 error_count=0,
                 warning_count=1,
                 items=_default_pcb_items(
                     dims="50.00x40.00mm",
                     item_overrides={15: ("有铜插件焊盘焊环", "建议≥0.25 / 极限0.18mm", "最小0.20mm", "警告")},
                 ),
-                violations=[["1", "(5.0, 5.0)", "焊环偏小 0.20mm"]],
+                violations=[
+                    ["1", "(5.0, 5.0)", "焊环偏小 0.20mm"],
+                    ["2", "(6.0, 6.0)", "焊环偏小 0.21mm"],
+                ],
             )
             bind_warn = _make_binding(
                 f1_sha,
@@ -782,6 +785,8 @@ class JlcDfmReportTest(unittest.TestCase):
             self.assertEqual(res_warn["exit_code"], 0)
             self.assertEqual(res_warn["status"], "ok")
             self.assertEqual(res_warn["jlc_dfm_reports"]["binding_status"], "verified_bound")
+            self.assertEqual(res_warn["jlc_dfm_reports"]["reports"][0]["result_label"], "不通过")
+            self.assertEqual(len(res_warn["jlc_dfm_reports"]["reports"][0]["violations"]), 2)
             self.assertIn("JLC_DFM_OFFICIAL_WARNING", _reason_codes(res_warn["gate_decision"], "advisory_reasons"))
             self.assertFalse(any(a["priority"] == "P0_BLOCKER" for a in res_warn["agent_actions"]))
             warn_act = next(
@@ -1061,9 +1066,58 @@ class JlcDfmReportTest(unittest.TestCase):
                 (
                     "err0_warn1_with_all_ok_rows",
                     {
+                        "result_label": "不通过",
+                        "error_count": 0,
+                        "warning_count": 1,
+                        "items": _default_pcb_items(),
+                    },
+                ),
+                (
+                    "err0_warn1_with_pass_label",
+                    {
+                        "result_label": "通过",
+                        "error_count": 0,
+                        "warning_count": 1,
+                        "items": _default_pcb_items(item_overrides={15: ("焊环", "≥0.25", "0.20", "警告")}),
+                        "violations": [["1", "(5, 5)", "焊环偏小"]],
+                    },
+                ),
+                (
+                    "err0_warn1_with_unofficial_warning_label",
+                    {
                         "result_label": "警告",
                         "error_count": 0,
                         "warning_count": 1,
+                        "items": _default_pcb_items(item_overrides={15: ("焊环", "≥0.25", "0.20", "警告")}),
+                        "violations": [["1", "(5, 5)", "焊环偏小"]],
+                    },
+                ),
+                (
+                    "err2_with_1_error_item",
+                    {
+                        "result_label": "不通过",
+                        "error_count": 2,
+                        "warning_count": 0,
+                        "items": _default_pcb_items(item_overrides={13: ("最小线距", "≥0.1mm", "0.09mm", "错误")}),
+                        "violations": [["1", "(1, 2)", "线距不足"]],
+                    },
+                ),
+                (
+                    "warn2_with_1_warning_item",
+                    {
+                        "result_label": "不通过",
+                        "error_count": 0,
+                        "warning_count": 2,
+                        "items": _default_pcb_items(item_overrides={15: ("焊环", "≥0.25", "0.20", "警告")}),
+                        "violations": [["1", "(5, 5)", "焊环偏小"]],
+                    },
+                ),
+                (
+                    "err0_warn0_with_fail_label",
+                    {
+                        "result_label": "不通过",
+                        "error_count": 0,
+                        "warning_count": 0,
                         "items": _default_pcb_items(),
                     },
                 ),

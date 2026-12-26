@@ -210,7 +210,43 @@ def _build_agent_actions(
         return actions
 
     if inspection.get("status") == "needs_board_selection":
-        raw_boards = [str(b.get("pcb_title") or b.get("board_id") or "") for b in inspection.get("available_boards") or []]
+        avail_boards = [b for b in (inspection.get("available_boards") or []) if isinstance(b, dict)]
+        raw_boards = [str(b.get("pcb_title") or b.get("board_id") or "") for b in avail_boards]
+        safe_boards = [
+            {
+                "pcb_uuid": sanitize_untrusted_text(str(b.get("pcb_uuid") or ""), max_len=64),
+                "pcb_title": sanitize_untrusted_text(str(b.get("pcb_title") or ""), max_len=64),
+                "board_id": sanitize_untrusted_text(str(b.get("board_id") or ""), max_len=64),
+                "pcb_file": sanitize_untrusted_text(str(b.get("pcb_file") or ""), max_len=128),
+            }
+            for b in avail_boards
+        ]
+        ambiguous_id = str(inspection.get("ambiguous_board_id") or "").strip()
+        board_titles = [sanitize_untrusted_text(b, max_len=64) for b in raw_boards]
+        if ambiguous_id:
+            summary_msg = (
+                f"板卡标识 '{_safe_label(ambiguous_id, max_len=64)}' 存在歧义，命中 {len(raw_boards)} 块 PCB，"
+                "请改用唯一的 pcb_uuid 或 pcb_title 指定目标板卡"
+            )
+            suggested_msg = (
+                "向用户展示冲突候选板卡列表（见 untrusted_data.boards 与 untrusted_data.board_titles），"
+                "并使用唯一的 pcb_uuid 或 pcb_title 通过 --board / board_id 参数重新调用 audit_board"
+            )
+            board_ud: dict[str, Any] = {
+                "ambiguous_board_id": sanitize_untrusted_text(ambiguous_id, max_len=64),
+                "board_titles": board_titles,
+                "boards": safe_boards,
+            }
+        else:
+            summary_msg = f"多板工程包含 {len(raw_boards)} 块 PCB，需显式指定目标板卡"
+            suggested_msg = (
+                "向用户展示可选板卡列表（见 untrusted_data.boards 与 untrusted_data.board_titles），"
+                "并使用 --board / board_id 参数重新调用 audit_board"
+            )
+            board_ud = {
+                "board_titles": board_titles,
+                "boards": safe_boards,
+            }
         add(
             "BOARD-SEL",
             "select_board",
@@ -219,9 +255,9 @@ def _build_agent_actions(
             "inspection",
             "order_config",
             raw_boards,
-            f"多板工程包含 {len(raw_boards)} 块 PCB，需显式指定目标板卡",
-            "向用户展示可选板卡列表（见 untrusted_data.board_titles），并使用 --board / board_id 参数重新调用 audit_board",
-            untrusted_data={"board_titles": [sanitize_untrusted_text(b, max_len=64) for b in raw_boards]},
+            summary_msg,
+            suggested_msg,
+            untrusted_data=board_ud,
         )
         return actions
 

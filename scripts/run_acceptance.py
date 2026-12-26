@@ -453,7 +453,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     print(f"=== JLC FabGate v{__version__}（规则 2026-cn-v4.1）分项独立机检验收 (G1–G5) ===")
-    g1_tests = _run_modules(["test_parser.py", "test_fixtures_e2e.py"])
+    g1_tests = _run_modules(["test_parser.py", "test_m2_fix1_contracts.py", "test_fixtures_e2e.py"])
     g2_tests = _run_modules(
         ["test_fab_gates.py", "test_order_config_validation.py", "test_policy.py", "test_fixtures_e2e.py"]
     )

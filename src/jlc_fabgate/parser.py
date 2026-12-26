@@ -2491,6 +2491,99 @@ def _analyze_footprint_geometry(pads: list[dict[str, Any]], fp_title: str, dev_t
     }
 
 
+_VALID_ADD_INTO_BOM_VALUES: frozenset[str] = frozenset(
+    {"no", "false", "0", "否", "yes", "true", "1", "是"}
+)
+
+
+def _is_attr_present(val: Any) -> bool:
+    """Return True when an attribute value is explicitly supplied (False and 0 count as present)."""
+    if val is None:
+        return False
+    if isinstance(val, str):
+        return bool(val.strip())
+    return True
+
+
+def _normalize_add_into_bom(val: Any) -> tuple[str, str | None]:
+    """Normalize an explicit `Add into BOM` value or return a fail-closed error reason."""
+    if isinstance(val, bool):
+        return ("true" if val else "false"), None
+    if isinstance(val, int):
+        if val in (0, 1):
+            return str(val), None
+        return "yes", f"整数值仅支持 0 或 1，实际为 {val}"
+    if isinstance(val, str):
+        stripped = val.strip()
+        if stripped.lower() in _VALID_ADD_INTO_BOM_VALUES:
+            return stripped, None
+        return "yes", f"无法识别的字符串取值 {stripped!r}（合法值：yes/no/true/false/1/0/是/否）"
+    return "yes", f"不支持的值类型 {type(val).__name__}"
+
+
+def _format_board_candidates(targets: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """Return board candidates deterministically sorted by (pcb_uuid, pcb_rel)."""
+    return [
+        {
+            "board_id": t["board_id"],
+            "board_title": t["board_title"],
+            "pcb_uuid": t["pcb_uuid"],
+            "pcb_title": t["pcb_title"],
+            "pcb_file": t["pcb_rel"],
+        }
+        for t in sorted(targets, key=lambda item: (item["pcb_uuid"], item["pcb_rel"]))
+    ]
+
+
+def _collect_sim_schematic_info(
+    profile: dict[str, Any],
+    sheets_map: dict[str, Any],
+    uuid_to_file: dict[str, Path],
+) -> tuple[set[str], set[Path]]:
+    """Collect simulation schematic UUIDs and `.esch2` files to exclude from PCB enrichment."""
+    raw_sim = profile.get("simSchematics")
+    sim_sch_uuids: set[str] = set()
+    sim_sch_files: set[Path] = set()
+    entries: list[tuple[str | None, Any]] = []
+    if isinstance(raw_sim, dict):
+        entries = [(str(k), v) for k, v in raw_sim.items()]
+    elif isinstance(raw_sim, list):
+        entries = [(None, v) for v in raw_sim]
+
+    for key_id, item in entries:
+        if key_id:
+            sim_sch_uuids.add(key_id)
+        if isinstance(item, str) and item.strip():
+            sim_sch_uuids.add(item.strip())
+        elif isinstance(item, dict):
+            u = str(item.get("uuid") or "").strip()
+            if u:
+                sim_sch_uuids.add(u)
+            item_sheets = item.get("sheets")
+            if isinstance(item_sheets, dict):
+                for sk, sv in item_sheets.items():
+                    sim_sch_uuids.add(str(sk))
+                    if isinstance(sv, dict) and sv.get("uuid"):
+                        sim_sch_uuids.add(str(sv["uuid"]))
+            elif isinstance(item_sheets, list):
+                for sv in item_sheets:
+                    if isinstance(sv, str) and sv.strip():
+                        sim_sch_uuids.add(sv.strip())
+                    elif isinstance(sv, dict) and sv.get("uuid"):
+                        sim_sch_uuids.add(str(sv["uuid"]))
+
+    for u in sim_sch_uuids:
+        sf = uuid_to_file.get(u)
+        if sf is not None:
+            sim_sch_files.add(sf)
+    for sh in sheets_map.values():
+        if isinstance(sh, dict) and str(sh.get("schematic_uuid") or "") in sim_sch_uuids:
+            sf = uuid_to_file.get(str(sh.get("uuid") or ""))
+            if sf is not None:
+                sim_sch_files.add(sf)
+    return sim_sch_uuids, sim_sch_files
+
+
 def _classify_component_role(
     designator: str,
     device_name: str,
@@ -2593,6 +2686,7 @@ def _parse_schematic_enrichment(
                 continue
             active = resolve_v4_records(s["records"])
             attrs_by_parent: dict[str, dict[str, Any]] = {}
+            attr_lines_by_parent: dict[str, dict[str, int]] = {}
             for rec in active:
                 tp = rec["type"]
                 d = rec["data"]
@@ -2601,7 +2695,9 @@ def _parse_schematic_enrichment(
                 if tp == "ATTR":
                     pid = str(d.get("parentId") or "")
                     if pid and d.get("key") is not None:
-                        attrs_by_parent.setdefault(pid, {})[str(d["key"])] = d.get("value")
+                        key_str = str(d["key"])
+                        attrs_by_parent.setdefault(pid, {})[key_str] = d.get("value")
+                        attr_lines_by_parent.setdefault(pid, {})[key_str] = rec["line_no"]
                 elif tp in ("TEXT", "STRING"):
                     txt = str(d.get("text") or d.get("value") or "").strip()
                     if txt:
@@ -2612,6 +2708,7 @@ def _parse_schematic_enrichment(
                     continue
                 cid = rec["id"]
                 cattrs = attrs_by_parent.get(cid, {})
+                calines = attr_lines_by_parent.get(cid, {})
                 des = str(cattrs.get("Designator") or "").strip()
                 if not des or des.endswith("?"):
                     continue
@@ -2624,8 +2721,11 @@ def _parse_schematic_enrichment(
                     entry["pin_names"] = sym_pins[sym_uuid]
                 if cattrs.get("Value") and not entry.get("value"):
                     entry["value"] = str(cattrs["Value"])
-                if cattrs.get("Add into BOM") is not None:
-                    entry["add_into_bom"] = str(cattrs["Add into BOM"])
+                raw_sch_bom = cattrs.get("Add into BOM")
+                if _is_attr_present(raw_sch_bom):
+                    entry["add_into_bom"] = raw_sch_bom
+                    entry["add_into_bom_file"] = rel
+                    entry["add_into_bom_line_no"] = calines.get("Add into BOM", rec["line_no"])
                 lcsc = _extract_lcsc(cattrs, dev_attrs)
                 if lcsc and not entry.get("lcsc"):
                     entry["lcsc"] = lcsc
@@ -2884,6 +2984,7 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
         if p_file is not None:
             pcb_targets.append(
                 {
+                    "board_ref": b_uuid,
                     "board_id": b_uuid or p_uuid,
                     "board_title": str(b_info.get("title") or p_info.get("title") or p_uuid),
                     "pcb_uuid": p_uuid,
@@ -2898,6 +2999,7 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
         for pf in sorted(p for p in doc_files if p.suffix.lower() == ".epcb2"):
             pcb_targets.append(
                 {
+                    "board_ref": "",
                     "board_id": pf.stem,
                     "board_title": pf.stem,
                     "pcb_uuid": pf.stem,
@@ -2917,7 +3019,7 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
             "warnings": [],
         }
 
-    # Multi-board selection check.
+    # Multi-board selection check (order-independent, deterministic 3-tier unique match).
     selected: dict[str, Any] | None = None
     if len(pcb_targets) > 1 and not board_id:
         return {
@@ -2926,36 +3028,58 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
             "project_name": project_name,
             "project_root": str(root),
             "message": f"检测到多板工程（共 {len(pcb_targets)} 个 PCB），请通过 --board / board_id 指定目标板卡",
-            "available_boards": [
-                {
-                    "board_id": t["board_id"],
-                    "board_title": t["board_title"],
-                    "pcb_uuid": t["pcb_uuid"],
-                    "pcb_title": t["pcb_title"],
-                    "pcb_file": t["pcb_rel"],
-                }
-                for t in pcb_targets
-            ],
+            "available_boards": _format_board_candidates(pcb_targets),
             "parse_errors": [],
             "warnings": [],
         }
 
     if board_id:
         needle = board_id.strip()
-        for t in pcb_targets:
-            if needle in {t["board_id"], t["pcb_uuid"], t["pcb_title"], t["board_title"], t["pcb_file"].stem}:
-                selected = t
-                break
+        uuid_matches = [t for t in pcb_targets if t["pcb_uuid"] == needle]
+        ambiguous_matches: list[dict[str, Any]] | None = None
+        if len(uuid_matches) == 1:
+            selected = uuid_matches[0]
+        elif len(uuid_matches) > 1:
+            ambiguous_matches = uuid_matches
+        else:
+            pcb_matches = [
+                t for t in pcb_targets if needle in {t["pcb_title"], t["pcb_file"].stem, t["pcb_rel"]}
+            ]
+            if len(pcb_matches) == 1:
+                selected = pcb_matches[0]
+            elif len(pcb_matches) > 1:
+                ambiguous_matches = pcb_matches
+            else:
+                board_matches = [t for t in pcb_targets if needle in {t["board_id"], t["board_title"]}]
+                if len(board_matches) == 1:
+                    selected = board_matches[0]
+                elif len(board_matches) > 1:
+                    ambiguous_matches = board_matches
+
+        if ambiguous_matches is not None:
+            sorted_matches = _format_board_candidates(ambiguous_matches)
+            return {
+                "status": "needs_board_selection",
+                "project_uuid": project_uuid,
+                "project_name": project_name,
+                "project_root": str(root),
+                "ambiguous_board_id": needle,
+                "message": (
+                    f"板卡标识 '{sanitize_untrusted_text(needle, max_len=64)}' 存在歧义，"
+                    f"同时命中 {len(sorted_matches)} 个 PCB；请改用唯一的 pcb_uuid 或唯一 pcb_title 指定目标板卡"
+                ),
+                "available_boards": sorted_matches,
+                "parse_errors": [],
+                "warnings": [],
+            }
         if selected is None:
+            sorted_boards = _format_board_candidates(pcb_targets)
             return {
                 "status": "error",
                 "project_uuid": project_uuid,
                 "project_name": project_name,
-                "error": f"未找到指定的板卡 '{board_id}'，可选板卡：{[t['pcb_title'] for t in pcb_targets]}",
-                "available_boards": [
-                    {"board_id": t["board_id"], "pcb_uuid": t["pcb_uuid"], "pcb_title": t["pcb_title"]}
-                    for t in pcb_targets
-                ],
+                "error": f"未找到指定的板卡 '{board_id}'，可选板卡：{[b['pcb_title'] for b in sorted_boards]}",
+                "available_boards": sorted_boards,
                 "parse_errors": [],
                 "warnings": [],
             }
@@ -2979,6 +3103,7 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
 
     # Build embedded DEVICE, FOOTPRINT, SYMBOL maps from PCB file.
     device_metas: dict[str, dict[str, Any]] = {}
+    device_meta_lines: dict[str, int] = {}
     footprint_data: dict[str, dict[str, Any]] = {}
     symbol_segs: dict[str, dict[str, Any]] = {}
     for seg in pcb_segs:
@@ -2987,6 +3112,7 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
             for r in resolve_v4_records(seg["records"]):
                 if r["type"] == "META" and isinstance(r["data"], dict):
                     device_metas[seg["uuid"]] = r["data"]
+                    device_meta_lines[seg["uuid"]] = r["line_no"]
         elif dt == "FOOTPRINT":
             fp_active = resolve_v4_records(seg["records"])
             fp_meta = next((r["data"] for r in fp_active if r["type"] == "META" and isinstance(r["data"], dict)), {})
@@ -3006,21 +3132,55 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
 
     pcb_symbol_pins = _extract_symbol_pins(symbol_segs)
 
-    # Find linked schematic sheets for this board.
+    # Find linked schematic sheets for this board with strict multi-board isolation.
+    is_multiboard = (len(pcb_targets) > 1) or (len(boards_map) > 1)
+    sim_sch_uuids, sim_sch_files = _collect_sim_schematic_info(profile, sheets_map, uuid_to_file)
+    all_esch2 = sorted(
+        (p for p in doc_files if p.suffix.lower() == ".esch2"),
+        key=lambda p: p.relative_to(root).as_posix(),
+    )
     linked_sch_files: list[Path] = []
-    target_board_uuid = selected["board_id"]
-    linked_sch_uuids = {
-        str(s.get("uuid"))
-        for s in schs_map.values()
-        if isinstance(s, dict) and (s.get("board") == target_board_uuid or len(boards_map) <= 1)
-    }
-    for sh in sheets_map.values():
-        if isinstance(sh, dict) and str(sh.get("schematic_uuid") or "") in linked_sch_uuids:
-            sf = uuid_to_file.get(str(sh.get("uuid") or ""))
-            if sf and sf not in linked_sch_files:
-                linked_sch_files.append(sf)
-    if not linked_sch_files:
-        linked_sch_files = sorted(p for p in doc_files if p.suffix.lower() == ".esch2")
+    target_board_ref = str(selected.get("board_ref") or "").strip()
+
+    if is_multiboard:
+        if target_board_ref:
+            linked_sch_uuids = {
+                str(s.get("uuid"))
+                for s in schs_map.values()
+                if isinstance(s, dict)
+                and str(s.get("uuid") or "") not in sim_sch_uuids
+                and str(s.get("board") or "").strip() == target_board_ref
+            }
+            for sh in sheets_map.values():
+                if isinstance(sh, dict) and str(sh.get("schematic_uuid") or "") in linked_sch_uuids:
+                    sf = uuid_to_file.get(str(sh.get("uuid") or ""))
+                    if sf and sf not in sim_sch_files and sf not in linked_sch_files:
+                        linked_sch_files.append(sf)
+            linked_sch_files.sort(key=lambda p: p.relative_to(root).as_posix())
+        if not linked_sch_files and all_esch2:
+            warnings.append(
+                "多板工程中当前选中板卡未关联专属原理图，已跳过其他板卡的原理图属性补全，避免跨板影响 BOM/DNP"
+            )
+    else:
+        linked_sch_uuids = {
+            str(s.get("uuid"))
+            for s in schs_map.values()
+            if isinstance(s, dict)
+            and str(s.get("uuid") or "") not in sim_sch_uuids
+            and (not target_board_ref or str(s.get("board") or "").strip() == target_board_ref or len(boards_map) <= 1)
+        }
+        for sh in sheets_map.values():
+            if isinstance(sh, dict) and str(sh.get("schematic_uuid") or "") in linked_sch_uuids:
+                sf = uuid_to_file.get(str(sh.get("uuid") or ""))
+                if sf and sf not in sim_sch_files and sf not in linked_sch_files:
+                    linked_sch_files.append(sf)
+        linked_sch_files.sort(key=lambda p: p.relative_to(root).as_posix())
+        if not linked_sch_files:
+            non_sim_esch2 = [p for p in all_esch2 if p not in sim_sch_files]
+            if non_sim_esch2:
+                linked_sch_files = non_sim_esch2
+            elif not sheets_map:
+                linked_sch_files = all_esch2
 
     sch_enrichment, sch_errors, untrusted_comments = _parse_schematic_enrichment(linked_sch_files, root)
     parse_errors.extend(sch_errors)
@@ -3358,6 +3518,7 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
 
     # 5. Collect ATTR & PAD_NET maps for COMPONENTs.
     attrs_by_parent: dict[str, dict[str, Any]] = {}
+    attr_lines_by_parent: dict[str, dict[str, int]] = {}
     pad_nets_by_comp: dict[str, dict[str, str]] = {}
     for rec in active_recs:
         tp = rec["type"]
@@ -3367,7 +3528,9 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
         if tp == "ATTR":
             pid = str(d.get("parentId") or "")
             if pid and d.get("key") is not None:
-                attrs_by_parent.setdefault(pid, {})[str(d["key"])] = d.get("value")
+                key_str = str(d["key"])
+                attrs_by_parent.setdefault(pid, {})[key_str] = d.get("value")
+                attr_lines_by_parent.setdefault(pid, {})[key_str] = rec["line_no"]
         elif tp == "PAD_NET":
             id_val = rec["id_val"]
             net = str(d.get("padNet") or "").strip()
@@ -3401,11 +3564,12 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
         seen_comp_ids.add(cid)
         d = rec["data"]
         cattrs = attrs_by_parent.get(cid, {})
+        calines = attr_lines_by_parent.get(cid, {})
         inner_attrs = d.get("attrs") if isinstance(d.get("attrs"), dict) else {}
-        # Explicit instance attribute precedence: external ATTR (non-empty) > embedded COMPONENT.attrs (non-empty) > DEVICE.attributes.
+        # Explicit instance attribute precedence: external ATTR (present) > embedded COMPONENT.attrs (present) > SCH ATTR > DEVICE.attributes.
         instance_attrs: dict[str, Any] = {
-            **{k: v for k, v in inner_attrs.items() if v not in (None, "")},
-            **{k: v for k, v in cattrs.items() if v not in (None, "")},
+            **{k: v for k, v in inner_attrs.items() if _is_attr_present(v)},
+            **{k: v for k, v in cattrs.items() if _is_attr_present(v)},
         }
 
         designator = str(instance_attrs.get("Designator") or "").strip()
@@ -3433,12 +3597,40 @@ def inspect_eprj3(project_path: str | Path, board_id: str | None = None) -> dict
         footprint_name = fp_info["title"] or str(instance_attrs.get("Supplier Footprint") or dev_attrs.get("Supplier Footprint") or "")
         supplier_fp = str(instance_attrs.get("Supplier Footprint") or dev_attrs.get("Supplier Footprint") or "")
         lcsc = _extract_lcsc(instance_attrs, dev_attrs) or sch_info.get("lcsc")
-        add_into_bom = str(
-            instance_attrs.get("Add into BOM")
-            or sch_info.get("add_into_bom")
-            or dev_attrs.get("Add into BOM")
-            or "yes"
-        )
+        if _is_attr_present(cattrs.get("Add into BOM")):
+            raw_add_into_bom: Any = cattrs["Add into BOM"]
+            bom_err_file = selected["pcb_rel"]
+            bom_err_line = calines.get("Add into BOM", rec["line_no"])
+        elif _is_attr_present(inner_attrs.get("Add into BOM")):
+            raw_add_into_bom = inner_attrs["Add into BOM"]
+            bom_err_file = selected["pcb_rel"]
+            bom_err_line = rec["line_no"]
+        elif _is_attr_present(sch_info.get("add_into_bom")):
+            raw_add_into_bom = sch_info["add_into_bom"]
+            bom_err_file = str(sch_info.get("add_into_bom_file") or selected["pcb_rel"])
+            bom_err_line = int(sch_info.get("add_into_bom_line_no") or rec["line_no"])
+        elif _is_attr_present(dev_attrs.get("Add into BOM")):
+            raw_add_into_bom = dev_attrs["Add into BOM"]
+            bom_err_file = selected["pcb_rel"]
+            bom_err_line = device_meta_lines.get(dev_uuid, rec["line_no"])
+        else:
+            raw_add_into_bom = "yes"
+            bom_err_file = selected["pcb_rel"]
+            bom_err_line = rec["line_no"]
+
+        add_into_bom, bom_err = _normalize_add_into_bom(raw_add_into_bom)
+        if bom_err is not None:
+            parse_errors.append(
+                {
+                    "file": bom_err_file,
+                    "line_no": bom_err_line,
+                    "reason": (
+                        f"器件 {sanitize_untrusted_text(designator or cid, max_len=64)} 的 "
+                        f"Add into BOM 值非法：{sanitize_untrusted_text(repr(raw_add_into_bom), max_len=80)}（{bom_err}）"
+                    ),
+                    "snippet": "",
+                }
+            )
         value = str(
             instance_attrs.get("Value")
             or sch_info.get("value")

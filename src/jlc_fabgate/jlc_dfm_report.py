@@ -62,11 +62,7 @@ _PLACEHOLDER_TEXTS: frozenset[str] = frozenset(
 
 _RESULT_META_MAP: dict[str, str] = {
     "通过": "pass",
-    "警告": "warning",
     "不通过": "fail",
-    "未通过": "fail",
-    "失败": "fail",
-    "错误": "fail",
 }
 _ITEM_RESULT_MAP: dict[str, str] = {
     "OK": "ok",
@@ -687,33 +683,22 @@ def _check_internal_consistency(
     item_warning_count: int,
     violation_count: int,
 ) -> None:
-    if error_count == 0 and warning_count == 0:
-        if item_error_count != 0 or item_warning_count != 0 or violation_count != 0 or result_status != "pass":
-            raise ValueError(
-                "官方报告内部矛盾：顶部错误/警告数量均为 0，但明细结果、违规明细或检查结果并非全通过"
-            )
-    if error_count > 0:
-        if result_status == "pass" or item_error_count < 1:
-            raise ValueError(
-                "官方报告内部矛盾：顶部错误数量 > 0，但检查结果为通过或明细表缺少错误项"
-            )
-    if item_error_count > 0:
-        if error_count <= 0 or result_status == "pass":
-            raise ValueError(
-                "官方报告内部矛盾：明细表包含错误项，但顶部错误数量为 0 或检查结果为通过"
-            )
-    if warning_count > 0 and error_count == 0:
-        if item_warning_count < 1 or result_status == "fail":
-            raise ValueError(
-                "官方报告内部矛盾：顶部警告数量 > 0 且错误数量为 0，但明细表缺少警告项或检查结果为失败"
-            )
-    if item_warning_count > 0 and warning_count <= 0:
+    if error_count != item_error_count:
         raise ValueError(
-            "官方报告内部矛盾：明细表包含警告项，但顶部警告数量为 0"
+            f"官方报告内部矛盾：顶部错误数量（{error_count}）与明细表错误项数量（{item_error_count}）不符"
         )
-    if violation_count > 0 and (error_count + warning_count) <= 0:
+    if warning_count != item_warning_count:
         raise ValueError(
-            "官方报告内部矛盾：违规明细存在真实记录，但顶部错误与警告数量合计为 0"
+            f"官方报告内部矛盾：顶部警告数量（{warning_count}）与明细表警告项数量（{item_warning_count}）不符"
+        )
+    if error_count == 0 and warning_count == 0:
+        if result_status != "pass" or violation_count != 0:
+            raise ValueError(
+                "官方报告内部矛盾：顶部错误/警告数量均为 0，但检查结果不是通过或违规明细非空"
+            )
+    elif result_status != "fail":
+        raise ValueError(
+            "官方报告内部矛盾：存在错误或警告检查项，但顶部检查结果并非 '不通过'"
         )
 
 
