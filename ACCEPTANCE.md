@@ -3,9 +3,9 @@
 > 严格遵循项目原则：**未完成自动化测试、存在检查边界缺口或待人工补录的项目一律如实标为 `partial`，绝不虚报通过。**
 >
 > - **立项对齐确认**：已由项目作者确认，立创活动页获批立项表的核心目标与权重**与本表 `G1–G5`（各 20%，合计 100%）逐条完全一致**。
-> - **软件版本**：`v1.1.0`（`src/jlc_fabgate/__init__.py`、`pyproject.toml`）
+> - **软件版本**：`v1.2.0`（`src/jlc_fabgate/__init__.py`、`pyproject.toml`）
 > - **规则与快照路径（包内只读资源）**：规则版本 `2026-cn-v4.1`（`src/jlc_fabgate/data/rules_2026_cn.json`，核验日 `2026-12-20`）；离线库快照 `src/jlc_fabgate/data/catalog_snapshot.sqlite`（由根构建种子 `data/catalog_seed_cn.json` 生成，安装后经 `importlib.resources` 只读加载）。
-> - **当前本地基线**：基于 [`51e3a33`](https://github.com/HDWFAa/jlc-fabgate/commit/51e3a33)（`M2-fix4a`）完成 `M2-fix4b`（展示页快照刷新与全套文档基线零漂移收口，衔接 `6cfcc7b` `M2-fix3b` 与 `M2-GATE (R2)` 复测）；此前已合入 `b8db990`（`T2.2`）、`6643ffc`（`T2.3`）、`4db4f36`（`M2-fix1`）、`18f2d56`（`M2-fix1b`）、`62f7f0a`（`M2-fix2`）与 `c412ea7`（`M2-fix3a`）。全量 `unittest discover` **`274/274`** 通过，`run_acceptance.py` 去重 `test_summary.unique_tests_total = 274`（动态扫描全部 `26` 个 `tests/test_*.py` 模块，`uncovered_test_modules = []`）。
+> - **当前本地基线**：基于 [`b150ab3`](https://github.com/HDWFAa/jlc-fabgate/commit/b150ab3) 完成 `M2-release`（`v1.1.0 → v1.2.0` 独立升版冻结，衔接 `51e3a33` `M2-fix4a`、`6cfcc7b` `M2-fix3b` 与 `M2-GATE (R2)` 复测）；此前已合入 `b8db990`（`T2.2`）、`6643ffc`（`T2.3`）、`4db4f36`（`M2-fix1`）、`18f2d56`（`M2-fix1b`）、`62f7f0a`（`M2-fix2`）与 `c412ea7`（`M2-fix3a`）。全量 `unittest discover` **`274/274`** 通过，`run_acceptance.py` 去重 `test_summary.unique_tests_total = 274`（动态扫描全部 `26` 个 `tests/test_*.py` 模块，`uncovered_test_modules = []`）。
 
 ## 五段加权量化目标（总权重 100%）
 
@@ -72,7 +72,8 @@
 | **Milestone 2 · `M2-fix3b` CI 隔离强化、展示页升级与文档零漂移收口（`6cfcc7b`，2026-12-26）** | **已完成（Pages 3/3；CI 9/12 + 3 项 `macos-latest` 取消）** | `.github/workflows/ci.yml` `wheel-isolated` 增补精确版本号、绑定正反例与撤绑 `diff`、无 `PYTHONUTF8` 裸二进制 MCP 冒烟及 `7/7` CLI ↔ MCP 对等校验；展示页 Hero CTA 提级、事实纠偏、`?v=5` 与 `evidence.js` 刷新；当时文档对齐 `c412ea7` / `266` / `25` 模块基线（软件版本保持 `v1.1.0`）。远端留痕：**GitHub Pages（run `51929522892`）3/3 `success` 且 12/12 逐字节一致；GitHub Actions CI（run `51929524132`）9/12 `success` + 3 项 `macos-latest` 因公共运行器池容量超时被取消，总结论 `failure`（历史取消不补算为通过）** |
 | **M2-GATE (R2) 联合复测（`6cfcc7b`，2026-12-26）** | **`FIX_BEFORE_M3`（暂维持 `v1.1.0`）** | 原 R1 阻断与附录 A 全部 `CLOSED`（0×P0）；新检出 4×P1（`N1–N4`）+ 5×P2（`N5–N9`）及 3 项 `macos-latest` 运行器容量缺口 |
 | **Milestone 2 · `M2-fix4a`（`51e3a33`，2026-12-26）** | **已完成（G5 维持 `partial`）** | 闭环 R2 `N1–N8`（`N9` 维持已发布结构错误退出码 `3`），新增 `tests/test_m2_fix4_r2_closure.py`（**`274/274`**，26 模块） |
-| **Milestone 2 · `M2-fix4b`（2026-12-26）** | **本地机检通过（待推送验证远端 12/12 CI 与 M2-GATE R3 复测）** | 刷新 `evidence.js`、`docs/index.html` `?v=6` 与全套文档基线至 `51e3a33` / `274` / `26` 模块（软件版本仍维持 `v1.1.0`） |
+| **Milestone 2 · `M2-fix4b`（`b150ab3`，2026-12-26）** | **已完成（CI 12/12；Pages 3/3）** | 刷新 `evidence.js`、`docs/index.html` `?v=6` 与全套文档基线至 `51e3a33` / `274` / `26` 模块（软件版本仍维持 `v1.1.0`）；远端 GitHub Actions CI Run `51945119291`（Attempt #2）**12/12 `success`**、GitHub Pages Run `51945118020` **3/3 `success`** 且线上 12/12 逐字节一致 |
+| **Milestone 2 · `M2-release` 独立升版冻结（`v1.2.0`，2026-12-26）** | **本地机检通过（待推送验证远端 12/12 CI 与 Pages；Codex `M2-GATE R3` 因额度耗尽暂挂待补）** | 仅变更软件版本号（`1.1.0 → 1.2.0`）、重生成 `evidence.js`、递增 `?v=7` 与同步文档，核心代码与 `dfm.py` 零逻辑改动（规则 `2026-cn-v4.1`、报告 schema `1.2`、快照 schema `1.3` 与 7 MCP 工具不变）；`M2-fix4a`/`M2-fix4b` 已通过独立只读审查及 `b150ab3` 远端 12/12 CI，Codex `M2-GATE R3` 待额度恢复后在 `v1.2.0` 或后续终审补复核 |
 | **P0 待人工补录**：国内站双档实单对照报价截图（闭环 G3） | **待人工补录（`partial`）** | 需登录嘉立创国内站，截取单面 20–40 种物料、扩展 >65%、`qty=5` 的经济型 vs 标准型明细（重点含**差价费**与全部其他费用差额），回填 `fixtures/real_order_reconciliation.example.json` |
 | **P1 待人工补录**：官网图片表规则 + 9 颗 `pending_login` + 2 颗 `pending_source` 复核（G2/G3） | **待人工补录（`partial`）** | 核对 `server_guide_30669/53841` 图片表；登录 `jlc-smt.com` 复核 9 颗 `pending_login`（`C106258`、`C135339`、`C20353637`、`C20617584`、`C25111`、`C25776`、`C32713270`、`C412944`、`C882568`），补录 `C6637747`/`C82868` 官方 `szlcsc.com` URL |
 | **P2 待人工提交/补录**：2–3 名外部用户独立试用 + 150 秒演示视频 + 立创开源平台正式投稿（闭环 G5） | **待人工补录（`partial`）** | 完成外部用户试用记录、150 秒演示视频录屏（回填 `README.md` 时间码）并提交 `oshwhub.com/activities/ai-hardware-tool-ecosystem` |

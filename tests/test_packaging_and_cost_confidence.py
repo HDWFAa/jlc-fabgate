@@ -26,7 +26,7 @@ FIXTURES = ROOT / "fixtures"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from jlc_fabgate import EXIT_ERROR, EXIT_OK, EXIT_UNKNOWN, cli
+from jlc_fabgate import EXIT_ERROR, EXIT_OK, EXIT_UNKNOWN, __version__, cli
 from jlc_fabgate.audit import audit_board, render_audit_markdown
 from jlc_fabgate.catalog import DEFAULT_CATALOG_PATH, OfflineCatalog
 from jlc_fabgate.cost import analyze_bom_cost, load_rates, load_rates_meta
@@ -756,7 +756,8 @@ class PackagingAndCostConfidenceTest(unittest.TestCase):
         self.assertTrue((pkg_dir / "data" / "catalog_snapshot.sqlite").is_file())
 
         pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertEqual(pyproject["project"]["version"], "1.1.0")
+        self.assertEqual(pyproject["project"]["version"], "1.2.0")
+        self.assertEqual(__version__, "1.2.0")
         self.assertEqual(pyproject["project"]["dependencies"], [])
         self.assertEqual(
             pyproject["tool"]["setuptools"]["package-data"]["jlc_fabgate.data"],

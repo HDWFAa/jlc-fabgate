@@ -1,12 +1,12 @@
 ---
 name: jlc-fabgate
 description: >-
-  嘉立创投板闸门（JLC FabGate，软件 v1.1.0 / 规则 2026-cn-v4.1）：面向嘉立创 EDA 专业版 .eprj3 文件夹工程的只读离线 DFM、
+  嘉立创投板闸门（JLC FabGate，软件 v1.2.0 / 规则 2026-cn-v4.1）：面向嘉立创 EDA 专业版 .eprj3 文件夹工程的只读离线 DFM、
   工艺门禁、BOM 成本精算与 AI 造板确定性裁判工具。在工程师准备导出 Gerber/BOM 下单，或上游 AI Agent
   通过 lceda-pro CLI 生成/修改 .eprj3 工程后自动触发，输出机器可读 agent_actions 修复指令与 SHA-256 零变动证明。
 ---
 
-# JLC FabGate（嘉立创投板闸门 · 软件 v1.1.0 / 规则 2026-cn-v4.1）使用规范
+# JLC FabGate（嘉立创投板闸门 · 软件 v1.2.0 / 规则 2026-cn-v4.1）使用规范
 
 > **重要检查边界**：当前 **`DFM-05` 已覆盖走线/焊盘/过孔间的跨网短路与最小铜距**，但**仍未覆盖铺铜边界对异网间距（`pour_to_other_net_clearance`）、阻焊桥（`solder_mask_bridge`）与丝印压焊盘（`silkscreen_over_pad`）**（JSON 返回 `uncovered_checks: ["pour_to_other_net_clearance", "solder_mask_bridge", "silkscreen_over_pad"]`、`requires_native_drc: true`）。**即使 `exit_code == 0`，投板前也必须执行嘉立创 EDA 原生 DRC 与人工复核！**
 

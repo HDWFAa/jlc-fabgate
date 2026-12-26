@@ -1,4 +1,4 @@
-"""Per-gate machine-checkable acceptance runner for JLC FabGate (software v1.1.0, rules 2026-cn-v4.1).
+"""Per-gate machine-checkable acceptance runner for JLC FabGate (software v1.2.0, rules 2026-cn-v4.1).
 
 Key guarantees:
 - Each gate (G1-G5) runs its own unittest modules, and `test_summary.unique_tests_total`

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jlc-fabgate"
-version = "1.1.0"
+version = "1.2.0"
 description = "嘉立创投板闸门：面向 .eprj3 工程的零依赖离线 DFM / 工艺门禁 / BOM 精算 / 阻容安全护栏与 AI 造板裁判 CLI / MCP 工具"
 readme = "README.md"
 license = { file = "LICENSE" }
