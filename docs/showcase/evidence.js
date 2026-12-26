@@ -2,7 +2,7 @@
 const evidence = {
   "version": "1.1.0",
   "catalog": 1424,
-  "tests": 240,
+  "tests": 266,
   "tools": [
     "inspect_eprj3",
     "check_fab_gates",
@@ -747,6 +747,9 @@ const evidence = {
         "jlc_dfm_reports_sha256": null
       }
     },
+    "project_content_unchanged": false,
+    "revision_attributable": true,
+    "revision_attribution_reason": "same_context",
     "verdict": "improved_still_blocked",
     "verdict_reason": "阻断指标改善但仍被阻断（exit_code=2）：P0_BLOCKER 7→0，DFM fail_count 4→0，消除 10 项（新增 0 项）；但存在质量/物理指标恶化：DFM warn_count 由 0 增至 1",
     "quality_regressions": [

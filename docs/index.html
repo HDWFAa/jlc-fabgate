@@ -7,15 +7,15 @@
   <meta name="description" content="零客户端纯离线检查嘉立创 EDA 专业版 .eprj3 工程：2026 打样券与 SMT 差价复核、阻容安全护栏、只读改板前后 diff 验收，与官方下单检查插件互补。">
   <meta name="theme-color" content="#ffffff">
   <link rel="icon" href="showcase/mark.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="showcase/style.css?v=4">
-  <link rel="stylesheet" href="showcase/experiments.css?v=4">
-  <script defer src="showcase/evidence.js?v=4"></script>
-  <script defer src="showcase/content.js?v=4"></script>
-  <script defer src="showcase/layers.js?v=4"></script>
-  <script defer src="showcase/scenes.js?v=4"></script>
-  <script defer src="showcase/motion.js?v=4"></script>
-  <script defer src="showcase/experiments.js?v=4"></script>
-  <script defer src="showcase/app.js?v=4"></script>
+  <link rel="stylesheet" href="showcase/style.css?v=5">
+  <link rel="stylesheet" href="showcase/experiments.css?v=5">
+  <script defer src="showcase/evidence.js?v=5"></script>
+  <script defer src="showcase/content.js?v=5"></script>
+  <script defer src="showcase/layers.js?v=5"></script>
+  <script defer src="showcase/scenes.js?v=5"></script>
+  <script defer src="showcase/motion.js?v=5"></script>
+  <script defer src="showcase/experiments.js?v=5"></script>
+  <script defer src="showcase/app.js?v=5"></script>
 </head>
 <body>
   <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -58,8 +58,12 @@
             <p class="subtitle">嘉立创券与 SMT 差价复核｜只读改板验收</p>
             <p class="lead"><strong>DRC 通过了，就能放心下单吗？</strong>读取嘉立创 EDA 专业版 <code>.eprj3</code> 工程，补足官方 DRC 与下单检查之外的离线决策环节——2026 国内免费打样券与经济型 SMT 门禁、跨档差价费防误导、阻容安全护栏，以及只读改板前后 <code>diff</code> 验收。</p>
             <div class="actions">
-              <a class="button primary" href="#demo">查看检查演示<svg class="icon"><use href="#down"/></svg></a>
-              <a class="button" href="#agent"><svg class="icon"><use href="#terminal"/></svg>Agent 复检</a>
+              <a class="button primary" href="#validation">官方全绿为何仍需复核<svg class="icon"><use href="#down"/></svg></a>
+              <a class="button" href="#bom"><svg class="icon"><use href="#file"/></svg>同单换料与护栏试算</a>
+            </div>
+            <div class="hero-links" aria-label="更多直达入口">
+              <a href="#demo">DFM 几何演示 →</a>
+              <a href="#agent">Agent 改板复检 →</a>
             </div>
             <div class="traits">
               <span><svg class="icon" viewBox="0 0 24 24"><path d="M12 2 4 5v6q0 7 8 11 8-4 8-11V5z"/><path d="m8.5 11 2.5 2.5 4.5-5"/></svg>只读检查</span>
@@ -284,7 +288,7 @@
       <div class="heading">
         <div><div class="kicker">05 &nbsp;/&nbsp; VALIDATION</div>
           <h2 id="validation-title">三块实板工程的复测记录</h2>
-          <p>几何检查都没有阻断项，但三块板的整板审查都返回了退出码 2。原因各不相同。</p>
+          <p>几何检查都没有阻断项，但三块板的整板审查都返回了退出码 2。例如在 <code>NE555</code> 同板对照中，官方下单检查 <code>v1.0.5</code>（18 项 PCB + 7 项 SMT）全绿时，FabGate 仍拦截 <code>C1</code> 无不降级基础库平替、提示 <code>C2</code> 缺工作电压待复核，并并排保留 <code>+0.25 mm</code> 线宽外包框口径差。</p>
         </div>
         <a class="text-link" href="https://github.com/HDWFAa/jlc-fabgate/blob/main/ACCEPTANCE.md" target="_blank" rel="noopener">查看验收记录 <svg class="icon"><use href="#external"/></svg></a>
       </div>
@@ -292,7 +296,7 @@
         <thead><tr><th>工程 / 层数</th><th>网络连通</th><th>料号命中</th><th>几何检查</th><th>整板为什么还需复核？</th></tr></thead>
         <tbody id="boards"></tbody>
       </table>
-      <p class="note">三份设计文件均基于当前内核 <code>b8db990</code> 只读复测口径（检查前后 SHA-256 零变动，未做实物通电测试）；单测总数与验收记录一致为 <code>240</code> 项（21 个模块），且仍需执行嘉立创 EDA 原生 DRC。</p>
+      <p class="note">三份设计文件均基于当前内核 <code>c412ea7</code> 只读复测口径（检查前后 SHA-256 零变动，默认省略本机 <code>project_root</code>，未做实物通电测试）；单测总数与验收记录一致为 <code>266</code> 项（25 个模块），且仍需执行嘉立创 EDA 原生 DRC。</p>
     </section>
     <section id="start" class="tint" aria-labelledby="start-title">
       <div class="wrap block split">

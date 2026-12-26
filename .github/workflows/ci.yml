@@ -52,6 +52,7 @@ jobs:
       - name: Build wheel outside dist/, inspect contents, install in clean venv, and verify CLI & MCP
         shell: python
         run: |
+          import hashlib
           import json
           import os
           import pathlib
@@ -86,21 +87,20 @@ jobs:
                   f'<worksheet xmlns="{ns_main}"><sheetData>{"".join(row_xml)}</sheetData></worksheet>'
               ).encode("utf-8")
 
-          def write_synthetic_pcb_xlsx(dest):
+          def write_synthetic_pcb_xlsx(
+              dest,
+              *,
+              result_label="通过",
+              error_count=0,
+              warning_count=0,
+              item_overrides=None,
+              violations=None,
+          ):
               ns_main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
               ns_rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
               ns_pkg_rel = "http://schemas.openxmlformats.org/package/2006/relationships"
               ns_ct = "http://schemas.openxmlformats.org/package/2006/content-types"
-              s1_rows = [
-                  ["嘉立创 PCB DFM 检查报告"],
-                  ["检查时间", "2026/12/25 13:44:10"],
-                  ["板材", "FR4"],
-                  ["板厚", "1.6mm"],
-                  ["检查结果", "通过"],
-                  ["错误数量", "0"],
-                  ["警告数量", "0"],
-                  [],
-                  ["编号", "检测项目", "标准值", "实际值", "结果"],
+              items = [
                   ["1", "板材类型", "FR4 / HDI板 / 高频板 / 铝基板 / 铜基板", "FR4", "OK"],
                   ["2", "层数", "1-64层", "2层", "OK"],
                   ["3", "纵横尺寸", "3x3 - 670x600mm", "50.25x40.25mm", "OK"],
@@ -120,7 +120,23 @@ jobs:
                   ["17", "BGA焊盘", "直径≥0.2 / 到线≥0.1mm", "无BGA焊盘", "OK"],
                   ["18", "丝印字符", "高度≥0.8mm, 粗细≥0.15mm", "检查12个字符,最小高度1.143/粗细0.152mm", "OK"],
               ]
-              s2_rows = [["编号", "坐标", "原因"], ["无违规项,全部通过", "", ""]]
+              if item_overrides:
+                  for item_no, vals in item_overrides.items():
+                      items[item_no - 1] = [str(item_no), *vals]
+              s1_rows = [
+                  ["嘉立创 PCB DFM 检查报告"],
+                  ["检查时间", "2026/12/25 13:44:10"],
+                  ["板材", "FR4"],
+                  ["板厚", "1.6mm"],
+                  ["检查结果", result_label],
+                  ["错误数量", str(error_count)],
+                  ["警告数量", str(warning_count)],
+                  [],
+                  ["编号", "检测项目", "标准值", "实际值", "结果"],
+                  *items,
+              ]
+              viol_rows = [["无违规项,全部通过", "", ""]] if violations is None else violations
+              s2_rows = [["编号", "坐标", "原因"], *viol_rows]
               content_types = (
                   '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
                   f'<Types xmlns="{ns_ct}">'
@@ -215,64 +231,76 @@ jobs:
               clean_env = {k: v for k, v in os.environ.items() if k.upper() != "PYTHONPATH"}
               clean_env["PYTHONUTF8"] = "1"
 
-              ver_run = subprocess.run(
-                  [str(cli_exe), "--version"],
-                  cwd=work_dir,
-                  env=clean_env,
-                  capture_output=True,
-                  text=True,
-                  encoding="utf-8",
-              )
-              assert ver_run.returncode == 0, ver_run.stderr
-              print("VERSION:", ver_run.stdout.strip())
+              def run_cli(*args):
+                  return subprocess.run(
+                      [str(cli_exe), *args],
+                      cwd=work_dir,
+                      env=clean_env,
+                      capture_output=True,
+                      text=True,
+                      encoding="utf-8",
+                  )
 
-              audit_run = subprocess.run(
-                  [str(cli_exe), "audit", "fixture1_small_2layer", "--order", "order_eco.json", "--format", "json"],
+              pkg_ver = subprocess.check_output(
+                  [str(venv_python), "-c", "import jlc_fabgate; print(jlc_fabgate.__version__)"],
                   cwd=work_dir,
                   env=clean_env,
-                  capture_output=True,
                   text=True,
                   encoding="utf-8",
-              )
+              ).strip()
+              ver_run = run_cli("--version")
+              assert ver_run.returncode == 0, ver_run.stderr
+              ver_out = ver_run.stdout.strip()
+              assert pkg_ver and pkg_ver in ver_out.split(), f"Version mismatch: expected {pkg_ver!r} in {ver_out!r}"
+              print("VERSION:", ver_out)
+
+              inspect_run = run_cli("inspect", "fixture1_small_2layer")
+              assert inspect_run.returncode == 0, inspect_run.stderr
+              cli_inspect = json.loads(inspect_run.stdout)
+              assert "project_root" not in cli_inspect
+
+              fab_run = run_cli("fab-gates", "fixture1_small_2layer", "--order", "order_eco.json")
+              assert fab_run.returncode == 0, fab_run.stderr
+              cli_fab = json.loads(fab_run.stdout)
+              assert cli_fab["rules_version"] == "2026-cn-v4.1"
+
+              dfm_run = run_cli("dfm", "fixture6_dfm_geometry_traps", "--order", "order_dfm_trap.json")
+              assert dfm_run.returncode == 2, f"Expected DFM exit 2, got {dfm_run.returncode}: {dfm_run.stderr}"
+              cli_dfm = json.loads(dfm_run.stdout)
+              assert cli_dfm["status"] == "FAIL", f"Unexpected DFM status: {cli_dfm['status']}"
+
+              bom_run = run_cli("bom-cost", "fixture1_small_2layer", "--order", "order_eco.json", "--format", "json")
+              assert bom_run.returncode == 0, bom_run.stderr
+              cli_bom = json.loads(bom_run.stdout)
+              assert cli_bom["catalog_metadata"]["part_count"] == "1424"
+
+              guard_run = run_cli("guardrails", "fixture1_small_2layer", "--order", "order_eco.json")
+              assert guard_run.returncode == 0, guard_run.stderr
+              cli_guard = json.loads(guard_run.stdout)
+
+              audit_run = run_cli("audit", "fixture1_small_2layer", "--order", "order_eco.json", "--format", "json")
               assert audit_run.returncode == 0, audit_run.stderr
               cli_audit = json.loads(audit_run.stdout)
               assert cli_audit["readonly_sha256_verified"] is True
+              assert "project_root" not in cli_audit["inspection"]
               assert cli_audit["bom_cost"]["catalog_metadata"]["part_count"] == "1424"
               assert cli_audit["fab_gates"]["rules_version"] == "2026-cn-v4.1"
 
-              dfm_run = subprocess.run(
-                  [str(cli_exe), "dfm", "fixture6_dfm_geometry_traps", "--order", "order_dfm_trap.json"],
-                  cwd=work_dir,
-                  env=clean_env,
-                  capture_output=True,
-                  text=True,
-                  encoding="utf-8",
-              )
-              assert dfm_run.returncode == 2, f"Expected DFM exit 2, got {dfm_run.returncode}: {dfm_run.stderr}"
-              dfm_data = json.loads(dfm_run.stdout)
-              assert dfm_data["status"] == "FAIL", f"Unexpected DFM status: {dfm_data['status']}"
-
               order_cfg = json.loads((work_dir / "order_eco.json").read_text(encoding="utf-8"))
+              order_dfm_trap = json.loads((work_dir / "order_dfm_trap.json").read_text(encoding="utf-8"))
               synthetic_xlsx = work_dir / "synthetic_pcb.xlsx"
               write_synthetic_pcb_xlsx(synthetic_xlsx)
+              pcb_green_sha = hashlib.sha256(synthetic_xlsx.read_bytes()).hexdigest()
 
-              jlc_audit_run = subprocess.run(
-                  [
-                      str(cli_exe),
-                      "audit",
-                      "fixture1_small_2layer",
-                      "--order",
-                      "order_eco.json",
-                      "--jlc-dfm-report",
-                      "synthetic_pcb.xlsx",
-                      "--format",
-                      "json",
-                  ],
-                  cwd=work_dir,
-                  env=clean_env,
-                  capture_output=True,
-                  text=True,
-                  encoding="utf-8",
+              jlc_audit_run = run_cli(
+                  "audit",
+                  "fixture1_small_2layer",
+                  "--order",
+                  "order_eco.json",
+                  "--jlc-dfm-report",
+                  "synthetic_pcb.xlsx",
+                  "--format",
+                  "json",
               )
               assert jlc_audit_run.returncode == 0, jlc_audit_run.stderr
               cli_jlc_audit = json.loads(jlc_audit_run.stdout)
@@ -283,21 +311,131 @@ jobs:
               assert jlc_meta["can_override_local"] is False, jlc_meta
               assert jlc_meta["cross_checks"][0]["dimensions"]["status"] == "likely_outline_stroke_bbox_delta", jlc_meta["cross_checks"]
 
-              audit_a_path = work_dir / "audit_a.json"
-              audit_a_path.write_text(json.dumps(cli_audit, ensure_ascii=False), encoding="utf-8")
-              diff_run = subprocess.run(
-                  [str(cli_exe), "diff", "audit_a.json", "audit_a.json", "--format", "json"],
-                  cwd=work_dir,
-                  env=clean_env,
-                  capture_output=True,
-                  text=True,
-                  encoding="utf-8",
-              )
-              assert diff_run.returncode == 0, diff_run.stderr
-              diff_data = json.loads(diff_run.stdout)
-              assert diff_data["verdict"] == "unchanged", diff_data
+              proj_sha = cli_audit["readonly_sha256"]
+              order_sha = cli_audit["evaluation_context"]["order_config_sha256"]
+              selected_board_id = cli_audit["board_identity"]["selected_board_id"]
 
-              reqs = [
+              binding_green = {
+                  "project_readonly_sha256": proj_sha,
+                  "selected_board_id": selected_board_id,
+                  "order_config_sha256": order_sha,
+                  "reports": [{"report_type": "pcb", "sha256": pcb_green_sha}],
+              }
+              (work_dir / "binding_green.json").write_text(json.dumps(binding_green, ensure_ascii=False), encoding="utf-8")
+              bound_green_run = run_cli(
+                  "audit",
+                  "fixture1_small_2layer",
+                  "--order",
+                  "order_eco.json",
+                  "--jlc-dfm-report",
+                  "synthetic_pcb.xlsx",
+                  "--jlc-dfm-binding",
+                  "binding_green.json",
+                  "--format",
+                  "json",
+              )
+              assert bound_green_run.returncode == 0, bound_green_run.stderr
+              cli_bound_green = json.loads(bound_green_run.stdout)
+              assert cli_bound_green["status"] == "ok", cli_bound_green["status"]
+              assert cli_bound_green["jlc_dfm_reports"]["binding_status"] == "verified_bound"
+              assert cli_bound_green["jlc_dfm_reports"]["reports"][0]["result_status"] == "pass"
+              assert "project_root" not in cli_bound_green["inspection"]
+
+              binding_bad = {
+                  "project_readonly_sha256": proj_sha,
+                  "selected_board_id": selected_board_id,
+                  "order_config_sha256": order_sha,
+                  "reports": [{"report_type": "pcb", "sha256": "0" * 64}],
+              }
+              (work_dir / "binding_bad.json").write_text(json.dumps(binding_bad, ensure_ascii=False), encoding="utf-8")
+              bound_bad_run = run_cli(
+                  "audit",
+                  "fixture1_small_2layer",
+                  "--order",
+                  "order_eco.json",
+                  "--jlc-dfm-report",
+                  "synthetic_pcb.xlsx",
+                  "--jlc-dfm-binding",
+                  "binding_bad.json",
+                  "--format",
+                  "json",
+              )
+              assert bound_bad_run.returncode == 2, f"Expected exit 2 for bad binding, got {bound_bad_run.returncode}"
+              cli_bound_bad = json.loads(bound_bad_run.stdout)
+              assert cli_bound_bad["jlc_dfm_reports"]["binding_status"] == "binding_mismatch"
+              bad_codes = {r["code"] for r in cli_bound_bad["gate_decision"]["blocking_reasons"]}
+              assert "JLC_DFM_BINDING_MISMATCH" in bad_codes, bad_codes
+
+              synthetic_err_xlsx = work_dir / "synthetic_pcb_err.xlsx"
+              write_synthetic_pcb_xlsx(
+                  synthetic_err_xlsx,
+                  result_label="不通过",
+                  error_count=1,
+                  warning_count=0,
+                  item_overrides={13: ("最小线距", "最小0.1mm (单双面板)", "线对线0.095mm", "错误")},
+                  violations=[["1", "(10.0, 20.0)", "双面线距 0.095mm < 0.10mm"]],
+              )
+              pcb_err_sha = hashlib.sha256(synthetic_err_xlsx.read_bytes()).hexdigest()
+              binding_err = {
+                  "project_readonly_sha256": proj_sha,
+                  "selected_board_id": selected_board_id,
+                  "order_config_sha256": order_sha,
+                  "reports": [{"report_type": "pcb", "sha256": pcb_err_sha}],
+              }
+              (work_dir / "binding_err.json").write_text(json.dumps(binding_err, ensure_ascii=False), encoding="utf-8")
+              bound_err_run = run_cli(
+                  "audit",
+                  "fixture1_small_2layer",
+                  "--order",
+                  "order_eco.json",
+                  "--jlc-dfm-report",
+                  "synthetic_pcb_err.xlsx",
+                  "--jlc-dfm-binding",
+                  "binding_err.json",
+                  "--format",
+                  "json",
+              )
+              assert bound_err_run.returncode == 2, bound_err_run.stderr
+              cli_bound_err = json.loads(bound_err_run.stdout)
+              assert cli_bound_err["jlc_dfm_reports"]["binding_status"] == "verified_bound"
+              err_codes = {r["code"] for r in cli_bound_err["gate_decision"]["blocking_reasons"]}
+              assert "JLC_DFM_OFFICIAL_ERROR" in err_codes, err_codes
+
+              unbound_err_run = run_cli(
+                  "audit",
+                  "fixture1_small_2layer",
+                  "--order",
+                  "order_eco.json",
+                  "--jlc-dfm-report",
+                  "synthetic_pcb_err.xlsx",
+                  "--format",
+                  "json",
+              )
+              assert unbound_err_run.returncode == 0, unbound_err_run.stderr
+              cli_unbound_err = json.loads(unbound_err_run.stdout)
+              assert cli_unbound_err["jlc_dfm_reports"]["binding_status"] == "unbound_reference_only"
+
+              (work_dir / "audit_bound.json").write_text(json.dumps(cli_bound_green, ensure_ascii=False), encoding="utf-8")
+              (work_dir / "audit_bound_err.json").write_text(json.dumps(cli_bound_err, ensure_ascii=False), encoding="utf-8")
+              (work_dir / "audit_unbound_err.json").write_text(json.dumps(cli_unbound_err, ensure_ascii=False), encoding="utf-8")
+
+              diff_self_run = run_cli("diff", "audit_bound.json", "audit_bound.json", "--format", "json")
+              assert diff_self_run.returncode == 0, diff_self_run.stderr
+              cli_diff_self = json.loads(diff_self_run.stdout)
+              assert cli_diff_self["verdict"] == "unchanged", cli_diff_self
+              assert cli_diff_self["comparable"] is True, cli_diff_self
+
+              diff_revoke_run = run_cli("diff", "audit_bound_err.json", "audit_unbound_err.json", "--format", "json")
+              assert diff_revoke_run.returncode == 0, diff_revoke_run.stderr
+              cli_diff_revoke = json.loads(diff_revoke_run.stdout)
+              assert cli_diff_revoke["verdict"] == "context_changed_not_attributed", cli_diff_revoke
+              assert cli_diff_revoke["actions_delta"]["resolved_count"] == 0, cli_diff_revoke
+
+              raw_mcp_env = {
+                  k: v for k, v in clean_env.items()
+                  if k.upper() not in ("PYTHONUTF8", "PYTHONIOENCODING")
+              }
+              raw_reqs = [
                   {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
                   {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
                   {
@@ -313,41 +451,65 @@ jobs:
                           },
                       },
                   },
-                  {
-                      "jsonrpc": "2.0",
-                      "id": 4,
-                      "method": "tools/call",
-                      "params": {
-                          "name": "audit_board",
-                          "arguments": {
-                              "project_path": "fixture1_small_2layer",
-                              "order_config": order_cfg,
-                              "jlc_dfm_reports": ["synthetic_pcb.xlsx"],
-                              "format": "json",
-                          },
-                      },
-                  },
               ]
+              raw_mcp_run = subprocess.run(
+                  [str(mcp_exe)],
+                  input=("\n".join(json.dumps(r, ensure_ascii=False) for r in raw_reqs) + "\n").encode("utf-8"),
+                  cwd=work_dir,
+                  env=raw_mcp_env,
+                  capture_output=True,
+              )
+              assert raw_mcp_run.returncode == 0, raw_mcp_run.stderr.decode("utf-8", errors="replace")
+              raw_stdout = raw_mcp_run.stdout.decode("utf-8")
+              raw_resps = [json.loads(line) for line in raw_stdout.strip().splitlines()]
+              assert len(raw_resps) == 3, f"Expected 3 raw MCP frames, got {len(raw_resps)}"
+              raw_tools = [t["name"] for t in raw_resps[1]["result"]["tools"]]
+              assert len(raw_tools) == 7, raw_tools
+              assert "\u00b5" in json.dumps(raw_resps[1], ensure_ascii=False), "Missing 'µ' in raw binary tools/list"
+              assert raw_resps[2]["result"]["isError"] is False
+              assert raw_resps[2]["result"]["_meta"]["exit_code"] == 0
+              assert json.loads(raw_resps[2]["result"]["content"][0]["text"]) == cli_audit
+
+              parity_cases = [
+                  ("inspect_eprj3", {"project_path": "fixture1_small_2layer", "format": "json"}, cli_inspect, 0),
+                  ("check_fab_gates", {"project_path": "fixture1_small_2layer", "order_config": order_cfg, "format": "json"}, cli_fab, 0),
+                  ("check_pcb_dfm", {"project_path": "fixture6_dfm_geometry_traps", "order_config": order_dfm_trap, "format": "json"}, cli_dfm, 2),
+                  ("analyze_bom_cost", {"project_path": "fixture1_small_2layer", "order_config": order_cfg, "format": "json"}, cli_bom, 0),
+                  ("check_safety_guardrails", {"project_path": "fixture1_small_2layer", "order_config": order_cfg, "format": "json"}, cli_guard, 0),
+                  ("audit_board", {"project_path": "fixture1_small_2layer", "order_config": order_cfg, "format": "json"}, cli_audit, 0),
+                  ("audit_board", {"project_path": "fixture1_small_2layer", "order_config": order_cfg, "jlc_dfm_reports": ["synthetic_pcb.xlsx"], "format": "json"}, cli_jlc_audit, 0),
+                  ("audit_board", {"project_path": "fixture1_small_2layer", "order_config": order_cfg, "jlc_dfm_reports": ["synthetic_pcb.xlsx"], "jlc_dfm_binding": binding_green, "format": "json"}, cli_bound_green, 0),
+                  ("audit_board", {"project_path": "fixture1_small_2layer", "order_config": order_cfg, "jlc_dfm_reports": ["synthetic_pcb.xlsx"], "jlc_dfm_binding": binding_bad, "format": "json"}, cli_bound_bad, 2),
+                  ("diff_gate_reports", {"before_report": "audit_bound.json", "after_report": "audit_bound.json", "format": "json"}, cli_diff_self, 0),
+                  ("diff_gate_reports", {"before_report": "audit_bound_err.json", "after_report": "audit_unbound_err.json", "format": "json"}, cli_diff_revoke, 0),
+              ]
+              reqs = [
+                  {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+                  {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+              ]
+              for idx, (tool_name, tool_args, _, _) in enumerate(parity_cases, start=3):
+                  reqs.append({
+                      "jsonrpc": "2.0",
+                      "id": idx,
+                      "method": "tools/call",
+                      "params": {"name": tool_name, "arguments": tool_args},
+                  })
               mcp_run = subprocess.run(
                   [str(mcp_exe)],
-                  input="\n".join(json.dumps(r) for r in reqs) + "\n",
+                  input=("\n".join(json.dumps(r, ensure_ascii=False) for r in reqs) + "\n").encode("utf-8"),
                   cwd=work_dir,
                   env=clean_env,
                   capture_output=True,
-                  text=True,
-                  encoding="utf-8",
               )
-              assert mcp_run.returncode == 0, mcp_run.stderr
-              resps = [json.loads(line) for line in mcp_run.stdout.strip().splitlines()]
-              assert len(resps) == 4
+              assert mcp_run.returncode == 0, mcp_run.stderr.decode("utf-8", errors="replace")
+              resps = [json.loads(line) for line in mcp_run.stdout.decode("utf-8").strip().splitlines()]
+              assert len(resps) == len(reqs)
               tools = [t["name"] for t in resps[1]["result"]["tools"]]
               assert len(tools) == 7, tools
-              assert resps[2]["result"]["isError"] is False
-              assert resps[2]["result"]["_meta"]["exit_code"] == 0
-              mcp_audit = json.loads(resps[2]["result"]["content"][0]["text"])
-              assert cli_audit == mcp_audit, "CLI and MCP audit outputs diverged in isolated wheel install"
-              assert resps[3]["result"]["isError"] is False
-              assert resps[3]["result"]["_meta"]["exit_code"] == 0
-              mcp_jlc_audit = json.loads(resps[3]["result"]["content"][0]["text"])
-              assert cli_jlc_audit == mcp_jlc_audit, "CLI and MCP JLC DFM audit outputs diverged in isolated wheel install"
-              print("WHEEL_ISOLATED_OK:", whl.name, len(names), "entries")
+              for offset, (tool_name, _, expected_data, expected_rc) in enumerate(parity_cases, start=2):
+                  result = resps[offset]["result"]
+                  assert result["isError"] is False, f"{tool_name} returned isError=True: {result}"
+                  assert result["_meta"]["exit_code"] == expected_rc, f"{tool_name} exit mismatch: {result['_meta']} != {expected_rc}"
+                  mcp_data = json.loads(result["content"][0]["text"])
+                  assert mcp_data == expected_data, f"CLI and MCP {tool_name} outputs diverged in isolated wheel install"
+              print("WHEEL_ISOLATED_7_OF_7_OK:", whl.name, len(names), "entries")

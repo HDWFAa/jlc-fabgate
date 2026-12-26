@@ -10,7 +10,7 @@
 
 > **#嘉立创EDA AI生态热身赛** · 工具生态赛道 · MIT License · Python 3.12+ 纯标准库零依赖内核 + 标准 stdio MCP Server · 仓库地址：<https://github.com/HDWFAa/jlc-fabgate>
 >
-> **版本与运行时数据口径**：软件版本 `v1.1.0`（`jlc-fabgate --version`） · 规则表版本 `2026-cn-v4.1`（`src/jlc_fabgate/data/rules_2026_cn.json`，核验日 `2026-12-20`） · 离线快照 `src/jlc_fabgate/data/catalog_snapshot.sqlite`（`1,424` 颗料，`408.0 KB` / `417,792 B`；构建种子仅保留在 `data/catalog_seed_cn.json`）。
+> **版本与运行时数据口径**：软件版本 `v1.1.0`（`jlc-fabgate --version`） · 规则表版本 `2026-cn-v4.1`（`src/jlc_fabgate/data/rules_2026_cn.json`，核验日 `2026-12-20`） · 报告 schema `1.2` · 离线快照 `src/jlc_fabgate/data/catalog_snapshot.sqlite`（`1,424` 颗料，`408.0 KB` / `417,792 B`；构建种子仅保留在 `data/catalog_seed_cn.json`，LF SHA-256 `48b8fceda3bcfe07325e6280b042a3c94081987233a4974d07c0292f31be61b3`）。
 
 **JLC FabGate** 定位为 **「AI 驱动硬件开发流水线的最后一公里确定性投板闸门（Hardware CI Gate & Agent Critic）」**。面向嘉立创 EDA 专业版（`.eprj3` 文件夹工程），在手动导出 Gerber / BOM 前，或上游 AI Agent 生成与修改工程后，用 100% 确定性的只读解析、几何 DFM、规则引擎与离线元器件库把关四道防线：
 
@@ -28,23 +28,23 @@ JLC FabGate **不替代**嘉立创 EDA 客户端内的官方检查工具，而�
 - **官方工具侧（嘉立创 EDA 原生 DRC +「嘉立创下单检查」插件）**：负责客户端内的完整交互式版图 DRC 与官方下单可制造性检查（覆盖 18 项 PCB + 7 项 SMT 制造检查），以及 `pour_to_other_net_clearance`、`solder_mask_bridge`、`silkscreen_over_pad` 等客户端原生几何核验。
 - **JLC FabGate 侧（零客户端、纯离线可复现投板闸门）**：补足客户端外的确定性自动化决策环节——**2026 国内免费打样券与经济型 SMT 准入门禁**、**单面跨档动态差价费防误导与报价置信度分级**、**阻容电气安全护栏与同料号全消除净收益**、以及**只读改板前后 `diff_gate_reports` 量化验收（含工程/板卡身份与评估上下文核对）**。
 - **设计取舍说明**：本项目在赛期不实现与嘉立创 EDA 客户端的实时会话桥接，是出于**零客户端纯离线可复现定位与赛期交付范围控制**的工程考量，便于在 CI、终端与多宿主 Agent 环境中零依赖稳定复跑。
-- **可选导入官方 `.xlsx` 报告（`T2.2`）**：`jlc-fabgate audit`（`--jlc-dfm-report <xlsx>` / `--jlc-dfm-binding <json>`）与 MCP `audit_board`（`jlc_dfm_reports` / `jlc_dfm_binding`）现已支持纯标准库（`zipfile` + `xml.etree.ElementTree`）只读导入官方下单检查 `v1.0.5` 导出的原生 `inlineStr` PCB/SMT `.xlsx`（最多 2 份、各 1 份；**MCP 工具数仍保持 7 个**）。采用三态绑定防错板：无绑定（`unbound_reference_only`）仅作参考、**绝不改变本地退出码**；**官方全绿绝不覆盖本地 FAIL / 待确认 / 未知项**；`verified_bound` 下官方错误保留 P0 阻断；`binding_mismatch` 强制阻断（退出码 `2`）；`0.254 mm` 外包框线宽口径差并排标注且不自动扣减。当前尚无实采失败表样本，不支持 `sharedStrings.xml`、公式单元格及同网络焊盘间距报告（fail-closed 退出码 `3`），且不能替代原生 DRC。
+- **可选导入官方 `.xlsx` 报告（`T2.2` / `M2-fix1`–`M2-fix1b`）**：`jlc-fabgate audit`（`--jlc-dfm-report <xlsx>` / `--jlc-dfm-binding <json>`）与 MCP `audit_board`（`jlc_dfm_reports` / `jlc_dfm_binding`）现已支持纯标准库（`zipfile` + `xml.etree.ElementTree`）只读导入官方下单检查 `v1.0.5` 导出的原生 `inlineStr` PCB/SMT `.xlsx`（最多 2 份、各 1 份；原生支持 `v1.0.5` 仅警告导出；**MCP 工具数仍保持 7 个**）。采用三态绑定防错板与**双向绑定清单完整性校验**（少交或多交清单登记报告均强制阻断），并执行严格工作表/ZIP 容器校验（拒绝含反斜杠原始条目名、残表与未消费工作簿部件）：无绑定（`unbound_reference_only`）仅作参考、**绝不改变本地退出码**；**官方全绿绝不覆盖本地 FAIL / 待确认 / 未知项**；`verified_bound` 下官方错误保留 P0 阻断；`binding_mismatch` 强制阻断（退出码 `2`）；`0.254 mm` 外包框线宽口径差并排标注且不自动扣减。当前尚无实采失败表样本，不支持 `sharedStrings.xml`、公式单元格及同网络焊盘间距报告（fail-closed 退出码 `3`），且不能替代原生 DRC。
 
 ---
 
 ## 获批立项核心目标对齐速查表（G1–G5，各 20%，合计 100%）
 
-> 经项目作者确认，活动页获批立项表核心目标与权重与 [ACCEPTANCE.md](ACCEPTANCE.md) 中的 **G1–G5（每项 20%，总权重 100%）** 逐条一致。全量 `unittest discover` 与 `scripts/run_acceptance.py` 去重总数均为 **`240` 项独立单测**（覆盖全部 **`21` 个**测试模块，`uncovered_test_modules = []`）。
+> 经项目作者确认，活动页获批立项表核心目标与权重与 [ACCEPTANCE.md](ACCEPTANCE.md) 中的 **G1–G5（每项 20%，总权重 100%）** 逐条一致。全量 `unittest discover` 与 `scripts/run_acceptance.py` 去重总数均为 **`266` 项独立单测**（覆盖全部 **`25` 个**测试模块，`uncovered_test_modules = []`）。
 
 | 目标（权重） | 核心交付内容 | 当前验证命令与状态 | 预期关键 JSON 字段 | 演示视频时间码 |
 | --- | --- | --- | --- | --- |
-| **G1（20%）** | 只读 `.eprj3` 解析与多板/坏行定位 | `python -B -X utf8 scripts/run_acceptance.py`（`29` 项机检通过；多板/三板只读核验通过，整体 `partial`） | `readonly_sha256_verified`, `board_identity`, `inspection.parse_errors` | 演示视频时间码（待 C3.3 录屏后回填） |
+| **G1（20%）** | 只读 `.eprj3` 解析与多板/坏行定位（含同名 `board_id` 消歧与跨板原理图隔离） | `python -B -X utf8 scripts/run_acceptance.py`（`34` 项机检通过；**三板全接入 `pass` / 缺省路径或 `--simulate-missing-board` `partial`**） | `readonly_sha256_verified`, `board_identity`, `inspection.parse_errors` | 演示视频时间码（待 C3.3 录屏后回填） |
 | **G2（20%）** | 2026 国内免费券 / 经济型 SMT 门禁与隐性加价 | `jlc-fabgate audit fixtures/fixture3_fab_gate_traps --order fixtures/order_osp_trap.json --format json`（`42` 项机检通过；官网图片表待人工复核，`partial`） | `fab_gates.free_pcb_coupon_2026.status`, `economic_smt_2026.status`, `small_board_panel_coupling` | 演示视频时间码（待 C3.3 录屏后回填） |
-| **G3（20%）** | 1,424 料国内快照、整数分精算与报价置信度分级 | `python -B -X utf8 scripts/build_catalog_snapshot.py --check` + `run_acceptance.py`（`43` 项机检通过；缺本人双档实单截图与 `9`/`2` 待核验料号，`partial`） | `bom_cost.summary.eco_subtotal_fen`, `std_subtotal_fen`, `cross_tier_quote_basis`, `cross_tier_confidence` | 演示视频时间码（待 C3.3 录屏后回填） |
+| **G3（20%）** | 1,424 料国内快照、整数分精算与报价置信度分级（含 `<10 mm` 未拼板拦截） | `python -B -X utf8 scripts/build_catalog_snapshot.py --check` + `run_acceptance.py`（`43` 项机检通过；缺本人双档实单截图与 `9`/`2` 待核验料号，`partial`） | `bom_cost.summary.eco_subtotal_fen`, `std_subtotal_fen`, `cross_tier_quote_basis`, `cross_tier_confidence` | 演示视频时间码（待 C3.3 录屏后回填） |
 | **G4（20%）** | 物理级 DFM（DFM-01–05）与 `POURED.pourFill` / 聚簇守恒 | `jlc-fabgate audit fixtures/fixture6_dfm_geometry_traps --order fixtures/order_dfm_trap.json --format json`（`76` 项机检通过；仍存 3 项未覆盖 DRC 边界，`partial`） | `pcb_dfm.status`, `pcb_dfm.summary.raw_warn_pair_count`, `grouped_warn_count`, `requires_native_drc` | 演示视频时间码（待 C3.3 录屏后回填） |
-| **G5（20%）** | 阻容护栏、7 MCP 工具、官方 `.xlsx` 适配器、`diff` 验收与 `agent_actions` | `jlc-fabgate audit fixtures/fixture4_safety_guardrails --order fixtures/order_eco.json --format json`（`70` 项机检通过；暂缺实采失败表样本，待外部试用、150s 视频与投稿，`partial`） | `guardrails.summary`, `jlc_dfm_reports.binding_status`, `agent_actions`, `eval_metrics`, `verdict`（`diff`） | 演示视频时间码（待 C3.3 录屏后回填） |
+| **G5（20%）** | 阻容护栏、7 MCP 工具、官方 `.xlsx` 适配器、`diff` 验收与 `agent_actions` | `jlc-fabgate audit fixtures/fixture4_safety_guardrails --order fixtures/order_eco.json --format json`（`91` 项机检通过；4 项待补证据：① 官方 `v1.0.5` 真实导出失败表样本、② 2–3 名陌生目标用户独立实装试用、③ 150 秒 1080p 演示视频与 AI 客户端连续修板录屏、④ 活动页正式投稿，`partial`） | `guardrails.summary`, `jlc_dfm_reports.binding_status`, `agent_actions`, `eval_metrics`, `verdict`（`diff`） | 演示视频时间码（待 C3.3 录屏后回填） |
 
-> 计数说明：G1–G5 各门禁累加 `29+42+43+76+70=260`，扣除 3 处共用 `test_fixtures_e2e.py`（10 项×2 重复）后，唯一去重总数为 **`240` 项**，与 `unittest discover -s tests` 完全一致。
+> 计数说明：G1–G5 各门禁累加 `34+42+43+76+91=286`，扣除 3 处共用 `test_fixtures_e2e.py`（10 项×2 重复 = `20`）后，唯一去重总数为 **`266` 项**，与 `unittest discover -s tests` 完全一致（覆盖全部 `25` 个 `tests/test_*.py` 模块）。
 
 ---
 
@@ -52,19 +52,38 @@ JLC FabGate **不替代**嘉立创 EDA 客户端内的官方检查工具，而�
 
 > **第一次使用？** 请先阅读完整的 **[零基础使用教程与参数手册（docs/USAGE.md）](docs/USAGE.md)**：包含安装、`order.json` / `my_overrides.csv` 全部字段说明、自定义覆写与常见问题 FAQ。
 
-### 环境要求与独立安装（首选，零 `PYTHONPATH`）
+### 环境要求与零基础独立安装（首选，零 `PYTHONPATH`）
 
 - Python 3.12+（**`src/jlc_fabgate/` 核心包零第三方依赖**，仅用标准库与内置 `sqlite3`；跨平台支持 Windows / macOS / Linux）
 
 ```powershell
-# 首选：独立安装（可编辑开发模式用 pip install -e .）
+# 1. 克隆仓库并进入目录
+git clone https://github.com/HDWFAa/jlc-fabgate.git
+cd jlc-fabgate
+
+# 2. 检查 Python 版本（需 3.12+）
+python --version
+
+# 3. 推荐创建并激活虚拟环境
+python -m venv .venv
+# Windows PowerShell：
+.venv\Scripts\Activate.ps1
+# macOS / Linux：
+# source .venv/bin/activate
+
+# 4. 独立安装（可编辑开发模式用 pip install -e .）
 pip install .
-# 安装后可在任意目录直接运行（无需处于仓库目录，无需设置 PYTHONPATH）
+
+# 5. 安装后可在任意目录直接运行（无需处于仓库目录，无需设置 PYTHONPATH）
 jlc-fabgate --version
-# MCP 服务入口（行分隔 JSON-RPC 2.0 stdio，安装后可直接在宿主配置中调用 jlc-fabgate-mcp）
+jlc-fabgate audit fixtures/fixture1_small_2layer --order fixtures/order_eco.json --format md
+# 查看业务退出码（0=通过 / 2=待确认或 DFM FAIL / 3=输入错误或源码损坏）：
+# Windows PowerShell: $LASTEXITCODE    macOS / Linux: echo $?
 ```
 
-安装后运行时默认通过 `importlib.resources` 只读加载包内 `src/jlc_fabgate/data/rules_2026_cn.json` 与 `src/jlc_fabgate/data/catalog_snapshot.sqlite`。CLI 与 MCP 均支持 1-to-1 自定义文件覆写：
+> **Windows 默认 MCP 接入说明**：`jlc-fabgate-mcp` 已在协议层内置 UTF-8 二进制 stdio 编解码，在中文 Windows 默认 GBK 代码页下直接启动也不会在 `tools/list`（含 `µ` 字符）处报错，**无需额外设置 `PYTHONUTF8` 环境变量**。
+
+安装后运行时默认通过 `importlib.resources` 只读加载包内 `src/jlc_fabgate/data/rules_2026_cn.json` 与 `src/jlc_fabgate/data/catalog_snapshot.sqlite`。CLI 与 MCP 均支持 1-to-1 自定义文件覆写（同时默认省略本机 `inspection.project_root` 绝对路径，Markdown 报告顶部提供 4 行 `## 放行决策速览` 决策卡）：
 - CLI：`--rules <path>` / `--catalog <path>`
 - MCP：`rules_path` / `catalog_path`
 
@@ -126,7 +145,7 @@ jlc-fabgate diff before.json after.json --format md
 已实测关键断言：
 - **3A**：退出码 `exit_code == 2`、`status == "needs_attention"`、`readonly_sha256_verified == true`；`pcb_dfm.status == "FAIL"`、`pcb_dfm.summary.fail_count == 4`（`pass_count == 1`、`warn_count == 0`；`checks[].findings[].code` 含 `EDGE_CLEARANCE_LT_0_30MM`、`TRACK_EDGE_CLEARANCE_LT_0_30MM`、`OUTLINE_OPEN_GAP`、`POWER_TRACE_OVERCURRENT`、`DISCONNECTED_NET_ISLANDS`）；`agent_actions` 共 `13` 条，含 **`7` 条 `P0_BLOCKER`**（`4` 条 `P2_DFM_WARN`、`2` 条 `P3_MANUAL_VERIFY`）；`pcb_dfm.requires_native_drc == true`。
 - **3B**：退出码 `exit_code == 3`、`status == "error"`；`inspection.parse_errors[0]` 精确定位 `file == "pcb/PCB1.epcb2"`、`line_no == 14`（内层 JSON 语法损坏）。
-- **`diff`**：默认 `--mode revision` 核验同工程/同板卡身份与一致 `evaluation_context`，量化 `FAIL → PASS` 跃迁与整数分费用差额；跨工程或错板返回 `verdict == "not_comparable"`，仅切换订单配置不计入改善；显式横向对照须传 `--mode cross_project`。
+- **`diff`**：默认 `--mode revision` 核验同工程/同板卡身份与一致 `evaluation_context`，量化 `FAIL → PASS` 跃迁与整数分费用差额；跨工程或错板返回 `verdict == "not_comparable"`，**同工程仅改变订单或官方报告绑定上下文返回 `verdict == "context_changed_not_attributed"`（`resolved_count=0`，绝不计入改板改善）**，真改板后合法重导 `verified_bound` 官方表可正常归因；显式横向对照须传 `--mode cross_project`。
 
 ### 全量测试、快照校验与验收脚本
 
@@ -134,10 +153,10 @@ jlc-fabgate diff before.json after.json --format md
 # 只读核验包内快照与种子 LF SHA-256 及逐条记录一致
 python -B -X utf8 scripts/build_catalog_snapshot.py --check
 
-# 全量独立单元测试（当前 discover 共 240 项，21 个模块）
+# 全量独立单元测试（当前 discover 共 266 项，25 个模块）
 python -B -X utf8 -m unittest discover -s tests -q
 
-# 分项机检验收（G1–G5 去重 unique_tests_total = 240，uncovered_test_modules = []）
+# 分项机检验收（G1–G5 去重 unique_tests_total = 266，uncovered_test_modules = []）
 python -B -X utf8 scripts/run_acceptance.py
 python -B -X utf8 scripts/run_acceptance.py --simulate-missing-board
 ```
@@ -166,12 +185,12 @@ python -B -X utf8 scripts/run_acceptance.py --simulate-missing-board
 
 | 序号 | MCP 工具名 | CLI 子命令 | 职责与确定性约束 |
 | --- | --- | --- | --- |
-| 1 | `inspect_eprj3` | `jlc-fabgate inspect` | 只读解析 `.eprj3` 目录（V4 冲突裁决、`LAYER_PHYS` 缩放、`CANVAS.unit` 小写校验、多板提示、坏行精确行号定位） |
+| 1 | `inspect_eprj3` | `jlc-fabgate inspect` | 只读解析 `.eprj3` 目录（V4 冲突裁决、`LAYER_PHYS` 缩放、`CANVAS.unit` 小写校验、多板提示与同名 `board_id` 歧义消歧（退出码 `2` 并列 `pcb_uuid`）、跨板原理图隔离、坏行精确行号定位） |
 | 2 | `check_fab_gates` | `jlc-fabgate fab-gates` | 分开报告产线可行性、2026 免费打样券、经济型 SMT 准入、`<70×70` 拼板耦合与隐性加价 |
 | 3 | `check_pcb_dfm` | `jlc-fabgate dfm` | PCB 物理级 DFM-01–05（含弧/带洞 `POURED.pourFill` 与跨网最小铜距，WARN 聚簇 / FAIL 永不折叠）；显式返回 `uncovered_checks` 与 `requires_native_drc: true` |
-| 4 | `analyze_bom_cost` | `jlc-fabgate bom-cost` | 1,424 料只读快照匹配、SMD/THT/DNP/非BOM 拆分、整数分精算、`cross_tier_quote_basis` / `cross_tier_confidence` 置信度分级（未知返回 `null`） |
-| 5 | `check_safety_guardrails` | `jlc-fabgate guardrails` | 敏感引脚硬锁、1117 低 ESR 拦截、高压轨 MLCC 偏置预警与同料号全消除净收益复核（鲜度未核实候选单计 `conditional_saving_fen`） |
-| 6 | `audit_board` | `jlc-fabgate audit` | 一键串联全部检查，输出 Markdown/JSON 报告、`agent_actions`、`eval_metrics`、`electrical_margins`、`uncovered_checks`、`data_trust_notice` 与 SHA-256 零变动校验（`0`/`2`/`3`）；可选并入官方下单检查原生 `inlineStr` `.xlsx`（CLI `--jlc-dfm-report` / `--jlc-dfm-binding` ↔ MCP `jlc_dfm_reports` / `jlc_dfm_binding`，**工具数仍保持 7 个**；无绑定不改本地退出码、官方全绿不覆盖本地告警、`0.254 mm` 外包框线宽口径差并排标注且不自动扣减，暂缺实采失败表样本，不支持 `sharedStrings`/公式） |
+| 4 | `analyze_bom_cost` | `jlc-fabgate bom-cost` | 1,424 料只读快照匹配（`fresh_<=6mo` 以构建日 `2026-12-20` 为静态参照基准）、SMD/THT/DNP/非BOM 拆分、`< 10 mm` 未拼板返回 `not_applicable_until_panelized`（退出码 `2`）、整数分精算、`cross_tier_quote_basis` / `cross_tier_confidence` 置信度分级（未知返回 `null`） |
+| 5 | `check_safety_guardrails` | `jlc-fabgate guardrails` | 敏感引脚硬锁、1117 低 ESR 拦截、高压轨 MLCC 偏置预警（支持有符号 `rail_voltages` 与电容两端压差 `|Va - Vb|`）与同料号全消除净收益复核（鲜度未核实候选单计 `conditional_saving_fen`；严格校验 CSV/JSON `--override` 冲突） |
+| 6 | `audit_board` | `jlc-fabgate audit` | 一键串联全部检查，默认省略 `inspection.project_root`，输出 Markdown（顶部 4 行 `## 放行决策速览`）/JSON 报告、`agent_actions`、`eval_metrics`、`electrical_margins`、`uncovered_checks`、`data_trust_notice` 与 SHA-256 零变动校验（`0`/`2`/`3`）；可选并入官方下单检查原生 `inlineStr` `.xlsx`（CLI `--jlc-dfm-report` / `--jlc-dfm-binding` ↔ MCP `jlc_dfm_reports` / `jlc_dfm_binding`，**工具数仍保持 7 个**；落实双向绑定清单完整性校验、支持 `v1.0.5` 仅警告导出、拒绝残表/未消费部件、无绑定不改本地退出码、官方全绿不覆盖本地告警、`0.254 mm` 外包框线宽口径差并排标注且不自动扣减，暂缺实采失败表样本，不支持 `sharedStrings`/公式） |
 | 7 | `diff_gate_reports` | `jlc-fabgate diff` | 对比修板前后两份报告（默认 `revision` 校验同板卡身份与上下文），输出 `verdict`、`exit_code` 跃迁、`agent_actions` 差集与整数分费用差值 |
 | — | *(CLI 独有)* | `jlc-fabgate emit-lceda-script` | 从 `agent_actions` 生成 100% 只读、防 shell 注入的审查用修复清单（绝不写入源 `.eprj3`） |
 | — | *(CLI 独有)* | `jlc-fabgate mcp` | 启动 stdio MCP Server（等价于独立入口命令 `jlc-fabgate-mcp`） |
@@ -180,7 +199,7 @@ python -B -X utf8 scripts/run_acceptance.py --simulate-missing-board
 
 ## 真实 `.eprj3` 工程本地验证结果（统一误差门槛 `≤ 0.03 mm`）
 
-为遵守开源再分发许可，仓库仅内置 6 组原创受控测试夹具（`fixtures/fixture1_*` 至 `fixture6_*`），不提交第三方原工程。以下为本地三块真实 `.eprj3` 工程在 **`b8db990`**（`order_eco.json`，只读复测口径；`T2.2` 未改动 `parser.py` / `dfm.py` / `catalog.py` / `bom.py` / `cost.py` / `guardrails.py`，`NE555` 已在 `b8db990` 下直接复跑确认）下的实测汇总（全部 `readonly_sha256_verified = true`，`scripts/run_acceptance.py` 核验 `identity_ok = true`）：
+为遵守开源再分发许可，仓库仅内置 6 组原创受控测试夹具（`fixtures/fixture1_*` 至 `fixture6_*`），不提交第三方原工程。以下为本地三块真实 `.eprj3` 工程在 **`c412ea7`**（`order_eco.json`，默认省略 `inspection.project_root`）下的实测汇总（全部 `readonly_sha256_verified = true`，`scripts/run_acceptance.py` 核验 `identity_ok = true`）：
 
 > **说明**：三板均已实现 **100% 连通率**、**零 `POUR_GEOMETRY_UNKNOWN`**、**零 `CROSS_NET_SHORT`** 与 **零 `CROSS_NET_CLEARANCE_FAIL`**。三板 CLI 退出码均为 `2`（`needs_attention`），系由护栏拦截/待复核项与 `RA6E2` 未知料号（`C84263`/`C84266`）触发，而非 DFM FAIL 阻断。在同板对照中，嘉立创官方下单检查 `v1.0.5` 对 `NE555`（18 项 PCB + 7 项 SMT）报全绿，而 FabGate 仍拦截 `C1`（`C72475`）无合格基础库平替、提示 `C2`（`C57112`）待复核，并并排保留 `+0.25 mm` 官方外包框线宽口径差（不自动扣减）。
 
@@ -190,15 +209,15 @@ python -B -X utf8 scripts/run_acceptance.py --simulate-missing-board
 | [prompt-badge-4layer](https://github.com/easyeda/using-easyeda-cli-to-design-pcb-with-ai)（4 层 LED 徽章） | `96.52 × 49.53 mm`，4 层 / 顶贴（`17` 唯一 SMD + `1` THT + `1` 非 BOM） | SMD **`17/17`**（`10` 基础 / `7` 扩展 / `0` 未知）；**`DFM WARN`**（`3 PASS / 2 WARN / 0 FAIL`，**`74/74` 连通**，`DFM-05 PASS` 最小 `0.15748 mm` / `7,315` 对） | `needs_attention` / **`2`** | `DFM-01` 精确圆角板框最小铺铜边距 **`0.358 mm` WARN**（4 条）+ `DFM-03` 4 条细电源线 WARN；护栏 `4 BLOCKED / 1 NEEDS_REVIEW` |
 | [RA6E2-eprj3](https://github.com/easyeda/easyeda-viewer)（多板工程 `PCB1`） | `53.34 × 22.86 mm`，2 层 / 双面贴装（`19` 唯一 SMD + `1` THT + `3` DNP） | SMD **`17/19`**（`6` 基础 / `11` 扩展 / `2` 未知：`C84263`、`C84266` 拒补零）；**`DFM WARN`**（`2 PASS / 3 WARN / 0 FAIL`，**`46/46` 连通**，`DFM-05 WARN` **0 短路 / 0 FAIL / 原始 `180` 对紧铜距已按 `(层, 网络对)` 聚簇为 `10` 组、最小 `0.10159 mm`** / `8,083` 对） | `needs_attention` / **`2`** | `DFM-01` 精确圆角板框最小边距 **`0.358 mm` WARN**（2 条铺铜 `0.358 mm` + 2 条走线 `0.444 mm`）+ `DFM-03` 2 条细电源线 WARN + `DFM-05` 10 组紧铜距 WARN（最差 `P814_USB_DP <-> P815_USB_DM` `0.10159 mm`）；护栏 `6 BLOCKED / 5 NEEDS_REVIEW` |
 
-### 三板上下文压缩比（`eval_metrics`）与电气裕量摘要实测
+### 三板上下文压缩比（`eval_metrics`）与电气裕量摘要实测（`c412ea7`）
 
 | 工程名称 | 源 `.eprj3` 文本字节数（粗估 Token） | `agent_actions` 字节数（压缩比） | 全量 `audit` JSON 字节数（压缩比） | Top 5 `electrical_margins`（只读建议） |
 | --- | --- | --- | --- | --- |
-| `NE555 呼吸灯 (CLI)` | `774,812 B`（≈`193,703` tok） | `2,768 B`（**`279.9×`**） | `79,345 B`（**`9.8×`**） | `1 PASS / 4 缺参跳过`（`EM-05`） |
-| `prompt-badge-4layer` | `12,654,027 B`（≈`3,163,507` tok） | `12,786 B`（**`989.7×`**） | `1,865,773 B`（**`6.8×`**） | `4 PASS / 1 缺参跳过`（`EM-01`/`02`/`03`/`05` 全绿，`EM-04` 缺电流） |
-| `RA6E2-eprj3`（`PCB1`） | `7,738,338 B`（≈`1,934,585` tok） | `29,566 B`（**`261.7×`**） | `758,909 B`（**`10.2×`**） | `3 PASS / 2 缺参跳过`（`EM-01`/`03`/`05` 全绿，`EM-02`/`04` 缺参跳过） |
+| `NE555 呼吸灯 (CLI)` | `774,812 B`（≈`193,703` tok） | `2,841 B`（**`272.7×`**） | `80,929 B`（**`9.6×`**） | `1 PASS / 4 缺参跳过`（`EM-05`） |
+| `prompt-badge-4layer` | `12,654,027 B`（≈`3,163,507` tok） | `12,845 B`（**`985.1×`**） | `1,868,293 B`（**`6.8×`**） | `4 PASS / 1 缺参跳过`（`EM-01`/`02`/`03`/`05` 全绿，`EM-04` 缺电流） |
+| `RA6E2-eprj3`（`PCB1`） | `7,738,338 B`（≈`1,934,585` tok） | `29,683 B`（**`260.7×`**） | `763,680 B`（**`10.1×`**） | `3 PASS / 2 缺参跳过`（`EM-01`/`03`/`05` 全绿，`EM-02`/`04` 缺参跳过） |
 
-> 粗估口径：UTF-8 字节数 / 4，紧凑 JSON 序列化，仅作上下文量级参考。
+> 口径说明：上述字节数与压缩比按 `c412ea7` 紧凑 UTF-8 JSON（默认省略 `inspection.project_root`）实测，粗估 Token = UTF-8 字节数 / 4；受控夹具 `fixture1_small_2layer`（`order_eco.json`）为源工程 `8,697 B`（≈`2,175` tok）→ `agent_actions` `4,785 B`（`1.8×`）/ 全量 `audit` JSON `44,838 B`（`0.2×`）。`audit_json_bytes` 与压缩比会随规则/报告 schema、输出字段变更与序列化换行设置变化，自动化验收请以结构化业务字段与退出码为准。
 
 ---
 
@@ -225,7 +244,7 @@ jlc-fabgate/
 │   └── catalog_seed_cn.json     # 构建种子（LF 锁定，供 build_catalog_snapshot.py 重建与 --check）
 ├── scripts/                     # build_catalog_snapshot.py / import_catalog_csv.py / merge_muse_catalog.py / generate_fixtures.py / run_acceptance.py / pack_showcase.py / refresh_showcase.py
 ├── fixtures/                    # 6 类原创 MIT 夹具 + order_*.json + cost_cases.csv + real_order_reconciliation.example.json
-├── tests/                       # 21 个 test_*.py 模块（discover 与验收去重均 240 项独立单测）
+├── tests/                       # 25 个 test_*.py 模块（discover 与验收去重均 266 项独立单测）
 ├── skills/jlc-fabgate/SKILL.md  # 跨宿主 Agent Skill
 ├── docs/                        # USAGE.md / SHOWCASE.md / index.html / showcase/
 ├── ACCEPTANCE.md                # 五段加权量化验收表（G1–G5）与整改记录
@@ -249,4 +268,6 @@ jlc-fabgate/
 
 - **`v0.1.0`（复用基线）**：早期纯整数分单双档成本比较原型与核心算术样例（`fixtures/cost_cases.csv`，7 组边界/平局/未知场景）。
 - **`v1.1.0`（本赛期新建完整体系）**：在纯整数分算术基础之上，从零构建 `.eprj3` 只读解析与多板/坏行定位、2026 国内站工艺/免费券门禁（规则 `2026-cn-v4.1`）、纯标准库物理几何 DFM-01–05（精确圆角板框、`POURED.pourFill` 含弧带洞与聚簇守恒）、1,424 料国内校准离线 SQLite 快照、阻容电气安全护栏与同料号全消除净收益、统一裁决层 `policy.py`、严格输入校验 `validation.py`、`eval_harness.py`（`diff_gate_reports` 身份/上下文门禁、`eval_metrics`、`electrical_margins`、`emit-lceda-script`）、7 工具 stdio MCP Server、`importlib.resources` 独立包封装与跨档报价置信度分级，以及三块真实 `.eprj3` 工程只读验收。
-- **`v1.1.0` · `T2.2`（`b8db990`，2026-12-26）**：新增纯标准库（`zipfile` + `xml.etree.ElementTree`）只读官方 `.xlsx` 适配器 `jlc_dfm_report.py` 与 CLI/MCP 可选参数（`--jlc-dfm-report` / `--jlc-dfm-binding` ↔ `jlc_dfm_reports` / `jlc_dfm_binding`，保持 **7 个 MCP 工具**不变），落实三态绑定防错板与 `0.254 mm` 外包框口径差并排展示，新增 9 项回归单测（共 **`240` 项独立单测 / `21` 个模块**；软件版本仍保持 `v1.1.0`）。
+- **`v1.1.0` · `T2.2`（`b8db990`，2026-12-26）**：新增纯标准库（`zipfile` + `xml.etree.ElementTree`）只读官方 `.xlsx` 适配器 `jlc_dfm_report.py` 与 CLI/MCP 可选参数（`--jlc-dfm-report` / `--jlc-dfm-binding` ↔ `jlc_dfm_reports` / `jlc_dfm_binding`，保持 **7 个 MCP 工具**不变），落实三态绑定防错板与 `0.254 mm` 外包框口径差并排展示，新增 9 项回归单测（共 `240` 项独立单测 / `21` 个模块；软件版本仍保持 `v1.1.0`）。
+- **`v1.1.0` · `T2.3`（`6643ffc`，2026-12-26）**：扩展三平台 × Python `3.12`/`3.13` `wheel-isolated` CI 矩阵，更新展示页并同步文档。
+- **`v1.1.0` · `M2-fix1`–`M2-fix3b` 收口（`4db4f36`、`18f2d56`、`62f7f0a`、`c412ea7` 及 `M2-fix3b`，2026-12-26）**：强化多板同名 `board_id` 消歧与跨板原理图隔离、协议层 UTF-8 二进制 stdio、原生支持官方 `v1.0.5` 仅警告导出、`jlc_dfm_report.py` 双向绑定清单完整性与严格工作表/ZIP 校验、`inspection.project_root` 默认脱敏、四支柱与官方报告一致性校验及 `revision` 上下文归因门禁（`context_changed_not_attributed`）、严格 CSV/JSON `--override` 冲突校验、有符号 `rail_voltages` 与电容两端压差核算、`< 10 mm` 未拼板 `not_applicable_until_panelized`、离线快照鲜度静态参照构建日、`## 放行决策速览` 4 行决策卡，以及 G5 四项待补证据；`M2-fix3b` 补强 CI 隔离 `7/7` CLI ↔ MCP 对等核验、展示页 Hero CTA 与全套文档零漂移收口（共 **`266` 项独立单测 / `25` 个模块**；软件版本仍保持 **`v1.1.0`**，待 `M2-GATE (R2)` 终审 `PASS` 后由独立提交升至 `v1.2.0`）。

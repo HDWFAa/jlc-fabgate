@@ -63,12 +63,15 @@ h1 {font: 750 clamp(60px,6.2vw,88px)/1.05 Arial,sans-serif; letter-spacing: -.06
 .lead {font-size: clamp(16px,1.28vw,18px); line-height: 1.95; letter-spacing: .012em; color: var(--text)}
 .lead code {color: var(--ink); font-size: 1.02em}
 .lead strong {display: block; font-size: 1.1em; color: var(--ink); margin-bottom: 3px}
-.actions {gap: 16px; margin-top: 34px}
+.actions {gap: 16px; margin-top: 34px; flex-wrap: wrap}
+.actions .button {white-space: nowrap}
+.hero-links {display: flex; align-items: center; flex-wrap: wrap; gap: 8px 20px; margin-top: 14px; font-size: 14px; font-weight: 600; color: var(--subtle)}
+.hero-links a:hover {color: var(--blue); text-decoration: underline; text-underline-offset: 4px}
 .button {gap: 12px; height: 52px; padding: 0 25px; font-weight: bold; border: 1px solid #bdcadd; border-radius: 7px; background: white; justify-content: center}
 .primary {color: white; border-color: var(--blue); background: var(--blue); box-shadow: 0 3px 7px #1756ed1c}
 .primary:hover {color: white; background: #0642ce; box-shadow: 0 4px 12px #1756ed33}
 .button .icon {stroke-width: 2.2}
-.traits {gap: 18px; margin-top: 29px; color: var(--subtle); font-size: 14px}
+.traits {gap: 18px; margin-top: 22px; color: var(--subtle); font-size: 14px}
 .traits span {gap: 8px; white-space: nowrap}
 .traits span+span::before {content: ""; height: 13px; width: 1px; margin-right: 10px; background: #ccd6e4}
 .traits .icon {stroke-width: 1.65; width: 18px; height: 18px}
@@ -338,7 +341,7 @@ dialog pre {max-height: 62vh; overflow: auto; background: #111f37; color: #e2edf
   .spread {display: flex; flex-direction: column; gap: 28px; padding: 42px 0 28px}
   .hero::before {mask-image: linear-gradient(#0001,#0001 38%,#000a)}
   .intro {width: 100%; text-align: center}
-  .competition,.actions,.traits {justify-content: center}
+  .competition,.actions,.hero-links,.traits {justify-content: center}
   .competition {margin-bottom: 17px; font-size: clamp(11px,3.15vw,14px)}
   .tracks {height: 12px; width: 20px}
   h1 {font-size: clamp(42px,13.6vw,72px)}

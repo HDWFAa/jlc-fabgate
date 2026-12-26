@@ -29,9 +29,16 @@ git clone https://github.com/HDWFAa/jlc-fabgate.git
 cd jlc-fabgate
 ```
 
-### 第 3 步：独立安装命令行与 MCP 工具（推荐，任意目录免 `PYTHONPATH`）
+### 第 3 步：创建虚拟环境并独立安装（推荐，任意目录免 `PYTHONPATH`）
 
 ```powershell
+# 推荐创建并激活虚拟环境
+python -m venv .venv
+# Windows PowerShell：
+.venv\Scripts\Activate.ps1
+# macOS / Linux：
+# source .venv/bin/activate
+
 # 安装为常规包（零第三方依赖；开发调试可改用 pip install -e .）
 pip install .
 
@@ -48,9 +55,14 @@ jlc-fabgate --version
 
 ```powershell
 jlc-fabgate audit fixtures/fixture1_small_2layer --order fixtures/order_eco.json --format md
+
+# 检查业务退出码（Windows PowerShell）：
+$LASTEXITCODE
+# macOS / Linux：
+# echo $?
 ```
 
-如果终端打印出中文 Markdown 体检报告、且最后显示退出码 `0`，说明工具已经完全就绪。
+如果终端打印出中文 Markdown 体检报告、且退出码为 `0`（`0`=通过 / `2`=待确认或 DFM FAIL / `3`=输入错误或源码损坏），说明工具已经完全就绪。
 
 ### 第 5 步：检查你自己的嘉立创 EDA 专业版 `.eprj3` 工程
 
@@ -83,7 +95,7 @@ jlc-fabgate emit-lceda-script "C:\你的用户名\Documents\LCEDA-Pro\projects\�
 ```
 
 3. **遇到多板工程怎么办？**
-   如果工程里有多个 PCB，不传 `--board` 时工具会安全暂停（退出码 `2`）并列出所有可选板卡（`available_boards`）。把其中你想检查的 `board_id`、`pcb_title`（如 `PCB1`）或 `pcb_uuid` 传给 `--board` 即可：
+   如果工程里有多个 PCB，不传 `--board` 时工具会安全暂停（退出码 `2`）并列出所有可选板卡（`available_boards`）；若多块 PCB **共享同名 `board_id`**，工具同样会安全返回退出码 `2` 并列出唯一 **`pcb_uuid`** 供精确消歧。把你想检查的唯一 `board_id`、`pcb_title`（如 `PCB1`）或 `pcb_uuid` 传给 `--board` 即可：
 
 ```powershell
 jlc-fabgate audit "你的多板工程路径" --board PCB1 --format md
@@ -98,14 +110,14 @@ jlc-fabgate audit "你的多板工程路径" --board PCB1 --format md
 
 以下均为本仓库实测的真实 CLI 输出（可直接运行对应命令复现）：
 
-### 示例 1：全部确定性通过 + 两个单端悬空 `WARN` + 可安全换料省钱（退出码 `0`）
+### 示例 1：全部确定性通过 + 两个单端悬空 `WARN` + 条件估算换料待核实（已核实立省 ¥0 / 待复核估算 ¥40，退出码 `0`）
 
 命令：
 ```powershell
 jlc-fabgate audit fixtures/fixture1_small_2layer --order fixtures/order_eco.json --format md
 ```
 
-真实输出：
+真实输出（`c412ea7` 基线；注：`audit_json_bytes` 与压缩比会随报告 schema、输出字段与序列化换行变化，自动化验收请以结构化业务字段与退出码为准）：
 ```markdown
 # JLC FabGate（嘉立创投板闸门）离线体检报告
 
@@ -114,7 +126,13 @@ jlc-fabgate audit fixtures/fixture1_small_2layer --order fixtures/order_eco.json
 
 > 软件版本：`v1.1.0` · 规则版本：`2026-cn-v4.1`（核验日 2026-12-20） · 离线库快照：`2026-12-20`（SHA-256 前 12 位 `48b8fceda3bc`） · 源工程只读 SHA-256 零变动：`通过`
 > 免责口径：规则参数基于 2026 年嘉立创国内站（jlc.com / szlcsc.com）公开制造规范与 Muse 实采交叉核验结果整理；图片表及差价费公式待登录下单页核实，实际下单请以嘉立创国内站实时计价与审核结果为准。
-> **上下文压缩比（eval_metrics）**：源工程 `8,697 B`（≈`2,175` tok）→ `agent_actions` `4,785 B`（**`1.8×`**）/ 全量 audit JSON `43,266 B`（**`0.2×`**） · 粗估口径：UTF-8 字节数 / 4，仅作上下文量级参考
+> **上下文压缩比（eval_metrics）**：源工程 `8,697 B`（≈`2,175` tok）→ `agent_actions` `4,785 B`（**`1.8×`**）/ 全量 audit JSON `44,838 B`（**`0.2×`**） · 粗估口径：UTF-8 字节数 / 4，仅作上下文量级参考
+
+## 放行决策速览
+- **放行闸门与原生 DRC**：`status=ok` / `exit_code=0`（无阻断/待复核项）；投板前仍须执行嘉立创 EDA 原生 DRC
+- **产线、免费券与 SMT 档位**：产线 `可生产` · 2026 免费打样券 `通过` · 经济型 SMT `通过` · 推荐产线 `economic`
+- **BOM 成本与换料省钱口径**：已核实小计 `90.00 元` · 已核实换料立省 `0.00 元`（`0` 种） · 待鲜度复核有条件估算节省 `40.00 元`（`2` 种，不计入已核实合计） · 跨档置信度 `unverified_pending_quote`（缺官网差价费）
+- **优先行动（Top 3）**：[P2_DFM_WARN] `SINGLE_PAD_FLOATING_NET` 单端悬空网络 'GPIO1' 仅连接 1 个焊盘（R1.2）且非 NC 命名，疑似原理图错标网络名；[P2_DFM_WARN] `SINGLE_PAD_FLOATING_NET` 单端悬空网络 'LED1\_A' 仅连接 1 个焊盘（R2.2）且非 NC 命名，疑似原理图错标网络名；[P3_MANUAL_VERIFY] `CONDITIONAL_FRESHNESS_REVIEW` 全板 1 处位号（R2）均通过安全护栏且参数匹配，按当前产线与券数 K 估算可省 20.00 元（提示：原扩展料 C60491 抓取状态=missing\_freshness；候…；等共 5 条，详见第六节
 
 ## 一、工程只读解析摘要
 - **工程 / 板卡**：`small_board` / `SmallBoard`（`pcb/PCB1.epcb2`）
@@ -247,7 +265,7 @@ jlc-fabgate audit fixtures/fixture5_fault_corrupt --format md
 
 | 字段名 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `rail_voltages` | object | `{}` | 手动声明未在网络名中写明电压的电源轨（单位 V），例如 `{"VIN_RAW": 12.0, "VBAT": 16.8}`。未声明的抽象网络不会被工具猜测 |
+| `rail_voltages` | object | `{}` | 手动声明未在网络名中写明电压的电源轨（单位 V），**支持有符号负电位**，例如 `{"+5V": 5.0, "-5V": -5.0, "VIN_RAW": 12.0}`。电容高压偏置按两端电位差 `|Va - Vb|` 核算，缺任一端参考电位时保守记为 `unknown` 待人工复核；未声明的抽象网络不会被工具猜测 |
 | `rail_currents_a` | object | `{}` | 手动声明电源轨的目标工作电流（单位 A），供 `DFM-03` 按 IPC-2221 核算温升（如 `{"+5V": 2.0}`）。**未声明时 `DFM-03` 仅检查 `< 10 mil` 细线，通过不代表已验证目标负载载流** |
 | `outer_copper_oz` | float | `1.0` | 外层铜厚（oz），默认 `1 oz`（约 `1.37 mil`） |
 | `inner_copper_oz` | float | `0.5` | 内层铜厚（oz），默认 `0.5 oz`（约 `0.685 mil`） |
@@ -259,7 +277,7 @@ jlc-fabgate audit fixtures/fixture5_fault_corrupt --format md
 | `full_reel_coupon_k` | int \| null | `0` | 可用于抵扣扩展料换料费的整盘购料券数量 `K`；不确定时可填 `null`（工具会严格返回未知，不盲算） |
 | `std_diff_fee_fen` | int \| null | `null` | 嘉立创国内站标准型订单动态「差价费」（**整数分**，如 `13542` 表示阿莫论坛公开实单的 ¥135.42）；也可用 `std_diff_fee_yuan` 传字符串 `"135.42"`。注：标准型 `std_start=20000` 仅限单面（工程 ¥150 + 钢网 ¥50），双面为 `40000`（工程 ¥300 + 钢网 ¥100） |
 | `std_minus_eco_other_fen` | int \| null | `null` | 标准型“其他费用”减去经济型“其他费用”的差额（**整数分**，支持负数）；也可用 `std_minus_eco_other_yuan` 传字符串（如 `"-10.50"`） |
-| `actual_quote` | object | 不启用 | 可选实单对账块（含 `date`、`note`、`eco_total_fen`、`std_total_fen`、`std_diff_fee_fen`、`eco_feeder_and_start_fen`），见 [real_order_reconciliation.example.json](../fixtures/real_order_reconciliation.example.json) |
+| `actual_quote` | object | 不启用 | 可选实单对账块：`eco_total_fen`、`std_total_fen`、`std_diff_fee_fen`、`eco_feeder_and_start_fen` 须为**非负整数分或 `null`**；另有 `date`、`note`，以及可选溯源字段 `evidence_level` 与 `source_url`（在对账输出中回显溯源），见 [real_order_reconciliation.example.json](../fixtures/real_order_reconciliation.example.json) |
 
 ### 4. CLI 自定义资源覆写与跨档报价置信度字段（`T2.1`）
 
@@ -322,12 +340,13 @@ jlc-fabgate audit "你的工程路径" --order my_order.json `
 ```
 
 - 可选顶层锚点：`project_uuid`、`project_name`、`board_uuid`、`selected_board_id`、`pcb_title`、`pcb_file`、`order_config_sha256`、`plugin_version`、`note`；`reports[]` 另允许可选 `report_type`（`"pcb"` / `"smt"`）、`plugin_version`、`exported_at`。
-- **三态绑定语义**：
+- **三态绑定与双向清单完整性语义**：
+  - 绑定清单落实**双向集合完整性**：清单内登记的每一份报告均须实际传入，**少交或多交**均触发 `binding_mismatch`（退出码 `2`）。
   - `unbound_reference_only`（未传绑定）：官方表仅作参考，`affects_exit_code=false`，**绝不改变本地 `exit_code`**（有错仅输出 `P3_MANUAL_VERIFY`，无 `P0_BLOCKER`）。
-  - `verified_bound`（绑定与跨源物理项全部匹配）：官方**错误**保留 P0 阻断（`exit_code=2`、`JLC_DFM_OFFICIAL_ERROR`）；官方**警告**输出 `P2_DFM_WARN`（`exit_code=0`）；**官方全绿绝不覆盖本地 FAIL / 待确认 / 未知项**。
-  - `binding_mismatch`（任一哈希、身份锚点、`order_config_sha256`、报告类型或跨源层数/板厚/贴装面/显著尺寸失配）：强制阻断（`exit_code=2`、`JLC_DFM_BINDING_MISMATCH`）。
+  - `verified_bound`（绑定与跨源物理项全部匹配）：官方**错误**保留 P0 阻断（`exit_code=2`、`JLC_DFM_OFFICIAL_ERROR`）；官方**警告**输出 `P2_DFM_WARN`（`exit_code=0`；原生支持 `v1.0.5` 仅警告导出，即顶部 `"不通过"` 且 `error_count == 0`、`warning_count > 0`）；**官方全绿绝不覆盖本地 FAIL / 待确认 / 未知项**。
+  - `binding_mismatch`（任一哈希、清单报告缺失或多余、身份锚点、`order_config_sha256`、报告类型或跨源层数/板厚/贴装面/显著尺寸失配）：强制阻断（`exit_code=2`、`JLC_DFM_BINDING_MISMATCH`）。
 - **`0.254 mm`（`10 mil`）板框线宽外包框口径差**：官方插件 `getPrimitivesBBox` 可能计入板框线宽（如实测 NE555 报 `40.89x30.73mm` vs 本地中心路径 `40.64 × 30.48 mm`，差 `+0.25 mm`）。本工具**不**硬套 `0.03 mm` 容差，也**不**自动扣减 `0.254 mm`；而是将其归类为 `likely_outline_stroke_bbox_delta` 并排展示，并在贴近或跨越 `10 / 70 / 100 / 470 / 570 / 600 / 670 mm` 工艺阈值时触发 `boundary_threshold_attention` 提醒。
-- **不支持格式与已知限制**：仅验证了 `v1.0.5` 原生导出的 `inlineStr` PCB/SMT `.xlsx`（暂**无实采失败表样本**）；**明确拒绝**含 `xl/sharedStrings.xml` / `t="s"` 的改存表格、公式单元格 `<f>`、同网络焊盘间距等非 PCB/SMT 报告、XML 实体声明（`<!DOCTYPE`/`<!ENTITY`）及超限/路径穿越压缩包（均 fail-closed 退出码 `3`）。导入官方报告不可替代嘉立创 EDA 原生 DRC 或人工签核。
+- **不支持格式与已知限制**：仅验证了 `v1.0.5` 原生导出的 `inlineStr` PCB/SMT `.xlsx`（含仅警告导出格式，但暂**无实采失败表样本**）；**明确拒绝**含 `xl/sharedStrings.xml` / `t="s"` 的改存表格、公式单元格 `<f>`、同网络焊盘间距等非 PCB/SMT 报告、XML 实体声明（`<!DOCTYPE`/`<!ENTITY`）、**含反斜杠的原始 ZIP 条目名、未声明或未消费的多余工作表/外部关系**及超限/路径穿越压缩包（均 fail-closed 退出码 `3`）。导入官方报告不可替代嘉立创 EDA 原生 DRC 或人工签核。
 
 ### 常见场景配置示例
 
@@ -366,13 +385,14 @@ jlc-fabgate audit "你的工程路径" --order my_order.json `
 
 ## 四、`my_overrides.csv` / `.json`（自定义国内库校准文件）说明
 
-包内运行时离线快照 `src/jlc_fabgate/data/catalog_snapshot.sqlite`（schema `1.3`，共 `1,424` 颗国内站校准高频料：`353` 基础 / `1,071` 扩展，`408.0 KB`；由仓库根构建种子 `data/catalog_seed_cn.json` 生成，运行时规则文件为 `src/jlc_fabgate/data/rules_2026_cn.json`；含 `freshness` 三档分层：`fresh_<=6mo=499` / `stale_or_unknown_crawl=485` / `unknown_crawl_date=210` 及 `freshness_untagged=230`，并保留 `9` 颗 `pending_login`、`2` 颗 `pending_source` 与 `C9002` 型号升级注记）体积精简。若个别料号未收录、来源页抓取日期陈旧（自动推荐优先排序在 `fresh_<=6mo` 之后）或嘉立创国内库别随库存动态变化，你可以用 `--override` 传入自定义校准表（或用 `--catalog` 整体覆写快照）。**`--override` 优先级高于离线快照**。
+包内运行时离线快照 `src/jlc_fabgate/data/catalog_snapshot.sqlite`（schema `1.3`，共 `1,424` 颗国内站校准高频料：`353` 基础 / `1,071` 扩展，`408.0 KB`；由仓库根构建种子 `data/catalog_seed_cn.json` 生成，运行时规则文件为 `src/jlc_fabgate/data/rules_2026_cn.json`；含 `freshness` 三档分层：`fresh_<=6mo=499` / `stale_or_unknown_crawl=485` / `unknown_crawl_date=210` 及 `freshness_untagged=230`，并保留 `9` 颗 `pending_login`、`2` 颗 `pending_source` 与 `C9002` 型号升级注记）体积精简。注：快照 **`fresh_<=6mo` 以构建日（`2026-12-20`）为静态参照基准**，不随宿主当前系统时钟动态重算。若个别料号未收录、来源页抓取日期陈旧（自动推荐优先排序在 `fresh_<=6mo` 之后）或嘉立创国内库别随库存动态变化，你可以用 `--override` 传入自定义校准表（或用 `--catalog` 整体覆写快照）。**`--override` 优先级高于离线快照**。
 
 ### CSV 格式（推荐，Excel 也可直接编辑）
 
-- 必须包含 `lcsc` 和 `library` 两列（可附带 `note` 等备注列，程序自动忽略多余列）。
-- `lcsc`：立创商城编号（大小写不敏感，如 `C1525`）。
+- 严格校验归一化后的表头与每行列数：必须包含 `lcsc` 和 `library` 两列（不允许空列名、重复列名或缺失列；可附带 `note` 等额外备注列，但每行列数须与表头一致）。
+- `lcsc`：立创商城编号（大小写不敏感，如 `C1525`；**空或纯空白料号行会被拒绝报错，退出码 `3`**）。
 - `library`：只能填写 `basic`（基础库）或 `extended`（扩展库）。
+- **重复冲突严格报错**：CSV 或 JSON 中归一化后重复且分类相同的条目会安全去重；若分类冲突（如同一料号既标 `basic` 又标 `extended`），直接报错（退出码 `3`），CSV 报错会同时给出冲突的两行行号。
 - 文件编码建议 UTF-8（支持带 BOM 的 UTF-8，方便 Windows Excel 保存）。
 
 保存为 `my_overrides.csv`：
@@ -416,12 +436,12 @@ jlc-fabgate audit "你的工程路径" --order my_order.json --override my_overr
 | 退出码 | 含义 | 常见原因 | 处理方式 |
 | :---: | --- | --- | --- |
 | **`0`** | 完整确定性通过（或仅含 `WARN` 提示） | 工程解析成功、无未知库料号、无待复核护栏项、无 DFM `FAIL` 阻断、无损坏行（注：单面经济型纸面已更优且未录入实单差价费时，保持 `verified_x_fen: null` 并输出 `P3_MANUAL_VERIFY` 提示，仍返回 `0`） | 可参考报告结论，并继续保留 EDA 原生 DRC（如跨网短路检查）与官网最终下单价核验 |
-| **`2`** | 存在未知/待确认或 DFM 阻断项（**非崩溃**） | ① 多板工程未指定 `--board`<br>② 有贴片料号未命中离线库快照或缺失立创编号<br>③ 沉金板未填 `enig_area_pct`<br>④ 存在 `NEEDS_REVIEW` 阻容项（如未知库料号、高压偏置、1117 输出电容）<br>⑤ `CANVAS.unit` 非法大写或缺失<br>⑥ **满足经济型且纸面上标准型更便宜（`theoretical_threshold_fen > 0`），但缺少实单差价费数据时**<br>⑦ **`DFM-01`–`DFM-05` 任一检查为 `FAIL`**（含板边距 `< 0.30 mm`/越界、板框未闭合、声明载流超限、未布线/断路、`POUR_GEOMETRY_UNKNOWN`，或 `CROSS_NET_SHORT` / `CROSS_NET_CLEARANCE_FAIL`） | ① 加上 `--board <板卡名>`<br>② 用 `--override my_overrides.csv` 补全库归属<br>③ 在 `order.json` 补 `enig_area_pct` / `rail_voltages` / `rail_currents_a` / `std_diff_fee_fen`<br>④ 按报告 **`agent_actions`** 中的 `P0_BLOCKER` 清单在 EDA 中修板或人工复核后重跑 |
-| **`3`** | 输入错误 / 配置非法 / 工程文件损坏 | ① 路径不存在、CLI 参数拼写错误或 `order_config` 类型/取值非法（如 `pcb_quantity` 为 `null`/浮点 `5.9`/布尔、`surface_finish=1`、`rail_currents_a=1`）<br>② `.epcb2` / `.esch2` 某一行 JSON 损坏 | 按终端输出的错误原因或**具体文件名与行号**排查源文件/配置参数 |
+| **`2`** | 存在未知/待确认或 DFM 阻断项（**非崩溃**） | ① 多板工程未指定 `--board` 或多板共享同名 `board_id` 待消歧<br>② 有贴片料号未命中离线库快照或缺失立创编号<br>③ 沉金板未填 `enig_area_pct`<br>④ 存在 `NEEDS_REVIEW` 阻容项（如未知库料号、高压偏置、1117 输出电容）<br>⑤ `CANVAS.unit` 非法大写或缺失<br>⑥ **满足经济型且纸面上标准型更便宜（`theoretical_threshold_fen > 0`），但缺少实单差价费数据时**<br>⑦ **`< 10 mm` 未拼板工程**（`cross_tier_recommendation = "not_applicable_until_panelized"`）<br>⑧ 官方 `.xlsx` `binding_mismatch` 或已绑定官方错误<br>⑨ **`DFM-01`–`DFM-05` 任一检查为 `FAIL`**（含板边距 `< 0.30 mm`/越界、板框未闭合、声明载流超限、未布线/断路、`POUR_GEOMETRY_UNKNOWN`，或 `CROSS_NET_SHORT` / `CROSS_NET_CLEARANCE_FAIL`） | ① 加上 `--board <唯一板卡名或 pcb_uuid>`<br>② 用 `--override my_overrides.csv` 补全库归属<br>③ 在 `order.json` 补 `enig_area_pct` / `rail_voltages` / `rail_currents_a` / `std_diff_fee_fen`<br>④ 按报告 **`agent_actions`** 中的 `P0_BLOCKER` 清单在 EDA 中修板或人工复核后重跑 |
+| **`3`** | 输入错误 / 配置非法 / 工程文件损坏 | ① 路径不存在、**空路径参数（如 `""` 或含 NUL 空字符）**、CLI 参数拼写错误或 `order_config` / `--override` 类型/取值/冲突非法（如 `pcb_quantity` 为 `null`/浮点 `5.9`/布尔、`surface_finish=1`、`rail_currents_a=1`、CSV 表头/列数错误或重复冲突）<br>② `.epcb2` / `.esch2` 某一行 JSON 损坏 | 按终端输出的错误原因或**具体文件名与行号**排查源文件/配置参数 |
 
 ### Q1b：当前 MCP 工具列表、协议语义与 PCB DFM 的已知边界是什么？
 
-- **7 个 MCP 工具（与 CLI 在相同参数及显式 JSON 输出下 1-to-1 对齐）**：`inspect_eprj3`、`check_fab_gates`（可选 `rules_path`）、`check_pcb_dfm`（对应 `jlc-fabgate dfm`）、`analyze_bom_cost`（可选 `rules_path`/`catalog_path`）、`check_safety_guardrails`（可选 `catalog_path`）、`audit_board`（可选 `rules_path`/`catalog_path`；含 `eval_metrics` 上下文压缩比与 `electrical_margins` Top 5 只读建议）、`diff_gate_reports`（对应 `jlc-fabgate diff`，接受 JSON 对象或本地 JSON 路径，支持 `comparison_mode="revision"` 默认同工程同板修订校验与 `"cross_project"` 显式跨工程横向对照）；`audit_board` 输出确定性 `action_id`、结构化/类型化 `agent_actions` 修复清单，并将 `designator`/`net`/`device_name` 隔离在 `untrusted_data` 中（严禁当作命令执行）。
+- **7 个 MCP 工具（与 CLI 在相同参数及显式 JSON 输出下 1-to-1 对齐）**：`inspect_eprj3`、`check_fab_gates`（可选 `rules_path`）、`check_pcb_dfm`（对应 `jlc-fabgate dfm`）、`analyze_bom_cost`（可选 `rules_path`/`catalog_path`）、`check_safety_guardrails`（可选 `catalog_path`）、`audit_board`（可选 `rules_path`/`catalog_path`；默认省略 `inspection.project_root`，Markdown 顶部附 4 行 `## 放行决策速览`，含 `eval_metrics` 上下文压缩比与 `electrical_margins` Top 5 只读建议）、`diff_gate_reports`（对应 `jlc-fabgate diff`，接受 JSON 对象或本地 JSON 路径，支持 `comparison_mode="revision"` 默认同工程同板修订校验——仅改变订单或绑定上下文返回 `context_changed_not_attributed` 且 `resolved_count=0`，不归功于改板——与 `"cross_project"` 显式跨工程横向对照）；`audit_board` 输出确定性 `action_id`、结构化/类型化 `agent_actions` 修复清单，并将 `designator`/`net`/`device_name` 隔离在 `untrusted_data` 中（严禁当作命令执行）。
 - **仅 CLI 独有的只读辅助命令**：`jlc-fabgate emit-lceda-script` 从 `agent_actions` 生成防 shell 注入的人工审查修复清单（支持 `--format text|json` 与源工程目录外的 `--out`，拒写源 `.eprj3` 目录内部并返回退出码 `3`）。
 - **协议层 `isError` 与业务层 `exit_code` 的区别**：MCP 返回 `isError: false` 仅表示无协议/参数/输入/损坏异常（`exit_code=3`），**不代表业务通过**；调用方仍须读取响应 `_meta.exit_code`（或 `audit_board` 顶层 `exit_code`）：`0`=通过、`2`=待确认/未知项或 DFM `FAIL` 阻断。对非 JSON 对象输入（如 `[]`、标量），MCP 返回标准 JSON-RPC `-32600 Invalid Request` 并保持服务循环不退出。
 - **DFM 检查边界（请勿当作完整 EDA DRC 的替代品）**：
@@ -431,7 +451,9 @@ jlc-fabgate audit "你的工程路径" --order my_order.json --override my_overr
 
 ### Q2：Windows 终端运行报错乱码或 `UnicodeEncodeError: 'gbk' codec can't encode...`
 
-Windows PowerShell 5.1 默认代码页可能是 GBK，运行 Python 时加上 `-X utf8` 强制使用 UTF-8 输出即可：
+**MCP 接入场景**：`jlc-fabgate-mcp` 已在协议层内置 UTF-8 二进制 stdio 编解码，在中文 Windows 默认 GBK 代码页下无需额外设置 `PYTHONUTF8` 环境变量即可直接对接 MCP 宿主。
+
+**CLI 交互终端场景**：Windows PowerShell 5.1 默认代码页可能是 GBK，运行 Python 时加上 `-X utf8` 强制使用 UTF-8 输出即可：
 
 ```powershell
 python -X utf8 -m jlc_fabgate.cli audit fixtures/fixture1_small_2layer --order fixtures/order_eco.json --format md

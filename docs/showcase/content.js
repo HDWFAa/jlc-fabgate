@@ -8,7 +8,7 @@ const showcase = {
     "DFM-05": ["跨网短路与铜距", "从 16 个铜图元中筛出 6 对异网候选，均未发现短路或间距不足。0.127 mm 是搜索半径，报告未给出全板最小铜距。"]
   },
   revised: {
-    "DFM-01": ["板边间距已留足", "J1 向板内移动 1.00 mm 后，焊盘距板边 1.15 mm，加宽至 34 mil 的电源走线铜边距板边 0.97 mm；全部 8 个焊盘与 10 段走线均满足 ≥ 0.50 mm。"],
+    "DFM-01": ["板边间距已留足", "J1 向板内移动 1.00 mm 后，焊盘距板边 1.15 mm，加宽至 34 mil 的电源走线铜边距板边 0.972 mm；全部 8 个焊盘与 10 段走线均满足 ≥ 0.50 mm。"],
     "DFM-02": ["板框已闭合", "将右侧轮廓线延伸到下边缘。重新检查后，4 条边的端点首尾相接，恰好形成 1 个闭合环。"],
     "DFM-03": ["电源线已加宽", "+5V 和 GND 都加宽到 34 mil。在两种允许温升下，+5V 的估算载流能力都超过了 2 A。切换温升可比较载流余量。"],
     "DFM-04": ["断路已修，仍有悬空脚", "补线后 R2.1 接通了。另一个网络 NET_FLOAT 仍然只有 U1.2 一个焊盘，需要对照原理图确认它是否应当悬空。"],
@@ -34,18 +34,18 @@ const showcase = {
     },
     {
       id: "agent-method", tag: "MCP", file: "eval_harness.py", title: "怎样知道 Agent 修好了板子？",
-      detail: "audit_board 给出带位号和优先级的修复清单。外部工具改板后，再跑一次审查，用 diff_gate_reports 对比两次报告，逐项检查失败项是否消失、费用是否变化、有没有新增问题。"
+      detail: "audit_board 给出带位号和优先级的修复清单。外部工具改板后，再跑一次审查，用 diff_gate_reports 对比两次报告，逐项检查失败项是否消失、费用是否变化、有没有新增问题。默认 revision 模式强校验同工程/同板卡身份与一致评估上下文；仅改变订单或官方报告绑定条件不计作改板改善（返回 context_changed_not_attributed）。"
     },
     {
       id: "official", tag: "XLSX", file: "jlc_dfm_report.py", title: "如何与嘉立创官方下单检查插件互补？",
-      detail: "可选通过 --jlc-dfm-report（或 MCP audit_board 的 jlc_dfm_reports）只读导入官方下单检查 v1.0.5 原生 inlineStr PCB/SMT .xlsx。采用三态绑定防错板：无绑定仅作参考、绝不改变本地退出码，官方全绿绝不覆盖本地告警或待确认项，0.254 mm 外包框线宽口径差并排展示且不自动扣减。"
+      detail: "可选通过 --jlc-dfm-report（或 MCP audit_board 的 jlc_dfm_reports）只读导入官方下单检查 v1.0.5 原生 inlineStr PCB/SMT .xlsx。采用三态绑定防错板与双向绑定清单完整性校验（少交或多交清单登记报告均强制阻断），原生支持 v1.0.5 仅警告导出并拒绝残表与未消费工作簿部件：无绑定仅作参考、绝不改变本地退出码，官方全绿绝不覆盖本地告警或待确认项，0.254 mm 外包框线宽口径差并排展示且不自动扣减。"
     }
   ],
   // 按 ACCEPTANCE.md 的三板配置只读复测。每条记录会生成一行。
   boards: [
     { name: "NE555 呼吸灯", size: "40.64 × 30.48 mm · 2 层", nets: "8/8", parts: "10/10", dfm: "PASS", review: "官方下单检查 18+7 全绿时，FabGate 仍拦截 C1 无合格基础库平替、提示 C2 缺工作电压待复核，并并排保留 0.25 mm 官方外包框线宽口径差。" },
     { name: "prompt-badge-4layer", size: "96.52 × 49.53 mm · 4 层", nets: "74/74", parts: "17/17", dfm: "WARN", review: "精确圆角板框检出 4 条铺铜边距 0.358 mm WARN 与 4 条细电源线 WARN；另有 4 项阻容硬锁与 1 项待复核。" },
-    { name: "RA6E2 · PCB1", size: "53.34 × 22.86 mm · 2 层", nets: "46/46", parts: "17/19", dfm: "WARN", review: "DFM-01 铺铜/走线 0.358 mm WARN、DFM-03 2 条细电源线、DFM-05 180 对紧铜距聚簇为 10 组（最小 0.10159 mm）；C84263/C84266 离线库未知拒补零，另有 5 项护栏复核。" }
+    { name: "RA6E2 · PCB1", size: "53.34 × 22.86 mm · 2 层", nets: "46/46", parts: "17/19", dfm: "WARN", review: "DFM-01 铺铜 0.358 mm / 走线 0.444 mm WARN、DFM-03 2 条细电源线、DFM-05 180 对紧铜距聚簇为 10 组（最小 0.10159 mm）；C84263/C84266 离线库未知拒补零，另有 5 项护栏复核。" }
   ],
   // 命令支持独立安装后零 PYTHONPATH 运行。
   commands: [
@@ -54,16 +54,18 @@ const showcase = {
       code: `git clone https://github.com/HDWFAa/jlc-fabgate.git
 cd jlc-fabgate
 pip install .
-jlc-fabgate dfm fixtures/fixture6_dfm_geometry_traps --order fixtures/order_dfm_trap.json --format json`,
-      note: "安装后任意目录均可零 PYTHONPATH 运行。预期结果为 4 项 FAIL、1 项 PASS，故障样例返回退出码 2（不安装也可用 $env:PYTHONPATH=\"src\" 后运行 python -X utf8 -m jlc_fabgate.cli）。"
+jlc-fabgate dfm fixtures/fixture6_dfm_geometry_traps --order fixtures/order_dfm_trap.json --format json
+$LASTEXITCODE`,
+      note: "推荐 pip install . 独立安装，安装后任意目录均可零 PYTHONPATH 运行。预期结果为 4 项 FAIL、1 项 PASS，$LASTEXITCODE 输出业务退出码 2（不安装也可用 $env:PYTHONPATH=\"src\" 后运行 python -B -X utf8 -m jlc_fabgate.cli）。"
     },
     {
       name: "macOS / Linux",
       code: `git clone https://github.com/HDWFAa/jlc-fabgate.git
 cd jlc-fabgate
 pip install .
-jlc-fabgate dfm fixtures/fixture6_dfm_geometry_traps --order fixtures/order_dfm_trap.json --format json`,
-      note: "安装后任意目录均可零 PYTHONPATH 运行。预期结果为 4 项 FAIL、1 项 PASS，故障样例返回退出码 2（不安装也可用 PYTHONPATH=src python3 -X utf8 -m jlc_fabgate.cli 源码运行）。"
+jlc-fabgate dfm fixtures/fixture6_dfm_geometry_traps --order fixtures/order_dfm_trap.json --format json
+echo $?`,
+      note: "推荐 pip install . 独立安装，安装后任意目录均可零 PYTHONPATH 运行。预期结果为 4 项 FAIL、1 项 PASS，echo $? 输出业务退出码 2（不安装也可用 PYTHONPATH=src python3 -B -X utf8 -m jlc_fabgate.cli 源码运行）。"
     },
     {
       name: "MCP",
@@ -75,7 +77,7 @@ jlc-fabgate dfm fixtures/fixture6_dfm_geometry_traps --order fixtures/order_dfm_
           }
         }
       }, null, 2),
-      note: "先执行 pip install .（或 pip install -e .），无需设置 PYTHONPATH。接入客户端后调用 check_pcb_dfm 并传入相同的工程路径和订单参数（不安装也可用 PYTHONPATH=src 启动 python -X utf8 -m jlc_fabgate.mcp_server）。"
+      note: "先执行 pip install .（或 pip install -e .），无需设置 PYTHONPATH。jlc-fabgate-mcp 已在协议层内置 UTF-8 二进制 stdio 编解码，Windows 默认终端无需额外设置 PYTHONUTF8 环境变量即可直接接入；接入后调用 check_pcb_dfm 并传入相同的工程路径和订单参数（不安装也可用 PYTHONPATH=src 启动 python -B -X utf8 -m jlc_fabgate.mcp_server）。"
     }
   ]
 };

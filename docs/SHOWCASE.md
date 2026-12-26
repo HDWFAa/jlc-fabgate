@@ -2,7 +2,7 @@
 
 直接用浏览器打开 [index.html](index.html)。页面使用原生 HTML、CSS 和 JavaScript，图片与检查结果都在本地。只有访问 GitHub 相关链接以及首次克隆仓库需要联网。
 
-更新脚本、样式或数据后，发布新版时同步递增 `index.html` 头部引用的 `?v=4` 版本号，避免浏览器继续使用旧的缓存。单文件打包会自动去掉这些标记。
+更新脚本、样式或数据后，发布新版时同步递增 `index.html` 头部引用的 `?v=5` 版本号，避免浏览器继续使用旧的缓存。单文件打包会自动去掉这些标记。
 
 ## 常改的内容在哪里
 
@@ -57,9 +57,11 @@ python -B -X utf8 scripts/pack_showcase.py
 - 首屏是独立绘制的分层示意图。交互检查图根据仓库自制样例绘制，为了便于定位而放大了部分图元，具体数值以报告为准。
 - 修正前使用 `fixtures/fixture6_dfm_geometry_traps` 和 `fixtures/order_dfm_trap.json`。修正后使用相同订单，在临时目录独立生成对照样板。J1 内移 1 mm，补齐右侧板框，把 +5V 和 GND 加宽到 34 mil，并接通 R2.1。两次审查均核对只读 SHA-256，原工程不写回。
 - 对照样板的 DFM 仍有一项警告，U1.2 是否应悬空需要核对。几何检查和整板结论分开报告，底层空铜还会让打样券资格待确认。浏览器只展示离线报告，不能上传工程或自动修板。
-- 工程案例按 [ACCEPTANCE.md](../ACCEPTANCE.md) 的三板配置，基于基线 `b8db990` 只读复测口径展示（`T2.2` 未改动 `parser.py` / `dfm.py` / `catalog.py`）。更新时请核对表格、器件复核原因和表下注明的内核版本。刷新脚本不会复测第三方工程。当前全量独立单测为 `240` 项（21 个模块）。
+- 工程案例按 [ACCEPTANCE.md](../ACCEPTANCE.md) 的三板配置，基于基线 `c412ea7` 只读复测口径展示（检查前后只读 SHA-256 零变动，默认省略本机 `inspection.project_root`）。更新时请核对表格、器件复核原因和表下注明的内核版本。刷新脚本不会复测第三方工程。当前全量独立单测为 `266` 项（25 个模块）。
 - 如果修改了样例或规则，请核对两组检查解读、SVG 连线、实测值和退出码，再生成新版本。测试失败、出现跳过项或检查状态不符合预期时，刷新脚本会保留原有快照。
 
-## 以后发布
+## 线上发布与本地导出
 
-当前仅本地预览。以后决定公开时，可以将包含 `index.html` 和 `showcase/` 的 `docs/` 作为 [GitHub Pages 发布目录](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site)。届时该目录中的其他文档也可能公开，请先确认内容。页面所有站内资源均使用相对路径，支持仓库名子路径。
+展示页已通过 GitHub Pages 公开部署在 [https://hdwfaa.github.io/jlc-fabgate/](https://hdwfaa.github.io/jlc-fabgate/)（发布源为仓库 `docs/` 目录下的 `index.html` 与 `showcase/`）。向 `docs/` 新增文档时请注意该目录内容会随 Pages 同步公开；所有站内资源均使用相对路径，支持仓库名子路径。
+
+同时保留上方 `scripts/pack_showcase.py` 单文件离线导出流程（生成 `dist/JLC-FabGate.html`，**不提交至仓库**），用于断网或离线评审演示。
