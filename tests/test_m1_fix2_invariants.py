@@ -574,6 +574,51 @@ class TestM1Fix2Invariants(unittest.TestCase):
             "pcb_file": "pcb/PCB1.epcb2",
         }
         v12_a["inspection"]["project_uuid"] = "pu-1"
+        v12_a["inspection"]["status"] = "ok"
+        v12_a["pcb_dfm"]["unverified_geometry"] = {"unverified_outline_count": 0}
+        v12_a["guardrails"] = {
+            "summary": {
+                "evaluated_rc_count": 0,
+                "blocked_count": 0,
+                "needs_review_count": 0,
+                "safe_candidate_count": 0,
+            },
+            "items": [],
+        }
+        v12_a["bom_cost"]["status"] = "ok"
+        v12_a["bom_cost"]["unknown_reasons"] = []
+        v12_a["bom_cost"]["parts"] = []
+        v12_a["bom_cost"]["summary"].update(
+            {
+                "smd_unique_parts": 0,
+                "smd_basic_parts": 0,
+                "smd_extended_parts": 0,
+                "smd_unknown_parts": 0,
+                "full_reel_coupon_k": 0,
+                "eco_eligible": True,
+                "eco_gate_status": "eligible",
+            }
+        )
+        v12_a["fab_gates"] = {
+            "fab_manufacturability": {
+                "manufacturable": "eligible",
+                "recommended_smt_tier": "economic",
+                "notes": [],
+            },
+            "free_pcb_coupon_2026": {
+                "status": "eligible",
+                "blocker_count": 0,
+                "review_count": 0,
+                "findings": [],
+            },
+            "economic_smt_2026": {
+                "status": "eligible",
+                "blocker_count": 0,
+                "review_count": 0,
+                "findings": [],
+            },
+            "gate_decision": copy.deepcopy(_OK_GATE_DECISION),
+        }
         v12_a["gate_decision"] = copy.deepcopy(_OK_GATE_DECISION)
         d_11_12 = diff_gate_reports(v11_b, v12_a)
         self.assertTrue(d_11_12["comparable"])

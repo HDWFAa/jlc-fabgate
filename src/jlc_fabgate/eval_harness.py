@@ -28,6 +28,7 @@ from .guardrails import (
     _extract_declared_rail_voltage,
     _net_looks_like_power_rail,
 )
+from .jlc_dfm_report import compute_jlc_dfm_reports_sha256
 from .policy import GateDecision, decide_audit, decide_fab_gates
 from .validation import (
     DATA_TRUST_NOTICE,
@@ -85,6 +86,33 @@ _OPTIONAL_EVALUATION_CONTEXT_FIELDS: tuple[str, ...] = ("jlc_dfm_reports_sha256"
 _JLC_DFM_BINDING_STATUSES: frozenset[str] = frozenset(
     {"not_provided", "unbound_reference_only", "verified_bound", "binding_mismatch"}
 )
+_JLC_DFM_EXPECTED_ITEM_COUNTS: dict[str, int] = {"pcb": 18, "smt": 7}
+_JLC_DFM_REPORT_TYPES: frozenset[str] = frozenset({"pcb", "smt"})
+_JLC_DFM_RESULT_STATUSES: frozenset[str] = frozenset({"pass", "fail"})
+_JLC_DFM_ITEM_STATUSES: frozenset[str] = frozenset({"ok", "warning", "error"})
+_JLC_DFM_DIM_STATUSES: frozenset[str] = frozenset(
+    {"exact_or_close", "likely_outline_stroke_bbox_delta", "significant_mismatch", "missing_data"}
+)
+_JLC_DFM_MATCH_STATUSES: frozenset[str] = frozenset({"match", "mismatch", "missing_data"})
+_JLC_DFM_MS_STATUSES: frozenset[str] = frozenset({"match", "mismatch", "missing_data", "skipped_local_none"})
+_JLC_DFM_POS_INT_STR_RE = re.compile(r"^[1-9][0-9]*$")
+_GUARDRAIL_ITEM_STATES: frozenset[str] = frozenset({"CANDIDATE", "NEEDS_REVIEW", "BLOCKED", "ALREADY_BASIC"})
+_BOM_COST_STATUSES: frozenset[str] = frozenset({"ok", "unknown"})
+_DFM_STATUSES: frozenset[str] = frozenset({"PASS", "WARN", "FAIL"})
+_FAB_GATE_STATUSES: frozenset[str] = frozenset({"eligible", "needs_review", "ineligible"})
+_FAB_FINDING_SEVERITIES: frozenset[str] = frozenset({"error", "warning", "info"})
+_REASON_BUCKET_SEVERITIES: tuple[tuple[str, str], ...] = (
+    ("blocking_reasons", "blocker"),
+    ("review_reasons", "review"),
+    ("advisory_reasons", "advisory"),
+)
+_REVISION_ATTRIBUTION_LABELS: dict[str, str] = {
+    "context_only_change": "源工程只读 SHA-256 未变更，属于纯评估上下文/证据变化",
+    "core_context_changed": "核心 5 项评估上下文已变更，无法单独归因",
+    "evidence_revoked_or_downgraded": "官方报告绑定证据被撤销、降级或遗漏原有报告类型",
+    "context_changed_without_project_sha": "缺失有效源工程只读 SHA-256，无法确认内容变更",
+    "unverified_context_same_project": "评估上下文无法核验且源工程只读 SHA-256 未变更",
+}
 _SCHEMA_VERSION_RE = re.compile(r"^(\d+)(?:\.\d+)*$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 DFM_RULE_IDS: tuple[str, ...] = ("DFM-01", "DFM-02", "DFM-03", "DFM-04", "DFM-05")
@@ -371,10 +399,19 @@ def _is_opt_nonneg_strict_int(val: Any) -> bool:
     return val is None or (_is_strict_int(val) and val >= 0)
 
 
+def _reason_key_set(items: list[dict[str, Any]]) -> set[tuple[str, str, str]]:
+    return {(it["code"].strip(), it["pillar"].strip(), it["severity"]) for it in items}
+
+
+def _expected_reason_key_set(reasons: tuple[Any, ...]) -> set[tuple[str, str, str]]:
+    return {(r.code.strip(), r.pillar.strip(), r.severity) for r in reasons}
+
+
 def _validate_gate_decision_dict(
     gd: Any,
     *,
     expected: GateDecision | None = None,
+    require_all_buckets: bool = False,
 ) -> bool:
     """Validate serialized ``GateDecision`` shape and optional parity with ``policy.py`` output."""
     if not isinstance(gd, dict):
@@ -389,10 +426,32 @@ def _validate_gate_decision_dict(
     if gd_status_s not in _EXIT_CODE_ALLOWED_STATUSES[gd_exit]:
         return False
 
-    for rk in ("blocking_reasons", "review_reasons", "advisory_reasons"):
-        rval = gd.get(rk)
-        if rval is not None:
-            if not isinstance(rval, list) or not all(isinstance(item, dict) for item in rval):
+    must_have_buckets = require_all_buckets or (expected is not None)
+    for rk, expected_sev in _REASON_BUCKET_SEVERITIES:
+        if must_have_buckets:
+            if rk not in gd or not isinstance(gd[rk], list):
+                return False
+            rval = gd[rk]
+        else:
+            rval = gd.get(rk)
+            if rval is None:
+                continue
+            if not isinstance(rval, list):
+                return False
+        for item in rval:
+            if not isinstance(item, dict):
+                return False
+            code = item.get("code")
+            pillar = item.get("pillar")
+            sev = item.get("severity")
+            msg = item.get("message")
+            if not isinstance(code, str) or not code.strip():
+                return False
+            if not isinstance(pillar, str) or not pillar.strip():
+                return False
+            if not isinstance(sev, str) or sev != expected_sev:
+                return False
+            if not isinstance(msg, str):
                 return False
 
     if gd_exit == 0 or gd_status_s == "ok":
@@ -404,16 +463,571 @@ def _validate_gate_decision_dict(
     if expected is not None:
         if gd_exit != expected.exit_code or gd_status_s != expected.status:
             return False
-        if expected.blocking_reasons:
-            br = gd.get("blocking_reasons")
-            if not isinstance(br, list) or len(br) == 0:
-                return False
-        if expected.review_reasons:
-            rr = gd.get("review_reasons")
-            if not isinstance(rr, list) or len(rr) == 0:
-                return False
+        if _reason_key_set(gd["blocking_reasons"]) != _expected_reason_key_set(expected.blocking_reasons):
+            return False
+        if _reason_key_set(gd["review_reasons"]) != _expected_reason_key_set(expected.review_reasons):
+            return False
+        if _reason_key_set(gd["advisory_reasons"]) != _expected_reason_key_set(expected.advisory_reasons):
+            return False
 
     return True
+
+
+def _validate_jlc_dfm_reports_section(
+    report: dict[str, Any],
+    *,
+    is_v12_plus: bool,
+) -> bool:
+    """Strictly verify `jlc_dfm_reports` details, summaries, cross-checks, and context SHA-256."""
+    jlc = report.get("jlc_dfm_reports")
+    eval_ctx = report.get("evaluation_context")
+
+    if jlc is None:
+        if isinstance(eval_ctx, dict) and eval_ctx.get("jlc_dfm_reports_sha256") is not None:
+            return False
+        return True
+
+    if not isinstance(jlc, dict):
+        return False
+
+    provided = jlc.get("provided")
+    if type(provided) is not bool:
+        return False
+
+    binding_status = jlc.get("binding_status")
+    if not isinstance(binding_status, str) or binding_status not in _JLC_DFM_BINDING_STATUSES:
+        return False
+
+    sec_status = jlc.get("status")
+    affects_exit = jlc.get("affects_exit_code")
+    can_override = jlc.get("can_override_local")
+    if type(affects_exit) is not bool or type(can_override) is not bool or can_override is not False:
+        return False
+
+    if provided is False:
+        if binding_status != "not_provided" or sec_status != "not_provided" or affects_exit is not False:
+            return False
+        for lk in ("reports", "cross_checks", "binding_mismatches"):
+            if lk in jlc:
+                lv = jlc[lk]
+                if not isinstance(lv, list) or len(lv) != 0:
+                    return False
+        if "summary" in jlc:
+            jsum = jlc["summary"]
+            if not isinstance(jsum, dict):
+                return False
+            for ik in (
+                "report_count",
+                "total_error_count",
+                "total_warning_count",
+                "total_violation_count",
+                "cross_check_mismatch_count",
+            ):
+                if ik not in jsum or not _is_strict_int(jsum[ik]) or jsum[ik] != 0:
+                    return False
+            for bk in ("pcb_included", "smt_included", "boundary_threshold_attention"):
+                if bk not in jsum or type(jsum[bk]) is not bool or jsum[bk] is not False:
+                    return False
+        if isinstance(eval_ctx, dict) and "jlc_dfm_reports_sha256" in eval_ctx:
+            if eval_ctx["jlc_dfm_reports_sha256"] is not None:
+                return False
+        return True
+
+    # provided is True
+    if binding_status == "not_provided":
+        return False
+    expected_affects = binding_status != "unbound_reference_only"
+    if affects_exit is not expected_affects:
+        return False
+
+    reports = jlc.get("reports")
+    if not isinstance(reports, list) or not (1 <= len(reports) <= 2):
+        return False
+
+    seen_types: set[str] = set()
+    seen_shas: set[str] = set()
+    rep_keys: set[tuple[str, str]] = set()
+    total_errors = 0
+    total_warnings = 0
+    total_violations = 0
+    sha_entries: list[dict[str, str]] = []
+
+    for rep in reports:
+        if not isinstance(rep, dict):
+            return False
+        rtype = rep.get("report_type")
+        if not isinstance(rtype, str) or rtype not in _JLC_DFM_REPORT_TYPES or rtype in seen_types:
+            return False
+        seen_types.add(rtype)
+
+        fsha = rep.get("file_sha256")
+        if not isinstance(fsha, str) or not _SHA256_HEX_RE.fullmatch(fsha):
+            return False
+        fsha_norm = fsha.lower()
+        if fsha_norm in seen_shas:
+            return False
+        seen_shas.add(fsha_norm)
+        rep_keys.add((rtype, fsha_norm))
+        sha_entries.append({"report_type": rtype, "file_sha256": fsha_norm})
+
+        res_status = rep.get("result_status")
+        if not isinstance(res_status, str) or res_status not in _JLC_DFM_RESULT_STATUSES:
+            return False
+        err_cnt = rep.get("error_count")
+        warn_cnt = rep.get("warning_count")
+        if not _is_strict_int(err_cnt) or err_cnt < 0 or not _is_strict_int(warn_cnt) or warn_cnt < 0:
+            return False
+
+        items = rep.get("items")
+        if not isinstance(items, list) or len(items) != _JLC_DFM_EXPECTED_ITEM_COUNTS[rtype]:
+            return False
+        actual_item_err = 0
+        actual_item_warn = 0
+        seen_item_indices: set[int] = set()
+        for it in items:
+            if not isinstance(it, dict):
+                return False
+            ist = it.get("status")
+            if not isinstance(ist, str) or ist not in _JLC_DFM_ITEM_STATUSES:
+                return False
+            if "index" in it:
+                raw_idx = it["index"]
+                if _is_strict_int(raw_idx) and raw_idx > 0:
+                    idx_val = raw_idx
+                elif isinstance(raw_idx, str) and _JLC_DFM_POS_INT_STR_RE.fullmatch(raw_idx.strip()):
+                    idx_val = int(raw_idx.strip())
+                else:
+                    return False
+                if idx_val in seen_item_indices:
+                    return False
+                seen_item_indices.add(idx_val)
+            if ist == "error":
+                actual_item_err += 1
+            elif ist == "warning":
+                actual_item_warn += 1
+
+        if err_cnt != actual_item_err or warn_cnt != actual_item_warn:
+            return False
+        for opt_key, expected_val in (
+            ("item_count", len(items)),
+            ("item_error_count", actual_item_err),
+            ("item_warning_count", actual_item_warn),
+        ):
+            if opt_key in rep and (not _is_strict_int(rep[opt_key]) or rep[opt_key] != expected_val):
+                return False
+
+        viols = rep.get("violations")
+        if not isinstance(viols, list) or not all(isinstance(v, dict) for v in viols):
+            return False
+        if err_cnt == 0 and warn_cnt == 0:
+            if res_status != "pass" or len(viols) != 0:
+                return False
+        else:
+            if res_status != "fail":
+                return False
+
+        total_errors += err_cnt
+        total_warnings += warn_cnt
+        total_violations += len(viols)
+
+    cross_checks = jlc.get("cross_checks")
+    if not isinstance(cross_checks, list) or len(cross_checks) != len(reports):
+        return False
+
+    cc_keys: set[tuple[str, str]] = set()
+    total_cc_mismatches = 0
+    any_boundary_attention = False
+    required_cc_mismatch_codes: set[str] = set()
+    any_missing_required_cc = False
+
+    for cc in cross_checks:
+        if not isinstance(cc, dict):
+            return False
+        cc_rtype = cc.get("report_type")
+        cc_sha = cc.get("file_sha256")
+        if not isinstance(cc_rtype, str) or cc_rtype not in _JLC_DFM_REPORT_TYPES:
+            return False
+        if not isinstance(cc_sha, str) or not _SHA256_HEX_RE.fullmatch(cc_sha):
+            return False
+        cc_pair = (cc_rtype, cc_sha.lower())
+        if cc_pair in cc_keys:
+            return False
+        cc_keys.add(cc_pair)
+
+        dim = cc.get("dimensions")
+        ly = cc.get("layers")
+        th = cc.get("thickness")
+        if not isinstance(dim, dict) or not isinstance(ly, dict) or not isinstance(th, dict):
+            return False
+        dim_st = dim.get("status")
+        dim_bta = dim.get("boundary_threshold_attention")
+        ly_st = ly.get("status")
+        th_st = th.get("status")
+        if not isinstance(dim_st, str) or dim_st not in _JLC_DFM_DIM_STATUSES:
+            return False
+        if type(dim_bta) is not bool:
+            return False
+        if not isinstance(ly_st, str) or ly_st not in _JLC_DFM_MATCH_STATUSES:
+            return False
+        if not isinstance(th_st, str) or th_st not in _JLC_DFM_MATCH_STATUSES:
+            return False
+
+        expected_mc: set[str] = set()
+        if dim_st == "significant_mismatch":
+            expected_mc.add("dimension_significant_mismatch")
+        if ly_st == "mismatch":
+            expected_mc.add("layer_count_mismatch")
+        if th_st == "mismatch":
+            expected_mc.add("thickness_mismatch")
+        if dim_st == "missing_data" or ly_st == "missing_data" or th_st == "missing_data":
+            any_missing_required_cc = True
+
+        if cc_rtype == "smt":
+            ms = cc.get("mounting_sides")
+            if not isinstance(ms, dict):
+                return False
+            ms_st = ms.get("status")
+            if not isinstance(ms_st, str) or ms_st not in _JLC_DFM_MS_STATUSES:
+                return False
+            if ms_st == "mismatch":
+                expected_mc.add("mounting_sides_mismatch")
+            if ms_st == "missing_data":
+                any_missing_required_cc = True
+
+        raw_mc = cc.get("mismatch_codes")
+        if not isinstance(raw_mc, list) or not all(isinstance(mc, str) for mc in raw_mc):
+            return False
+        if len(set(raw_mc)) != len(raw_mc) or set(raw_mc) != expected_mc:
+            return False
+
+        total_cc_mismatches += len(raw_mc)
+        any_boundary_attention = any_boundary_attention or dim_bta
+        for mc in expected_mc:
+            required_cc_mismatch_codes.add(f"CROSS_CHECK_{mc.upper()}")
+
+    if cc_keys != rep_keys:
+        return False
+
+    bm_list = jlc.get("binding_mismatches")
+    if not isinstance(bm_list, list):
+        return False
+    bm_codes: set[str] = set()
+    for bm in bm_list:
+        if not isinstance(bm, dict):
+            return False
+        bcode = bm.get("code")
+        bmsg = bm.get("message")
+        if not isinstance(bcode, str) or not bcode.strip() or not isinstance(bmsg, str):
+            return False
+        bm_codes.add(bcode)
+
+    if binding_status == "unbound_reference_only":
+        if len(bm_list) != 0:
+            return False
+    elif binding_status == "verified_bound":
+        if len(bm_list) != 0 or total_cc_mismatches != 0 or any_missing_required_cc:
+            return False
+    elif binding_status == "binding_mismatch":
+        if len(bm_list) < 1 or not (required_cc_mismatch_codes <= bm_codes):
+            return False
+
+    jsum = jlc.get("summary")
+    if not isinstance(jsum, dict):
+        return False
+    expected_int_sum = {
+        "report_count": len(reports),
+        "total_error_count": total_errors,
+        "total_warning_count": total_warnings,
+        "total_violation_count": total_violations,
+        "cross_check_mismatch_count": total_cc_mismatches,
+    }
+    for ik, exp_v in expected_int_sum.items():
+        if ik not in jsum or not _is_strict_int(jsum[ik]) or jsum[ik] != exp_v:
+            return False
+    expected_bool_sum = {
+        "pcb_included": "pcb" in seen_types,
+        "smt_included": "smt" in seen_types,
+        "boundary_threshold_attention": any_boundary_attention,
+    }
+    for bk, exp_b in expected_bool_sum.items():
+        if bk not in jsum or type(jsum[bk]) is not bool or jsum[bk] is not exp_b:
+            return False
+
+    if binding_status == "unbound_reference_only":
+        expected_sec_status = "reference_only"
+    elif binding_status == "binding_mismatch":
+        expected_sec_status = "binding_mismatch"
+    elif total_errors > 0:
+        expected_sec_status = "error"
+    elif total_warnings > 0:
+        expected_sec_status = "warning"
+    else:
+        expected_sec_status = "pass"
+    if sec_status != expected_sec_status:
+        return False
+
+    expected_jlc_sha = compute_jlc_dfm_reports_sha256(binding_status, sha_entries)
+    if isinstance(eval_ctx, dict) or is_v12_plus:
+        if not isinstance(eval_ctx, dict) or "jlc_dfm_reports_sha256" not in eval_ctx:
+            return False
+        ctx_jlc_sha = eval_ctx["jlc_dfm_reports_sha256"]
+        if not isinstance(ctx_jlc_sha, str) or not _SHA256_HEX_RE.fullmatch(ctx_jlc_sha):
+            return False
+        if ctx_jlc_sha.lower() != expected_jlc_sha:
+            return False
+
+    return True
+
+
+def _validate_guardrails_internals(guardrails: dict[str, Any], *, strict_required: bool) -> bool:
+    if strict_required:
+        gsum = guardrails.get("summary")
+        items = guardrails.get("items")
+        if not isinstance(gsum, dict) or not isinstance(items, list):
+            return False
+    else:
+        if "items" not in guardrails or guardrails["items"] is None:
+            return True
+        items = guardrails["items"]
+        if not isinstance(items, list):
+            return False
+        gsum = guardrails.get("summary")
+        if gsum is not None and not isinstance(gsum, dict):
+            return False
+
+    needs_review_cnt = 0
+    blocked_cnt = 0
+    for it in items:
+        if not isinstance(it, dict):
+            return False
+        st = it.get("state")
+        if not isinstance(st, str) or st not in _GUARDRAIL_ITEM_STATES:
+            return False
+        if st == "NEEDS_REVIEW":
+            needs_review_cnt += 1
+        elif st == "BLOCKED":
+            blocked_cnt += 1
+
+    if isinstance(gsum, dict):
+        if strict_required or "needs_review_count" in gsum:
+            nrc = gsum.get("needs_review_count")
+            if not _is_strict_int(nrc) or nrc < 0 or nrc != needs_review_cnt:
+                return False
+        if "blocked_count" in gsum:
+            bc = gsum["blocked_count"]
+            if not _is_strict_int(bc) or bc < 0 or bc != blocked_cnt:
+                return False
+        if "evaluated_rc_count" in gsum:
+            erc = gsum["evaluated_rc_count"]
+            if not _is_strict_int(erc) or erc < 0 or erc != len(items):
+                return False
+    return True
+
+
+def _validate_bom_cost_internals(bom_cost: dict[str, Any]) -> bool:
+    status = bom_cost.get("status")
+    if not isinstance(status, str) or status not in _BOM_COST_STATUSES:
+        return False
+    unk_reasons = bom_cost.get("unknown_reasons")
+    if not isinstance(unk_reasons, list) or not all(isinstance(r, str) and bool(r.strip()) for r in unk_reasons):
+        return False
+    if (status == "unknown") != (len(unk_reasons) > 0):
+        return False
+
+    bsum = bom_cost.get("summary")
+    if not isinstance(bsum, dict):
+        return False
+    if "smd_unknown_parts" in bsum:
+        sup = bsum["smd_unknown_parts"]
+        if not _is_strict_int(sup) or sup < 0:
+            return False
+        if sup > 0 and status != "unknown":
+            return False
+    if bsum.get("eco_gate_status") == "needs_review" or ("eco_eligible" in bsum and bsum["eco_eligible"] is None):
+        if status != "unknown":
+            return False
+    if (
+        "full_reel_coupon_k" in bsum
+        and bsum["full_reel_coupon_k"] is None
+        and _is_strict_int(bsum.get("smd_extended_parts"))
+        and bsum["smd_extended_parts"] > 0
+    ):
+        if status != "unknown":
+            return False
+
+    if "parts" in bom_cost:
+        parts = bom_cost["parts"]
+        if not isinstance(parts, list) or not all(isinstance(p, dict) for p in parts):
+            return False
+        if "smd_unknown_parts" in bsum:
+            actual_unk = sum(1 for p in parts if p.get("library") == "unknown")
+            if bsum["smd_unknown_parts"] != actual_unk:
+                return False
+        if "smd_extended_parts" in bsum:
+            sep = bsum["smd_extended_parts"]
+            if not _is_strict_int(sep) or sep < 0:
+                return False
+            actual_ext = sum(1 for p in parts if p.get("library") == "extended")
+            if sep != actual_ext:
+                return False
+    return True
+
+
+def _validate_pcb_dfm_internals(pcb_dfm: dict[str, Any]) -> bool:
+    status = pcb_dfm.get("status")
+    if not isinstance(status, str) or status not in _DFM_STATUSES:
+        return False
+    checks = pcb_dfm.get("checks")
+    if not isinstance(checks, list) or len(checks) == 0:
+        return False
+
+    seen_rule_ids: set[str] = set()
+    pass_cnt = 0
+    warn_cnt = 0
+    fail_cnt = 0
+    for chk in checks:
+        if not isinstance(chk, dict):
+            return False
+        rid = chk.get("rule_id")
+        cst = chk.get("status")
+        if not isinstance(rid, str) or not rid.strip() or rid in seen_rule_ids:
+            return False
+        if not isinstance(cst, str) or cst not in _DFM_STATUSES:
+            return False
+        seen_rule_ids.add(rid)
+        if cst == "PASS":
+            pass_cnt += 1
+        elif cst == "WARN":
+            warn_cnt += 1
+        else:
+            fail_cnt += 1
+
+    if not set(DFM_RULE_IDS).issubset(seen_rule_ids):
+        return False
+
+    dsum = pcb_dfm.get("summary")
+    if not isinstance(dsum, dict):
+        return False
+    for key, expected_val in (("pass_count", pass_cnt), ("warn_count", warn_cnt), ("fail_count", fail_cnt)):
+        val = dsum.get(key)
+        if not _is_strict_int(val) or val < 0 or val != expected_val:
+            return False
+
+    expected_status = "FAIL" if fail_cnt > 0 else ("WARN" if warn_cnt > 0 else "PASS")
+    if status != expected_status:
+        return False
+
+    ug = pcb_dfm.get("unverified_geometry")
+    if not isinstance(ug, dict):
+        return False
+    uoc = ug.get("unverified_outline_count")
+    if not _is_strict_int(uoc) or uoc < 0:
+        return False
+    return True
+
+
+def _validate_fab_gates_internals(fab_gates: dict[str, Any]) -> bool:
+    manuf = fab_gates.get("fab_manufacturability")
+    if not isinstance(manuf, dict):
+        return False
+    manuf_st = manuf.get("manufacturable")
+    if not isinstance(manuf_st, str) or manuf_st not in _FAB_GATE_STATUSES:
+        return False
+
+    for sec_key in ("free_pcb_coupon_2026", "economic_smt_2026"):
+        sec = fab_gates.get(sec_key)
+        if not isinstance(sec, dict):
+            return False
+        sec_st = sec.get("status")
+        if not isinstance(sec_st, str) or sec_st not in _FAB_GATE_STATUSES:
+            return False
+        findings = sec.get("findings")
+        if not isinstance(findings, list):
+            return False
+        actual_blk = 0
+        actual_rev = 0
+        for f in findings:
+            if not isinstance(f, dict):
+                return False
+            fcode = f.get("code")
+            fsev = f.get("severity")
+            if not isinstance(fcode, str) or not fcode.strip():
+                return False
+            if not isinstance(fsev, str) or fsev not in _FAB_FINDING_SEVERITIES:
+                return False
+            if fsev == "error":
+                actual_blk += 1
+            elif fsev == "warning":
+                actual_rev += 1
+        bc = sec.get("blocker_count")
+        rc = sec.get("review_count")
+        if not _is_strict_int(bc) or bc < 0 or bc != actual_blk:
+            return False
+        if not _is_strict_int(rc) or rc < 0 or rc != actual_rev:
+            return False
+        expected_sec_st = "ineligible" if actual_blk > 0 else ("needs_review" if actual_rev > 0 else "eligible")
+        if sec_st != expected_sec_st:
+            return False
+    return True
+
+
+def _extract_valid_readonly_sha256(report: dict[str, Any]) -> str | None:
+    raw = report.get("readonly_sha256")
+    if isinstance(raw, str) and _SHA256_HEX_RE.fullmatch(raw):
+        return raw.lower()
+    return None
+
+
+def _extract_jlc_evidence_signature(report: dict[str, Any]) -> tuple[str, set[str]]:
+    raw = report.get("jlc_dfm_reports")
+    if not isinstance(raw, dict) or raw.get("provided") is not True:
+        return "not_provided", set()
+    bs = str(raw.get("binding_status") or "not_provided")
+    types: set[str] = set()
+    for rep in raw.get("reports") or []:
+        if isinstance(rep, dict):
+            rt = rep.get("report_type")
+            if isinstance(rt, str) and rt in _JLC_DFM_REPORT_TYPES:
+                types.add(rt)
+    return bs, types
+
+
+def _evaluate_revision_attribution(
+    *,
+    before: dict[str, Any],
+    after: dict[str, Any],
+    context_consistent: bool | None,
+    context_changes: list[dict[str, Any]],
+) -> tuple[bool | None, bool, str]:
+    """Determine whether a same-board revision diff can be attributed to real project edits."""
+    b_ro = _extract_valid_readonly_sha256(before)
+    a_ro = _extract_valid_readonly_sha256(after)
+    project_content_unchanged: bool | None = (b_ro == a_ro) if (b_ro is not None and a_ro is not None) else None
+
+    if context_consistent is True:
+        return project_content_unchanged, True, "same_context"
+
+    if context_consistent is None:
+        if project_content_unchanged is True:
+            return project_content_unchanged, False, "unverified_context_same_project"
+        return project_content_unchanged, True, "legacy_or_unverified_context"
+
+    if project_content_unchanged is True:
+        return project_content_unchanged, False, "context_only_change"
+
+    if project_content_unchanged is None:
+        return project_content_unchanged, False, "context_changed_without_project_sha"
+
+    changed_fields = [c["field"] for c in context_changes]
+    core_changed = [f for f in changed_fields if f in EVALUATION_CONTEXT_FIELDS]
+    if core_changed:
+        return project_content_unchanged, False, "core_context_changed"
+
+    _b_bs, b_types = _extract_jlc_evidence_signature(before)
+    a_bs, a_types = _extract_jlc_evidence_signature(after)
+    if a_bs == "verified_bound" and b_types <= a_types:
+        return project_content_unchanged, True, "reexported_bound_evidence"
+    return project_content_unchanged, False, "evidence_revoked_or_downgraded"
 
 
 def _has_corrupt_policy_inputs(
@@ -580,7 +1194,7 @@ def _check_report_integrity(
         _add("missing_or_invalid_gate_decision")
     elif has_gd_key and gd is not None:
         if (
-            not _validate_gate_decision_dict(gd)
+            not _validate_gate_decision_dict(gd, require_all_buckets=is_v12_plus)
             or gd["exit_code"] != exit_code
             or gd["status"].strip() != status
         ):
@@ -596,6 +1210,41 @@ def _check_report_integrity(
     jlc_dfm_reports = report.get("jlc_dfm_reports")
 
     if is_normal_single_board:
+        if is_v12_plus:
+            if not all(isinstance(p, dict) for p in (fab_gates, pcb_dfm, guardrails, bom_cost)):
+                _add("report_internal_inconsistency")
+            if (
+                report.get("readonly_sha256_verified") is True
+                and "readonly_sha256_before" in report
+                and "readonly_sha256" in report
+            ):
+                ro_b = report.get("readonly_sha256_before")
+                ro_a = report.get("readonly_sha256")
+                if (
+                    not isinstance(ro_b, str)
+                    or not isinstance(ro_a, str)
+                    or not _SHA256_HEX_RE.fullmatch(ro_b)
+                    or not _SHA256_HEX_RE.fullmatch(ro_a)
+                    or ro_b.lower() != ro_a.lower()
+                ):
+                    _add("report_internal_inconsistency")
+
+        if not _validate_jlc_dfm_reports_section(report, is_v12_plus=is_v12_plus):
+            _add("report_internal_inconsistency")
+
+        if isinstance(guardrails, dict) and not _validate_guardrails_internals(
+            guardrails, strict_required=is_v12_plus
+        ):
+            _add("report_internal_inconsistency")
+
+        if is_v12_plus:
+            if isinstance(bom_cost, dict) and not _validate_bom_cost_internals(bom_cost):
+                _add("report_internal_inconsistency")
+            if isinstance(pcb_dfm, dict) and not _validate_pcb_dfm_internals(pcb_dfm):
+                _add("report_internal_inconsistency")
+            if isinstance(fab_gates, dict) and not _validate_fab_gates_internals(fab_gates):
+                _add("report_internal_inconsistency")
+
         insp_dict = insp if isinstance(insp, dict) else None
         if _has_corrupt_policy_inputs(
             insp=insp_dict,
@@ -606,7 +1255,7 @@ def _check_report_integrity(
             jlc_dfm_reports=jlc_dfm_reports,
         ):
             _add("report_internal_inconsistency")
-        else:
+        elif "report_internal_inconsistency" not in reasons:
             expected_dec = decide_audit(
                 insp_dict,
                 fab_gates if isinstance(fab_gates, dict) else None,
@@ -632,7 +1281,9 @@ def _check_report_integrity(
                     if (expected_dec.exit_code != 0 or (is_v12_plus and has_all_four_pillars))
                     else None
                 )
-                if expected_gd is not None and not _validate_gate_decision_dict(gd, expected=expected_gd):
+                if expected_gd is not None and not _validate_gate_decision_dict(
+                    gd, expected=expected_gd, require_all_buckets=is_v12_plus
+                ):
                     _add("report_internal_inconsistency")
             if isinstance(fab_gates, dict):
                 expected_fg_dec = decide_fab_gates(insp_dict, fab_gates)
@@ -640,7 +1291,9 @@ def _check_report_integrity(
                 if is_v12_plus and not isinstance(fg_gd, dict):
                     _add("report_internal_inconsistency")
                 elif "gate_decision" in fab_gates and fg_gd is not None:
-                    if not _validate_gate_decision_dict(fg_gd, expected=expected_fg_dec):
+                    if not _validate_gate_decision_dict(
+                        fg_gd, expected=expected_fg_dec, require_all_buckets=is_v12_plus
+                    ):
                         _add("report_internal_inconsistency")
 
     if is_pass:
@@ -1406,7 +2059,13 @@ def diff_gate_reports(
         if non_p0_esc:
             quality_regressions.append(f"{len(non_p0_esc)} 项留存动作优先级升高")
 
-    # Verdict logic
+    # Verdict & revision attribution logic
+    project_content_unchanged, revision_attributable, revision_attribution_reason = _evaluate_revision_attribution(
+        before=before,
+        after=after,
+        context_consistent=context_consistent,
+        context_changes=context_changes,
+    )
     p0_before = int(by_priority["P0_BLOCKER"]["before"] or 0)
     p0_after = int(by_priority["P0_BLOCKER"]["after"] or 0)
     dfm_fail_increased = comparable and not is_cross_project and b_fail is not None and a_fail is not None and a_fail > b_fail
@@ -1414,6 +2073,13 @@ def diff_gate_reports(
     xshort_increased = comparable and not is_cross_project and b_xshort is not None and a_xshort is not None and a_xshort > b_xshort
     xfail_increased = comparable and not is_cross_project and b_xfail is not None and a_xfail is not None and a_xfail > b_xfail
     exit_regressed = after_exit > before_exit
+    would_improve_to_pass = before_exit != 0 and after_exit == 0 and not new_p0_ids and not escalated_to_p0_ids
+    would_improve_still_blocked = after_exit != 0 and (
+        p0_after < p0_before
+        or dfm_fail_decreased
+        or (len(resolved_ids) > len(new_ids) and len(resolved_ids) > 0)
+    )
+    append_context_warning = True
 
     if is_not_comparable:
         verdict = "not_comparable"
@@ -1455,6 +2121,8 @@ def diff_gate_reports(
         or xfail_increased
     ):
         verdict = "regressed"
+        if comparable and not revision_attributable:
+            resolved_ids = []
         reasons: list[str] = []
         if after_entered_fatal:
             reasons.append(f"修板后审计进入异常/只读失败态（exit_code {before_exit}→{after_exit}，status {before_status}→{after_status}），禁止将缺失动作视为已消除")
@@ -1479,7 +2147,27 @@ def diff_gate_reports(
             verdict_reason = f"两份报告均含审计异常或只读失败态（exit_code {before_exit}→{after_exit}，status {before_status}→{after_status}），不可比较阻断修复进度"
         else:
             verdict_reason = f"基准报告含审计异常或只读失败态（exit_code {before_exit}→{after_exit}，status {before_status}→{after_status}），基准结果不完整，不可比较阻断修复进度"
-    elif before_exit != 0 and after_exit == 0 and not new_p0_ids and not escalated_to_p0_ids:
+    elif not revision_attributable and context_consistent is False:
+        verdict = "context_changed_not_attributed"
+        resolved_ids = []
+        append_context_warning = False
+        changed_names = ", ".join(c["field"] for c in context_changes)
+        attr_detail = _REVISION_ATTRIBUTION_LABELS.get(revision_attribution_reason, "评估上下文变化")
+        verdict_reason = (
+            f"评估上下文已变更（{changed_names}）：{attr_detail}，"
+            f"不可归因为改板修复（exit_code {before_exit}→{after_exit}，"
+            f"status {before_status}→{after_status}；resolved_count=0）"
+        )
+    elif not revision_attributable and (would_improve_to_pass or would_improve_still_blocked):
+        verdict = "context_changed_not_attributed"
+        resolved_ids = []
+        append_context_warning = False
+        verdict_reason = (
+            f"评估上下文无法核验且源工程只读 SHA-256 未变更，"
+            f"不可归因为改板修复（exit_code {before_exit}→{after_exit}，"
+            f"status {before_status}→{after_status}；resolved_count=0）"
+        )
+    elif would_improve_to_pass:
         verdict = "improved_to_pass"
         verdict_reason = (
             f"exit_code 由 {before_exit} 修复为 0，无新增或升级 P0_BLOCKER"
@@ -1487,11 +2175,7 @@ def diff_gate_reports(
         )
         if quality_regressions:
             verdict_reason += f"；但存在质量/物理指标恶化：{'；'.join(quality_regressions)}"
-    elif after_exit != 0 and (
-        p0_after < p0_before
-        or dfm_fail_decreased
-        or (len(resolved_ids) > len(new_ids) and len(resolved_ids) > 0)
-    ):
+    elif would_improve_still_blocked:
         verdict = "improved_still_blocked"
         imp_parts: list[str] = []
         if p0_after < p0_before:
@@ -1508,6 +2192,8 @@ def diff_gate_reports(
         else:
             verdict_reason = f"阻断指标改善且未检出新增质量恶化，仍被阻断（exit_code={after_exit}）：" + "，".join(imp_parts)
     else:
+        if not revision_attributable:
+            resolved_ids = []
         verdict = "unchanged"
         if quality_regressions:
             verdict_reason = (
@@ -1522,8 +2208,15 @@ def diff_gate_reports(
         else:
             verdict_reason = f"两份报告关键门禁指标一致（exit_code={after_exit}）"
 
-    if comparable and not is_cross_project and context_consistent is False:
-        verdict_reason += f"；⚠ {context_notice}"
+    if comparable and not is_cross_project:
+        if revision_attribution_reason == "reexported_bound_evidence":
+            verdict_reason += "；已核验核心 5 项上下文一致且源工程变更后重导了覆盖原有类型的已绑定官方报告（jlc_dfm_reports_sha256 随新板更新）"
+        elif append_context_warning and context_consistent is False:
+            verdict_reason += f"；⚠ {context_notice}"
+        elif append_context_warning and context_consistent is None and not revision_attributable and context_notice:
+            verdict_reason += f"；⚠ {context_notice}"
+
+    is_non_revision_attr = is_not_comparable or is_cross_project or is_fatal_e01_path
 
     return {
         "tool": "jlc-fabgate",
@@ -1543,6 +2236,9 @@ def diff_gate_reports(
         "context_changes": context_changes,
         "context_notice": context_notice,
         "evaluation_context_comparison": eval_ctx_cmp,
+        "project_content_unchanged": project_content_unchanged,
+        "revision_attributable": None if is_non_revision_attr else revision_attributable,
+        "revision_attribution_reason": None if is_non_revision_attr else revision_attribution_reason,
         "verdict": verdict,
         "verdict_reason": verdict_reason,
         "quality_regressions": quality_regressions,
@@ -1635,10 +2331,14 @@ def render_diff_markdown(diff_result: dict[str, Any]) -> str:
     is_not_comparable = verdict == "not_comparable"
     not_comparable_deltas = not bool(diff_result.get("comparable", True))
     is_cross_project = mode == "cross_project" or verdict == "cross_project_comparison"
-    non_revision_wording = is_not_comparable or is_cross_project
+    is_ctx_not_attr = verdict == "context_changed_not_attributed"
+    non_revision_wording = is_not_comparable or is_cross_project or is_ctx_not_attr
 
     if is_not_comparable:
         title = "# JLC FabGate 审计报告不可比说明（not_comparable）"
+        col_before, col_after = "基准报告", "对照报告"
+    elif is_ctx_not_attr:
+        title = "# JLC FabGate 评估上下文变更对照说明（context_changed_not_attributed）"
         col_before, col_after = "基准报告", "对照报告"
     elif is_cross_project:
         title = "# JLC FabGate 跨工程横向对照报告（cross_project_comparison）"
@@ -1720,6 +2420,8 @@ def render_diff_markdown(diff_result: dict[str, Any]) -> str:
     lines.extend(["", "## 一、agent_actions 统计"])
     if is_not_comparable:
         lines.append("- **不可比安全归零**：不计算消除、留存、新增动作及差值。")
+    elif is_ctx_not_attr:
+        lines.append("- **评估上下文/官方报告证据已变更**：禁止将动作减少计作改板修复完成（`resolved_count=0`）。")
     elif is_cross_project:
         lines.append("- **跨工程横向对照**：已禁用修板进度语义，不判定消除、留存、新增或升级动作；下表仅展示动作数量横向差值。")
     else:
