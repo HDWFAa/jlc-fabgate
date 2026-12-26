@@ -117,7 +117,7 @@ jlc-fabgate audit "你的多板工程路径" --board PCB1 --format md
 jlc-fabgate audit fixtures/fixture1_small_2layer --order fixtures/order_eco.json --format md
 ```
 
-真实输出（`c412ea7` 基线；注：`audit_json_bytes` 与压缩比会随报告 schema、输出字段与序列化换行变化，自动化验收请以结构化业务字段与退出码为准）：
+真实输出（`51e3a33` 基线；注：`audit_json_bytes` 与压缩比会随报告 schema、输出字段与序列化换行变化，自动化验收请以结构化业务字段与退出码为准）：
 ```markdown
 # JLC FabGate（嘉立创投板闸门）离线体检报告
 
@@ -265,8 +265,8 @@ jlc-fabgate audit fixtures/fixture5_fault_corrupt --format md
 
 | 字段名 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `rail_voltages` | object | `{}` | 手动声明未在网络名中写明电压的电源轨（单位 V），**支持有符号负电位**，例如 `{"+5V": 5.0, "-5V": -5.0, "VIN_RAW": 12.0}`。电容高压偏置按两端电位差 `|Va - Vb|` 核算，缺任一端参考电位时保守记为 `unknown` 待人工复核；未声明的抽象网络不会被工具猜测 |
-| `rail_currents_a` | object | `{}` | 手动声明电源轨的目标工作电流（单位 A），供 `DFM-03` 按 IPC-2221 核算温升（如 `{"+5V": 2.0}`）。**未声明时 `DFM-03` 仅检查 `< 10 mil` 细线，通过不代表已验证目标负载载流** |
+| `rail_voltages` | object | `{}` | 手动声明未在网络名中写明电压的电源轨（单位 V），**支持有符号负电位**，例如 `{"+5V": 5.0, "-5V": -5.0, "VIN_RAW": 12.0}`。轨名按去首尾空格并转大写规范化；同一配置中出现等价轨名但取值冲突（如 `{"rail_a": 12, "Rail_A": 1}`）直接报错退出码 `3`（同值安全去重）。电容高压偏置按两端电位差 `|Va - Vb|` 核算，缺任一端参考电位时保守记为 `unknown` 待人工复核；未声明的抽象网络不会被工具猜测 |
+| `rail_currents_a` | object | `{}` | 手动声明电源轨的目标工作电流（单位 A），供 `DFM-03` 按 IPC-2221 核算温升（如 `{"+5V": 2.0}`）。轨名按去首尾空格并转大写规范化；同一配置中出现等价轨名但取值冲突直接报错退出码 `3`（同值安全去重）。**未声明时 `DFM-03` 仅检查 `< 10 mil` 细线，通过不代表已验证目标负载载流** |
 | `outer_copper_oz` | float | `1.0` | 外层铜厚（oz），默认 `1 oz`（约 `1.37 mil`） |
 | `inner_copper_oz` | float | `0.5` | 内层铜厚（oz），默认 `0.5 oz`（约 `0.685 mil`） |
 
@@ -323,7 +323,7 @@ jlc-fabgate audit "你的工程路径" --order my_order.json `
 | CLI `jlc-fabgate audit` | `--jlc-dfm-report <path>`（可重复） | `--jlc-dfm-binding <json文件>` |
 | MCP `audit_board`（7 工具不变） | `jlc_dfm_reports`（字符串路径数组） | `jlc_dfm_binding`（JSON 对象） |
 
-**绑定清单 JSON 最小示例**（严禁出现未知键；仅传绑定不传报告、重复传入同一报告或同类型报告、非法 SHA-256 均返回退出码 `3`）：
+**绑定清单 JSON 最小示例**（严禁出现未知键；以下**结构/输入错误**均返回退出码 `3`：仅传绑定不传报告、重复传入同一报告或同类型多份报告、绑定清单自身含重复类型或非法 SHA-256）：
 
 ```json
 {
@@ -344,9 +344,9 @@ jlc-fabgate audit "你的工程路径" --order my_order.json `
   - 绑定清单落实**双向集合完整性**：清单内登记的每一份报告均须实际传入，**少交或多交**均触发 `binding_mismatch`（退出码 `2`）。
   - `unbound_reference_only`（未传绑定）：官方表仅作参考，`affects_exit_code=false`，**绝不改变本地 `exit_code`**（有错仅输出 `P3_MANUAL_VERIFY`，无 `P0_BLOCKER`）。
   - `verified_bound`（绑定与跨源物理项全部匹配）：官方**错误**保留 P0 阻断（`exit_code=2`、`JLC_DFM_OFFICIAL_ERROR`）；官方**警告**输出 `P2_DFM_WARN`（`exit_code=0`；原生支持 `v1.0.5` 仅警告导出，即顶部 `"不通过"` 且 `error_count == 0`、`warning_count > 0`）；**官方全绿绝不覆盖本地 FAIL / 待确认 / 未知项**。
-  - `binding_mismatch`（任一哈希、清单报告缺失或多余、身份锚点、`order_config_sha256`、报告类型或跨源层数/板厚/贴装面/显著尺寸失配）：强制阻断（`exit_code=2`、`JLC_DFM_BINDING_MISMATCH`）。
+  - `binding_mismatch`（**退出码 `2`**）：合法官方表与合法绑定清单集合或锚点/物理值不匹配（如漏交或多交清单登记报告、哈希、身份锚点、`order_config_sha256`、报告类型或跨源层数/板厚/贴装面/显著尺寸失配），强制阻断（`JLC_DFM_BINDING_MISMATCH`）。
 - **`0.254 mm`（`10 mil`）板框线宽外包框口径差**：官方插件 `getPrimitivesBBox` 可能计入板框线宽（如实测 NE555 报 `40.89x30.73mm` vs 本地中心路径 `40.64 × 30.48 mm`，差 `+0.25 mm`）。本工具**不**硬套 `0.03 mm` 容差，也**不**自动扣减 `0.254 mm`；而是将其归类为 `likely_outline_stroke_bbox_delta` 并排展示，并在贴近或跨越 `10 / 70 / 100 / 470 / 570 / 600 / 670 mm` 工艺阈值时触发 `boundary_threshold_attention` 提醒。
-- **不支持格式与已知限制**：仅验证了 `v1.0.5` 原生导出的 `inlineStr` PCB/SMT `.xlsx`（含仅警告导出格式，但暂**无实采失败表样本**）；**明确拒绝**含 `xl/sharedStrings.xml` / `t="s"` 的改存表格、公式单元格 `<f>`、同网络焊盘间距等非 PCB/SMT 报告、XML 实体声明（`<!DOCTYPE`/`<!ENTITY`）、**含反斜杠的原始 ZIP 条目名、未声明或未消费的多余工作表/外部关系**及超限/路径穿越压缩包（均 fail-closed 退出码 `3`）。导入官方报告不可替代嘉立创 EDA 原生 DRC 或人工签核。
+- **结构/输入错误与不支持格式（退出码 `3`）**：仅验证了 `v1.0.5` 原生导出的 `inlineStr` PCB/SMT `.xlsx`（含仅警告导出格式，但暂**无实采失败表样本**）；以下情形一律 fail-closed 返回退出码 `3`（不混淆为 `binding_mismatch` / `2`）：仅传绑定不传报告、重复传入同一报告或同类型多份报告、绑定清单自身含重复类型或非法 SHA-256、不符合 `v1.0.5` 原生 18 项 PCB / 7 项 SMT 完整检测项目名称表或关键实际值为空，以及含 `xl/sharedStrings.xml` / `t="s"` 的改存表格、公式单元格 `<f>`、同网络焊盘间距等非 PCB/SMT 报告、XML 实体声明（`<!DOCTYPE`/`<!ENTITY`）、**含反斜杠的原始 ZIP 条目名、未声明或未消费的多余工作表/外部关系**及超限/路径穿越压缩包。导入官方报告不可替代嘉立创 EDA 原生 DRC 或人工签核。
 
 ### 常见场景配置示例
 
@@ -389,10 +389,10 @@ jlc-fabgate audit "你的工程路径" --order my_order.json `
 
 ### CSV 格式（推荐，Excel 也可直接编辑）
 
-- 严格校验归一化后的表头与每行列数：必须包含 `lcsc` 和 `library` 两列（不允许空列名、重复列名或缺失列；可附带 `note` 等额外备注列，但每行列数须与表头一致）。
-- `lcsc`：立创商城编号（大小写不敏感，如 `C1525`；**空或纯空白料号行会被拒绝报错，退出码 `3`**）。
-- `library`：只能填写 `basic`（基础库）或 `extended`（扩展库）。
-- **重复冲突严格报错**：CSV 或 JSON 中归一化后重复且分类相同的条目会安全去重；若分类冲突（如同一料号既标 `basic` 又标 `extended`），直接报错（退出码 `3`），CSV 报错会同时给出冲突的两行行号。
+- 严格校验归一化后的表头与每行列数：`CSV` 表头错误（空列名、重复列名或缺少 `lcsc` / `library` 列）明确指出 **第 1 行**（可附带 `note` 等额外备注列，但每行列数须与表头一致，列数不匹配报具体行号）。
+- `lcsc`：立创商城编号（大小写不敏感，如 `C1525`；**数据行空或纯空白料号会被拒绝并指出具体行号，退出码 `3`**）。
+- `library`：只能填写 `basic`（基础库）或 `extended`（扩展库）；非法分类会指出具体行号（退出码 `3`）。
+- **重复冲突严格报错与行号定位**：`CSV` 或 `JSON` 中归一化后重复且分类相同的条目会安全去重；若分类冲突（如同一料号既标 `basic` 又标 `extended`），直接报错（退出码 `3`）并**同时给出冲突的两行行号**。`JSON` 格式的空键、非法值以及等价料号分类冲突同样精准报出 **1-based 行号**。
 - 文件编码建议 UTF-8（支持带 BOM 的 UTF-8，方便 Windows Excel 保存）。
 
 保存为 `my_overrides.csv`：
@@ -437,7 +437,7 @@ jlc-fabgate audit "你的工程路径" --order my_order.json --override my_overr
 | :---: | --- | --- | --- |
 | **`0`** | 完整确定性通过（或仅含 `WARN` 提示） | 工程解析成功、无未知库料号、无待复核护栏项、无 DFM `FAIL` 阻断、无损坏行（注：单面经济型纸面已更优且未录入实单差价费时，保持 `verified_x_fen: null` 并输出 `P3_MANUAL_VERIFY` 提示，仍返回 `0`） | 可参考报告结论，并继续保留 EDA 原生 DRC（如跨网短路检查）与官网最终下单价核验 |
 | **`2`** | 存在未知/待确认或 DFM 阻断项（**非崩溃**） | ① 多板工程未指定 `--board` 或多板共享同名 `board_id` 待消歧<br>② 有贴片料号未命中离线库快照或缺失立创编号<br>③ 沉金板未填 `enig_area_pct`<br>④ 存在 `NEEDS_REVIEW` 阻容项（如未知库料号、高压偏置、1117 输出电容）<br>⑤ `CANVAS.unit` 非法大写或缺失<br>⑥ **满足经济型且纸面上标准型更便宜（`theoretical_threshold_fen > 0`），但缺少实单差价费数据时**<br>⑦ **`< 10 mm` 未拼板工程**（`cross_tier_recommendation = "not_applicable_until_panelized"`）<br>⑧ 官方 `.xlsx` `binding_mismatch` 或已绑定官方错误<br>⑨ **`DFM-01`–`DFM-05` 任一检查为 `FAIL`**（含板边距 `< 0.30 mm`/越界、板框未闭合、声明载流超限、未布线/断路、`POUR_GEOMETRY_UNKNOWN`，或 `CROSS_NET_SHORT` / `CROSS_NET_CLEARANCE_FAIL`） | ① 加上 `--board <唯一板卡名或 pcb_uuid>`<br>② 用 `--override my_overrides.csv` 补全库归属<br>③ 在 `order.json` 补 `enig_area_pct` / `rail_voltages` / `rail_currents_a` / `std_diff_fee_fen`<br>④ 按报告 **`agent_actions`** 中的 `P0_BLOCKER` 清单在 EDA 中修板或人工复核后重跑 |
-| **`3`** | 输入错误 / 配置非法 / 工程文件损坏 | ① 路径不存在、**空路径参数（如 `""` 或含 NUL 空字符）**、CLI 参数拼写错误或 `order_config` / `--override` 类型/取值/冲突非法（如 `pcb_quantity` 为 `null`/浮点 `5.9`/布尔、`surface_finish=1`、`rail_currents_a=1`、CSV 表头/列数错误或重复冲突）<br>② `.epcb2` / `.esch2` 某一行 JSON 损坏 | 按终端输出的错误原因或**具体文件名与行号**排查源文件/配置参数 |
+| **`3`** | 输入错误 / 配置非法 / 工程文件损坏 | ① 路径不存在、**空路径参数（如 `""` 或含 NUL 空字符）**、CLI 参数拼写错误或 `order_config` / `--override` 类型/取值/冲突非法（如 `pcb_quantity` 为 `null`/浮点 `5.9`/布尔、`surface_finish=1`、`rail_currents_a=1`、**等价轨名异值冲突（如 `rail_voltages` / `rail_currents_a`）**、CSV 表头第 1 行/数据行/列数错误或 JSON/CSV 重复冲突与空键/非法值）<br>② **官方 `.xlsx` 重复类型/缺项/空实际值/不支持格式**（如仅传绑定不传报告、重复报告/同类型多份、清单非法或不符合 `v1.0.5` 完整 18 PCB / 7 SMT 项名表）<br>③ `.epcb2` / `.esch2` 某一行 JSON 损坏 | 按终端输出的错误原因或**具体文件名与行号**排查源文件/配置参数 |
 
 ### Q1b：当前 MCP 工具列表、协议语义与 PCB DFM 的已知边界是什么？
 

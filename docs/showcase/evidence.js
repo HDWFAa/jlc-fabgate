@@ -2,7 +2,7 @@
 const evidence = {
   "version": "1.1.0",
   "catalog": 1424,
-  "tests": 266,
+  "tests": 274,
   "tools": [
     "inspect_eprj3",
     "check_fab_gates",
