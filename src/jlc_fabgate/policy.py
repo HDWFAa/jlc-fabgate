@@ -407,14 +407,144 @@ def decide_bom_cost(bom_cost: dict[str, Any]) -> GateDecision:
     return GateDecision(exit_code=EXIT_OK, status="ok")
 
 
+def decide_jlc_dfm_reports(jlc_dfm_reports: dict[str, Any] | None) -> GateDecision:
+    """Evaluate release decision from optional official JLC ordering check `.xlsx` section."""
+    if not isinstance(jlc_dfm_reports, dict):
+        return GateDecision(exit_code=EXIT_OK, status="ok")
+    if jlc_dfm_reports.get("provided") is False:
+        return GateDecision(exit_code=EXIT_OK, status="ok")
+
+    binding_status = jlc_dfm_reports.get("binding_status")
+    if binding_status == "not_provided":
+        return GateDecision(exit_code=EXIT_OK, status="ok")
+
+    summary = jlc_dfm_reports.get("summary") if isinstance(jlc_dfm_reports.get("summary"), dict) else {}
+    raw_err_count = summary.get("total_error_count", 0)
+    raw_warn_count = summary.get("total_warning_count", 0)
+    if (
+        type(raw_err_count) is not int
+        or raw_err_count < 0
+        or type(raw_warn_count) is not int
+        or raw_warn_count < 0
+    ):
+        return GateDecision(
+            exit_code=EXIT_UNKNOWN,
+            status="needs_attention",
+            review_reasons=(
+                GateReason(
+                    code="JLC_DFM_INVALID_BINDING_STATUS",
+                    pillar="jlc_dfm_reports",
+                    severity="review",
+                    message="官方下单检查报告 summary 计数非法，无法安全放行",
+                ),
+            ),
+        )
+
+    if binding_status == "unbound_reference_only":
+        advisory = [
+            GateReason(
+                code="JLC_DFM_UNBOUND_REFERENCE_ONLY",
+                pillar="jlc_dfm_reports",
+                severity="advisory",
+                message="官方下单检查 .xlsx 未提供显式外部绑定，仅作参考，不影响本地 exit_code",
+            )
+        ]
+        if raw_err_count > 0:
+            advisory.append(
+                GateReason(
+                    code="JLC_DFM_UNBOUND_OFFICIAL_ERRORS_NOT_ENFORCED",
+                    pillar="jlc_dfm_reports",
+                    severity="advisory",
+                    message=(
+                        f"无绑定官方报告含 {raw_err_count} 项错误，因未绑定当前工程，"
+                        "未作为阻断强制执行；请人工核对报告归属或提供 jlc_dfm_binding"
+                    ),
+                )
+            )
+        return GateDecision(
+            exit_code=EXIT_OK,
+            status="ok",
+            advisory_reasons=tuple(advisory),
+        )
+
+    if binding_status == "binding_mismatch":
+        mismatches = jlc_dfm_reports.get("binding_mismatches") or []
+        codes = [
+            str(m.get("code"))
+            for m in mismatches
+            if isinstance(m, dict) and m.get("code")
+        ]
+        suffix = f"（{', '.join(codes[:4])}）" if codes else ""
+        return GateDecision(
+            exit_code=EXIT_UNKNOWN,
+            status="needs_attention",
+            blocking_reasons=(
+                GateReason(
+                    code="JLC_DFM_BINDING_MISMATCH",
+                    pillar="jlc_dfm_reports",
+                    severity="blocker",
+                    message=f"官方下单检查报告外部绑定校验或跨源物理一致性核对失败{suffix}",
+                ),
+            ),
+        )
+
+    if binding_status == "verified_bound":
+        blocking: list[GateReason] = []
+        advisory: list[GateReason] = []
+        if raw_err_count > 0:
+            blocking.append(
+                GateReason(
+                    code="JLC_DFM_OFFICIAL_ERROR",
+                    pillar="jlc_dfm_reports",
+                    severity="blocker",
+                    message=f"已绑定官方下单检查报告存在 {raw_err_count} 项错误，阻断放行",
+                )
+            )
+        if raw_warn_count > 0:
+            advisory.append(
+                GateReason(
+                    code="JLC_DFM_OFFICIAL_WARNING",
+                    pillar="jlc_dfm_reports",
+                    severity="advisory",
+                    message=f"已绑定官方下单检查报告存在 {raw_warn_count} 项警告，请结合明细复核",
+                )
+            )
+        if blocking:
+            return GateDecision(
+                exit_code=EXIT_UNKNOWN,
+                status="needs_attention",
+                blocking_reasons=tuple(blocking),
+                advisory_reasons=tuple(advisory),
+            )
+        return GateDecision(
+            exit_code=EXIT_OK,
+            status="ok",
+            advisory_reasons=tuple(advisory),
+        )
+
+    return GateDecision(
+        exit_code=EXIT_UNKNOWN,
+        status="needs_attention",
+        review_reasons=(
+            GateReason(
+                code="JLC_DFM_INVALID_BINDING_STATUS",
+                pillar="jlc_dfm_reports",
+                severity="review",
+                message=f"官方下单检查报告 binding_status 非法：{binding_status!r}",
+            ),
+        ),
+    )
+
+
 def decide_audit(
     inspection: dict[str, Any] | None,
     fab_gates: dict[str, Any] | None,
     pcb_dfm: dict[str, Any] | None,
     guardrails: dict[str, Any] | None,
     bom_cost: dict[str, Any] | None,
+    jlc_dfm_reports: dict[str, Any] | None = None,
 ) -> GateDecision:
-    """Aggregate all 5 pillar decisions into a single unified audit ``GateDecision``.
+    """Aggregate all 5 pillar decisions (plus optional official JLC DFM report) into a unified ``GateDecision``.
 
     Explicit invariant: ``electrical_margins`` is advisory-only and is NOT an input to
     release decision evaluation.
@@ -432,6 +562,8 @@ def decide_audit(
         sub_decisions.append(decide_guardrails(guardrails))
     if bom_cost is not None:
         sub_decisions.append(decide_bom_cost(bom_cost))
+    if jlc_dfm_reports is not None:
+        sub_decisions.append(decide_jlc_dfm_reports(jlc_dfm_reports))
 
     blocking: list[GateReason] = []
     review: list[GateReason] = []

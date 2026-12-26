@@ -81,6 +81,10 @@ EVALUATION_CONTEXT_FIELDS: tuple[str, ...] = (
     "order_config_sha256",
     "override_sha256",
 )
+_OPTIONAL_EVALUATION_CONTEXT_FIELDS: tuple[str, ...] = ("jlc_dfm_reports_sha256",)
+_JLC_DFM_BINDING_STATUSES: frozenset[str] = frozenset(
+    {"not_provided", "unbound_reference_only", "verified_bound", "binding_mismatch"}
+)
 _SCHEMA_VERSION_RE = re.compile(r"^(\d+)(?:\.\d+)*$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 DFM_RULE_IDS: tuple[str, ...] = ("DFM-01", "DFM-02", "DFM-03", "DFM-04", "DFM-05")
@@ -419,6 +423,7 @@ def _has_corrupt_policy_inputs(
     pcb_dfm: Any,
     guardrails: Any,
     bom_cost: Any,
+    jlc_dfm_reports: Any = None,
 ) -> bool:
     """Safely verify pillar container types and non-negative strict-int counters read by ``policy.py``."""
     if insp is not None:
@@ -473,6 +478,45 @@ def _has_corrupt_policy_inputs(
         unk_reasons = bom_cost.get("unknown_reasons")
         if unk_reasons is not None and not isinstance(unk_reasons, list):
             return True
+
+    if jlc_dfm_reports is not None:
+        if not isinstance(jlc_dfm_reports, dict):
+            return True
+        provided = jlc_dfm_reports.get("provided")
+        if not isinstance(provided, bool):
+            return True
+        binding_status = jlc_dfm_reports.get("binding_status")
+        if not isinstance(binding_status, str) or binding_status not in _JLC_DFM_BINDING_STATUSES:
+            return True
+        if provided is False and binding_status != "not_provided":
+            return True
+        if provided is True and binding_status == "not_provided":
+            return True
+        jlc_reports = jlc_dfm_reports.get("reports")
+        if provided is True:
+            if not isinstance(jlc_reports, list):
+                return True
+        elif "reports" in jlc_dfm_reports and jlc_reports is not None and not isinstance(jlc_reports, list):
+            return True
+        jlc_mismatches = jlc_dfm_reports.get("binding_mismatches")
+        if "binding_mismatches" in jlc_dfm_reports and jlc_mismatches is not None and not isinstance(jlc_mismatches, list):
+            return True
+        jsum = jlc_dfm_reports.get("summary")
+        if provided is True:
+            if not isinstance(jsum, dict):
+                return True
+            for ck in ("total_error_count", "total_warning_count", "total_violation_count"):
+                if ck not in jsum or not _is_strict_int(jsum[ck]) or jsum[ck] < 0:
+                    return True
+            for ok in ("report_count", "cross_check_mismatch_count"):
+                if ok in jsum and (not _is_strict_int(jsum[ok]) or jsum[ok] < 0):
+                    return True
+        elif jsum is not None:
+            if not isinstance(jsum, dict):
+                return True
+            for ck in ("total_error_count", "total_warning_count", "total_violation_count", "report_count", "cross_check_mismatch_count"):
+                if ck in jsum and (not _is_strict_int(jsum[ck]) or jsum[ck] < 0):
+                    return True
 
     return False
 
@@ -549,6 +593,7 @@ def _check_report_integrity(
     pcb_dfm = report.get("pcb_dfm")
     guardrails = report.get("guardrails")
     bom_cost = report.get("bom_cost")
+    jlc_dfm_reports = report.get("jlc_dfm_reports")
 
     if is_normal_single_board:
         insp_dict = insp if isinstance(insp, dict) else None
@@ -558,6 +603,7 @@ def _check_report_integrity(
             pcb_dfm=pcb_dfm,
             guardrails=guardrails,
             bom_cost=bom_cost,
+            jlc_dfm_reports=jlc_dfm_reports,
         ):
             _add("report_internal_inconsistency")
         else:
@@ -567,6 +613,7 @@ def _check_report_integrity(
                 pcb_dfm if isinstance(pcb_dfm, dict) else None,
                 guardrails if isinstance(guardrails, dict) else None,
                 bom_cost if isinstance(bom_cost, dict) else None,
+                jlc_dfm_reports=jlc_dfm_reports if isinstance(jlc_dfm_reports, dict) else None,
             )
             has_all_four_pillars = all(
                 isinstance(p, dict) for p in (fab_gates, pcb_dfm, guardrails, bom_cost)
@@ -812,7 +859,7 @@ def _fmt_ctx_value(value: Any) -> str:
 def _is_valid_context_field(field: str, value: Any) -> bool:
     if field == "rules_version":
         return isinstance(value, str) and bool(value.strip())
-    if field == "override_sha256":
+    if field in ("override_sha256", "jlc_dfm_reports_sha256"):
         return value is None or (isinstance(value, str) and bool(_SHA256_HEX_RE.fullmatch(value)))
     return isinstance(value, str) and bool(_SHA256_HEX_RE.fullmatch(value))
 
@@ -867,6 +914,34 @@ def _compare_evaluation_contexts(
                     }
                 )
 
+    for field in _OPTIONAL_EVALUATION_CONTEXT_FIELDS:
+        b_has = field in b_ctx
+        a_has = field in a_ctx
+        if not b_has and not a_has:
+            continue
+        b_valid = (not b_has) or _is_valid_context_field(field, b_ctx[field])
+        a_valid = (not a_has) or _is_valid_context_field(field, a_ctx[field])
+        if not b_valid or not a_valid:
+            if field not in invalid_fields:
+                invalid_fields.append(field)
+            continue
+        bv = b_ctx.get(field) if b_has else None
+        av = a_ctx.get(field) if a_has else None
+        norm_b = bv.lower() if isinstance(bv, str) else None
+        norm_a = av.lower() if isinstance(av, str) else None
+        if norm_b != norm_a:
+            changes.append(
+                {
+                    "field": field,
+                    "before": bv,
+                    "after": av,
+                    "message": sanitize_untrusted_text(
+                        f"评估上下文 {field} 已变更（{_fmt_ctx_value(bv)} → {_fmt_ctx_value(av)}）",
+                        max_len=240,
+                    ),
+                }
+            )
+
     incomplete_parts: list[str] = []
     if missing_fields:
         incomplete_parts.append(f"缺失字段：{', '.join(missing_fields)}")
@@ -906,6 +981,67 @@ _INCOMPARABLE_REASON_LABELS: dict[str, str] = {
     "before_fatal_status": "基准报告处于异常或只读校验失败态",
     "after_fatal_status": "对照报告处于异常或只读校验失败态",
 }
+
+
+def _summarize_jlc_dfm_reports(report: dict[str, Any]) -> dict[str, Any]:
+    raw = report.get("jlc_dfm_reports")
+    if not isinstance(raw, dict):
+        return {
+            "provided": False,
+            "binding_status": "not_provided",
+            "status": "not_provided",
+            "reports": [],
+        }
+    provided = bool(raw.get("provided"))
+    binding_status = sanitize_untrusted_text(raw.get("binding_status") or "not_provided", max_len=32)
+    status = sanitize_untrusted_text(
+        raw.get("status") or ("not_provided" if not provided else "unknown"),
+        max_len=32,
+    )
+    raw_reports = raw.get("reports")
+    reports_out: list[dict[str, Any]] = []
+    if isinstance(raw_reports, list):
+        for item in raw_reports:
+            if not isinstance(item, dict):
+                continue
+            err_cnt = item.get("error_count")
+            warn_cnt = item.get("warning_count")
+            reports_out.append(
+                {
+                    "report_type": sanitize_untrusted_text(item.get("report_type"), max_len=16),
+                    "file_name": sanitize_untrusted_text(item.get("file_name"), max_len=160),
+                    "file_sha256": sanitize_untrusted_text(item.get("file_sha256"), max_len=64),
+                    "checked_at": (
+                        sanitize_untrusted_text(item.get("checked_at"), max_len=64)
+                        if item.get("checked_at") is not None
+                        else None
+                    ),
+                    "smt_standard": (
+                        sanitize_untrusted_text(item.get("smt_standard"), max_len=32)
+                        if item.get("smt_standard") is not None
+                        else None
+                    ),
+                    "smt_standard_label": (
+                        sanitize_untrusted_text(item.get("smt_standard_label"), max_len=32)
+                        if item.get("smt_standard_label") is not None
+                        else None
+                    ),
+                    "error_count": err_cnt if _is_strict_int(err_cnt) and err_cnt >= 0 else None,
+                    "warning_count": warn_cnt if _is_strict_int(warn_cnt) and warn_cnt >= 0 else None,
+                    "result_status": (
+                        sanitize_untrusted_text(item.get("result_status"), max_len=32)
+                        if item.get("result_status") is not None
+                        else None
+                    ),
+                }
+            )
+    reports_out.sort(key=lambda r: (r["report_type"], r["file_sha256"]))
+    return {
+        "provided": provided,
+        "binding_status": binding_status,
+        "status": status,
+        "reports": reports_out,
+    }
 
 
 def _describe_incomparable_reasons(reasons: list[str]) -> str:
@@ -1464,6 +1600,12 @@ def diff_gate_reports(
             },
         },
         "cost_delta_fen": cost_delta_fen,
+        "jlc_dfm_reports_comparison": {
+            "before": (b_jlc_dfm := _summarize_jlc_dfm_reports(before)),
+            "after": (a_jlc_dfm := _summarize_jlc_dfm_reports(after)),
+            "binding_changed": b_jlc_dfm["binding_status"] != a_jlc_dfm["binding_status"],
+            "reports_changed": b_jlc_dfm["reports"] != a_jlc_dfm["reports"],
+        },
         "data_trust_notice": DATA_TRUST_NOTICE,
     }
 
@@ -1535,8 +1677,17 @@ def render_diff_markdown(diff_result: dict[str, Any]) -> str:
 
     ctx_consistent = diff_result.get("context_consistent")
     ctx_notice = str(diff_result.get("context_notice") or "")
+    eval_ctx_cmp = diff_result.get("evaluation_context_comparison") or {}
+    has_opt_jlc_ctx = any(
+        isinstance(eval_ctx_cmp.get(side), dict) and eval_ctx_cmp[side].get("jlc_dfm_reports_sha256") is not None
+        for side in ("before", "after")
+    )
     if ctx_consistent is True:
-        ctx_label = "一致（5 项核心哈希与版本均相等）"
+        ctx_label = (
+            "一致（5 项核心哈希与版本及官方报告哈希均相等）"
+            if has_opt_jlc_ctx
+            else "一致（5 项核心哈希与版本均相等）"
+        )
     elif ctx_consistent is False:
         ctx_label = "已变更（差异可能来源于配置/规则/料库变化）"
     else:
@@ -1666,6 +1817,57 @@ def render_diff_markdown(diff_result: dict[str, Any]) -> str:
             f"- 可安全省钱金额差值：`{_cost_line(cd['total_safe_saving_delta_fen'])}`",
         ]
     )
+
+    jlc_cmp = diff_result.get("jlc_dfm_reports_comparison")
+    if isinstance(jlc_cmp, dict):
+        jb = jlc_cmp.get("before") or {}
+        ja = jlc_cmp.get("after") or {}
+        show_jlc = (
+            bool(jb.get("provided"))
+            or bool(ja.get("provided"))
+            or str(jb.get("binding_status") or "not_provided") != "not_provided"
+            or str(ja.get("binding_status") or "not_provided") != "not_provided"
+        )
+        if show_jlc:
+            lines.extend(
+                [
+                    "",
+                    "## 四、嘉立创官方下单检查报告对照（jlc_dfm_reports）",
+                    f"- **绑定状态**：{col_before} {_md_table_code(jb.get('binding_status'), 32)}（`provided={str(bool(jb.get('provided'))).lower()}`）"
+                    f" → {col_after} {_md_table_code(ja.get('binding_status'), 32)}（`provided={str(bool(ja.get('provided'))).lower()}`）",
+                    f"- **变化标记**：`binding_changed={str(bool(jlc_cmp.get('binding_changed'))).lower()}` · "
+                    f"`reports_changed={str(bool(jlc_cmp.get('reports_changed'))).lower()}`",
+                    "",
+                    "| 版本 | 类型 | 文件名 | SHA-256 前 12 位 | 导出时间 | 档位 | 结果 | 错误/警告 |",
+                    "| --- | :---: | --- | :---: | --- | :---: | :---: | :---: |",
+                ]
+            )
+            for side_label, side_obj in ((col_before, jb), (col_after, ja)):
+                side_reports = side_obj.get("reports") or []
+                if not side_reports:
+                    lines.append(
+                        f"| {_md_table_code(side_label, 16)} | — | — | — | — | — | "
+                        f"{_md_table_code(side_obj.get('status') or 'not_provided', 24)} | — |"
+                    )
+                    continue
+                for rep in side_reports:
+                    if not isinstance(rep, dict):
+                        continue
+                    sha_raw = rep.get("file_sha256")
+                    sha_short = str(sha_raw)[:12] if isinstance(sha_raw, str) and sha_raw else None
+                    std_val = rep.get("smt_standard_label") or rep.get("smt_standard")
+                    err_s = "—" if rep.get("error_count") is None else str(rep.get("error_count"))
+                    warn_s = "—" if rep.get("warning_count") is None else str(rep.get("warning_count"))
+                    lines.append(
+                        f"| {_md_table_code(side_label, 16)} "
+                        f"| {_md_table_code(rep.get('report_type'), 16)} "
+                        f"| {_md_table_code(rep.get('file_name'), 64)} "
+                        f"| {_md_table_code(sha_short, 16)} "
+                        f"| {_md_table_code(rep.get('checked_at'), 40)} "
+                        f"| {_md_table_code(std_val, 24)} "
+                        f"| {_md_table_code(rep.get('result_status'), 24)} "
+                        f"| {_md_table_code(f'{err_s}/{warn_s}', 24)} |"
+                    )
     return "\n".join(lines)
 
 

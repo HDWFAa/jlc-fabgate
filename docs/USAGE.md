@@ -282,6 +282,53 @@ jlc-fabgate audit fixtures/fixture5_fault_corrupt --format md
 | 单面经济型准入且未录入上述任一差额 | `none` | `unverified_pending_quote` | 待补录官网实单差额；不按纸面公式盲切标准型（`cross_tier_confidence_note` 为 `null`） |
 | 非经济型准入（工艺强制标准型）或准入未知 | `none` | `not_applicable` | 跨档比较不适用（`cross_tier_confidence_note` 为 `null`） |
 
+### 5. 可选：导入嘉立创官方下单检查 `.xlsx` 报告（`--jlc-dfm-report` / `--jlc-dfm-binding`）
+
+`audit` 子命令支持以**纯标准库、只读、严格 fail-closed** 方式并入嘉立创官方插件「嘉立创下单检查」（实测 `v1.0.5`）导出的 PCB / SMT 原生 `.xlsx` 报告（与 MCP `audit_board` 参数 1-to-1 对齐，工具总数仍保持 **7**）：
+
+```powershell
+# 无绑定：官方报告仅作参考（unbound_reference_only），绝不改变本地 exit_code
+jlc-fabgate audit "你的工程路径" --order my_order.json `
+  --jlc-dfm-report path\to\pcb_report.xlsx `
+  --jlc-dfm-report path\to\smt_report.xlsx `
+  --format md
+
+# 有显式绑定：校验工程只读 SHA-256、报告 SHA-256 与跨源物理一致性
+jlc-fabgate audit "你的工程路径" --order my_order.json `
+  --jlc-dfm-report path\to\pcb_report.xlsx `
+  --jlc-dfm-binding path\to\binding.json `
+  --format json
+```
+
+| 入口 | 官方报告参数（最多 2 份：PCB / SMT 各 1 份） | 显式绑定参数（可选） |
+| --- | --- | --- |
+| CLI `jlc-fabgate audit` | `--jlc-dfm-report <path>`（可重复） | `--jlc-dfm-binding <json文件>` |
+| MCP `audit_board`（7 工具不变） | `jlc_dfm_reports`（字符串路径数组） | `jlc_dfm_binding`（JSON 对象） |
+
+**绑定清单 JSON 最小示例**（严禁出现未知键；仅传绑定不传报告、重复传入同一报告或同类型报告、非法 SHA-256 均返回退出码 `3`）：
+
+```json
+{
+  "project_readonly_sha256": "<64位工程只读SHA-256>",
+  "reports": [
+    {
+      "sha256": "<64位xlsx文件SHA-256>",
+      "report_type": "pcb",
+      "plugin_version": "1.0.5",
+      "exported_at": "2026-12-25 10:00:00"
+    }
+  ]
+}
+```
+
+- 可选顶层锚点：`project_uuid`、`project_name`、`board_uuid`、`selected_board_id`、`pcb_title`、`pcb_file`、`order_config_sha256`、`plugin_version`、`note`；`reports[]` 另允许可选 `report_type`（`"pcb"` / `"smt"`）、`plugin_version`、`exported_at`。
+- **三态绑定语义**：
+  - `unbound_reference_only`（未传绑定）：官方表仅作参考，`affects_exit_code=false`，**绝不改变本地 `exit_code`**（有错仅输出 `P3_MANUAL_VERIFY`，无 `P0_BLOCKER`）。
+  - `verified_bound`（绑定与跨源物理项全部匹配）：官方**错误**保留 P0 阻断（`exit_code=2`、`JLC_DFM_OFFICIAL_ERROR`）；官方**警告**输出 `P2_DFM_WARN`（`exit_code=0`）；**官方全绿绝不覆盖本地 FAIL / 待确认 / 未知项**。
+  - `binding_mismatch`（任一哈希、身份锚点、`order_config_sha256`、报告类型或跨源层数/板厚/贴装面/显著尺寸失配）：强制阻断（`exit_code=2`、`JLC_DFM_BINDING_MISMATCH`）。
+- **`0.254 mm`（`10 mil`）板框线宽外包框口径差**：官方插件 `getPrimitivesBBox` 可能计入板框线宽（如实测 NE555 报 `40.89x30.73mm` vs 本地中心路径 `40.64 × 30.48 mm`，差 `+0.25 mm`）。本工具**不**硬套 `0.03 mm` 容差，也**不**自动扣减 `0.254 mm`；而是将其归类为 `likely_outline_stroke_bbox_delta` 并排展示，并在贴近或跨越 `10 / 70 / 100 / 470 / 570 / 600 / 670 mm` 工艺阈值时触发 `boundary_threshold_attention` 提醒。
+- **不支持格式与已知限制**：仅验证了 `v1.0.5` 原生导出的 `inlineStr` PCB/SMT `.xlsx`（暂**无实采失败表样本**）；**明确拒绝**含 `xl/sharedStrings.xml` / `t="s"` 的改存表格、公式单元格 `<f>`、同网络焊盘间距等非 PCB/SMT 报告、XML 实体声明（`<!DOCTYPE`/`<!ENTITY`）及超限/路径穿越压缩包（均 fail-closed 退出码 `3`）。导入官方报告不可替代嘉立创 EDA 原生 DRC 或人工签核。
+
 ### 常见场景配置示例
 
 **场景 A：常规单面经济型免费打样（参考 `fixtures/order_eco.json`）**

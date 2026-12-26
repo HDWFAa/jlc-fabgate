@@ -43,6 +43,8 @@ from .validation import (
     validate_board_id,
     validate_catalog_path,
     validate_format,
+    validate_jlc_dfm_binding,
+    validate_jlc_dfm_reports,
     validate_order_config,
     validate_override_path,
     validate_project_path,
@@ -168,6 +170,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "override_path": {"type": "string", "description": "可选：自定义国内库校准 CSV/JSON 路径"},
                 "rules_path": {"type": "string", "description": "可选：自定义规则 JSON 路径（默认使用包内 rules_2026_cn.json）"},
                 "catalog_path": {"type": "string", "description": "可选：自定义离线 SQLite 快照路径（默认使用包内 catalog_snapshot.sqlite）"},
+                "jlc_dfm_reports": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "可选：嘉立创下单检查 v1.0.5 导出的 PCB / SMT .xlsx 报告路径列表（最多 2 份）",
+                },
+                "jlc_dfm_binding": {
+                    "type": "object",
+                    "description": "可选：显式外部绑定对象（project_readonly_sha256 + reports[].sha256 等）；省略时官方表仅作参考绝不覆盖本地判定",
+                },
                 "format": {"type": "string", "enum": ["json", "md"], "default": "json", "description": "输出格式：json 或 md"},
             },
             "required": ["project_path"],
@@ -333,6 +344,8 @@ def _dispatch_with_exit_code(name: str, arguments: Any) -> tuple[Any, bool, int]
         return res, False, decide_bom_cost(res).exit_code
 
     # audit_board
+    jlc_dfm_reports = validate_jlc_dfm_reports(args.get("jlc_dfm_reports"))
+    jlc_dfm_binding = validate_jlc_dfm_binding(args.get("jlc_dfm_binding"))
     res = _audit_board(
         project_path,
         order_config=order,
@@ -340,6 +353,8 @@ def _dispatch_with_exit_code(name: str, arguments: Any) -> tuple[Any, bool, int]
         catalog_path=catalog_path,
         rules_path=rules_path,
         override_path=override_path,
+        jlc_dfm_reports=jlc_dfm_reports or None,
+        jlc_dfm_binding=jlc_dfm_binding,
     )
     code = int(res["exit_code"])
     is_err = res.get("status") in ("error", "readonly_violation") or code == EXIT_ERROR

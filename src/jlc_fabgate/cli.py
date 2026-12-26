@@ -43,7 +43,12 @@ from .policy import (
 )
 from .resources import _resolve_custom_file
 from .rules import check_fab_gates
-from .validation import validate_catalog_path, validate_order_config, validate_rules_path
+from .validation import (
+    validate_catalog_path,
+    validate_jlc_dfm_binding,
+    validate_order_config,
+    validate_rules_path,
+)
 
 
 class _StrictArgumentParser(argparse.ArgumentParser):
@@ -58,6 +63,19 @@ def _load_order_json(path: Path | None) -> dict[str, Any]:
         raise FileNotFoundError(f"订单配置文件不存在：{path}")
     data = json.loads(path.read_text(encoding="utf-8-sig"))
     return validate_order_config(data)
+
+
+def _load_jlc_dfm_binding_json(path: Path | None) -> dict[str, Any] | None:
+    if path is None:
+        return None
+    if not path.exists():
+        raise FileNotFoundError(f"嘉立创官方报告绑定文件不存在：{path}")
+    if not path.is_file():
+        raise ValueError(f"嘉立创官方报告绑定路径不是文件：{path}")
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError(f"jlc_dfm_binding 必须是 JSON 对象，当前类型：{type(data).__name__}")
+    return validate_jlc_dfm_binding(data)
 
 
 def _print_json(data: Any) -> None:
@@ -195,6 +213,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     rules_path = _prepare_rules_path(args.rules)
     catalog_path = _prepare_catalog_path(args.catalog)
     order = _load_order_json(args.order)
+    jlc_binding = _load_jlc_dfm_binding_json(args.jlc_dfm_binding)
     res = audit_board(
         args.project,
         order_config=order,
@@ -202,6 +221,8 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         catalog_path=catalog_path,
         rules_path=rules_path,
         override_path=args.override,
+        jlc_dfm_reports=args.jlc_dfm_report,
+        jlc_dfm_binding=jlc_binding,
     )
     if args.format == "json":
         _print_json(res)
@@ -355,6 +376,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_au.add_argument("--override", type=Path, help="自定义国内库校准 CSV/JSON")
     p_au.add_argument("--rules", type=str, default=None, help="可选：自定义规则 JSON 路径（默认使用包内 rules_2026_cn.json）")
     p_au.add_argument("--catalog", type=str, default=None, help="可选：自定义离线 SQLite 快照路径（默认使用包内 catalog_snapshot.sqlite）")
+    p_au.add_argument(
+        "--jlc-dfm-report",
+        action="append",
+        type=Path,
+        default=None,
+        help="可选：嘉立创下单检查 v1.0.5 导出的 PCB / SMT .xlsx 报告路径（可重复传入，最多 2 份）",
+    )
+    p_au.add_argument(
+        "--jlc-dfm-binding",
+        type=Path,
+        default=None,
+        help="可选：显式外部绑定 JSON 文件路径（project_readonly_sha256 + reports[].sha256 等）；省略时官方表仅作参考",
+    )
     p_au.add_argument("--format", choices=["md", "json"], default="md", help="输出格式（默认 md；与 MCP 对齐时请显式传 json）")
     p_au.set_defaults(func=_cmd_audit)
 

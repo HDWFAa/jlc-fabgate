@@ -592,3 +592,173 @@ def ensure_markdown_escaped(value: Any, max_len: int = 220) -> str:
     if cleaned.endswith("\\"):
         cleaned = cleaned[:-1] + "…"
     return _UNESCAPED_MD_RE.sub(r"\\\1", cleaned)
+
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_JLC_DFM_BINDING_TOP_KEYS: frozenset[str] = frozenset(
+    {
+        "project_readonly_sha256",
+        "reports",
+        "project_uuid",
+        "project_name",
+        "board_uuid",
+        "selected_board_id",
+        "pcb_title",
+        "pcb_file",
+        "order_config_sha256",
+        "plugin_version",
+        "note",
+    }
+)
+_JLC_DFM_BINDING_OPT_STR_KEYS: tuple[str, ...] = (
+    "project_uuid",
+    "project_name",
+    "board_uuid",
+    "selected_board_id",
+    "pcb_title",
+    "pcb_file",
+    "plugin_version",
+    "note",
+)
+_JLC_DFM_BINDING_REPORT_KEYS: frozenset[str] = frozenset(
+    {"sha256", "report_type", "plugin_version", "exported_at"}
+)
+_JLC_DFM_ALLOWED_REPORT_TYPES: frozenset[str] = frozenset({"pcb", "smt"})
+
+
+def _validate_sha256_hex(val: Any, field: str) -> str:
+    if not isinstance(val, str) or not _SHA256_HEX_RE.fullmatch(val):
+        raise ValueError(f"{field} 必须是 64 位十六进制 SHA-256 字符串，当前值：{val!r}")
+    return val.lower()
+
+
+def validate_jlc_dfm_reports(raw: Any) -> list[Path]:
+    """Strictly validate optional list/tuple of 0..2 official JLC `.xlsx` report paths."""
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError(
+            f"jlc_dfm_reports 必须是路径列表（list/tuple），当前类型：{type(raw).__name__}"
+        )
+    if len(raw) > 2:
+        raise ValueError(
+            f"jlc_dfm_reports 最多允许传入 2 份报告（PCB 与 SMT 各至多 1 份），当前数量：{len(raw)}"
+        )
+
+    out: list[Path] = []
+    seen_resolved: set[Path] = set()
+    for idx, item in enumerate(raw):
+        if isinstance(item, Path):
+            text = str(item)
+        elif isinstance(item, str):
+            text = item
+        else:
+            raise ValueError(
+                f"jlc_dfm_reports[{idx}] 必须是字符串路径或 Path，当前类型：{type(item).__name__}"
+            )
+        if "\x00" in text:
+            raise ValueError(f"jlc_dfm_reports[{idx}] 包含非法空字符（NUL）")
+        cleaned = text.strip()
+        if not cleaned:
+            raise ValueError(f"jlc_dfm_reports[{idx}] 不能为空字符串")
+        path = Path(cleaned)
+        resolved = path.resolve()
+        if resolved in seen_resolved:
+            raise ValueError(f"jlc_dfm_reports 包含重复文件路径：{path.name!r}")
+        seen_resolved.add(resolved)
+        out.append(path)
+    return out
+
+
+def validate_jlc_dfm_binding(raw: Any) -> dict[str, Any] | None:
+    """Strictly validate optional explicit external binding manifest for official JLC `.xlsx` reports."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError(
+            f"jlc_dfm_binding 必须是 JSON 对象或 null，当前类型：{type(raw).__name__}"
+        )
+
+    non_str_keys = sorted(repr(k) for k in raw if not isinstance(k, str))
+    if non_str_keys:
+        raise ValueError(
+            f"jlc_dfm_binding 的字段键必须是字符串，当前包含非字符串键：{', '.join(non_str_keys)}"
+        )
+    unknown_keys = sorted(k for k in raw if k not in _JLC_DFM_BINDING_TOP_KEYS)
+    if unknown_keys:
+        raise ValueError(
+            f"jlc_dfm_binding 包含未知字段：{', '.join(unknown_keys)}；"
+            f"合法字段：{', '.join(sorted(_JLC_DFM_BINDING_TOP_KEYS))}"
+        )
+
+    if "project_readonly_sha256" not in raw:
+        raise ValueError("jlc_dfm_binding 缺少必填字段：project_readonly_sha256")
+    project_readonly_sha256 = _validate_sha256_hex(
+        raw["project_readonly_sha256"], "jlc_dfm_binding.project_readonly_sha256"
+    )
+
+    if "reports" not in raw:
+        raise ValueError("jlc_dfm_binding 缺少必填字段：reports")
+    raw_reports = raw["reports"]
+    if not isinstance(raw_reports, list) or not raw_reports:
+        raise ValueError("jlc_dfm_binding.reports 必须是非空列表")
+
+    norm_reports: list[dict[str, Any]] = []
+    seen_shas: set[str] = set()
+    for idx, entry in enumerate(raw_reports):
+        prefix = f"jlc_dfm_binding.reports[{idx}]"
+        if not isinstance(entry, dict):
+            raise ValueError(f"{prefix} 必须是 JSON 对象，当前类型：{type(entry).__name__}")
+        bad_keys = sorted(repr(k) for k in entry if not isinstance(k, str))
+        if bad_keys:
+            raise ValueError(f"{prefix} 包含非字符串键：{', '.join(bad_keys)}")
+        unknown_entry_keys = sorted(k for k in entry if k not in _JLC_DFM_BINDING_REPORT_KEYS)
+        if unknown_entry_keys:
+            raise ValueError(
+                f"{prefix} 包含未知字段：{', '.join(unknown_entry_keys)}；"
+                f"合法字段：{', '.join(sorted(_JLC_DFM_BINDING_REPORT_KEYS))}"
+            )
+        if "sha256" not in entry:
+            raise ValueError(f"{prefix} 缺少必填字段：sha256")
+        sha = _validate_sha256_hex(entry["sha256"], f"{prefix}.sha256")
+        if sha in seen_shas:
+            raise ValueError(f"jlc_dfm_binding.reports 存在重复 sha256：{sha[:12]}")
+        seen_shas.add(sha)
+
+        report_type = entry.get("report_type")
+        if report_type is not None:
+            if not isinstance(report_type, str) or report_type not in _JLC_DFM_ALLOWED_REPORT_TYPES:
+                raise ValueError(
+                    f"{prefix}.report_type 必须是 'pcb'、'smt' 或 null，当前值：{report_type!r}"
+                )
+
+        norm_entry: dict[str, Any] = {"sha256": sha, "report_type": report_type}
+        for opt_key in ("plugin_version", "exported_at"):
+            val = entry.get(opt_key)
+            if val is not None:
+                if not isinstance(val, str) or "\x00" in val or not val.strip():
+                    raise ValueError(
+                        f"{prefix}.{opt_key} 必须是非空字符串或 null，当前值：{val!r}"
+                    )
+            norm_entry[opt_key] = val
+        norm_reports.append(norm_entry)
+
+    out: dict[str, Any] = {
+        "project_readonly_sha256": project_readonly_sha256,
+        "reports": norm_reports,
+    }
+
+    order_sha = raw.get("order_config_sha256")
+    if order_sha is not None:
+        order_sha = _validate_sha256_hex(order_sha, "jlc_dfm_binding.order_config_sha256")
+    out["order_config_sha256"] = order_sha
+
+    for opt_key in _JLC_DFM_BINDING_OPT_STR_KEYS:
+        val = raw.get(opt_key)
+        if val is not None and (not isinstance(val, str) or "\x00" in val):
+            raise ValueError(
+                f"jlc_dfm_binding.{opt_key} 必须是字符串或 null，当前类型：{type(val).__name__}"
+            )
+        out[opt_key] = val
+
+    return out
