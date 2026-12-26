@@ -52,40 +52,102 @@ def read_bom(path: Path) -> Counts:
     return Counts(len(parts), len(extended), k)
 
 
+class _JsonObjectPairs(list):
+    """Sentinel list produced by json.loads(object_pairs_hook=...) to keep duplicate keys."""
+
+
 def load_catalog_overrides(path: Path) -> dict[str, str]:
     """Load user-supplied LCSC domestic library overrides from JSON or CSV.
 
     JSON format: {"C1525": "basic", "C60490": "extended"}
     CSV format:  lcsc,library
                  C1525,basic
+
+    Strict contract:
+    - Rejects non-existent paths and non-file paths (e.g. directories).
+    - Detects duplicate keys/rows that collide after normalization (case/whitespace).
+      Identical normalized classifications are deduplicated; conflicting ones raise ValueError.
+    - CSV strictly validates normalized headers (no empty/duplicate/missing columns),
+      rejects empty LCSC rows and rows with extra/missing columns, reporting exact line numbers.
     """
     if not path.exists():
         raise FileNotFoundError(f"自定义校准文件不存在：{path}")
+    if not path.is_file():
+        raise ValueError(f"自定义校准路径不是文件：{path}")
     suffix = path.suffix.lower()
     result: dict[str, str] = {}
     if suffix == ".json":
-        raw = json.loads(path.read_text(encoding="utf-8-sig"))
-        if not isinstance(raw, dict):
+        raw = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=_JsonObjectPairs)
+        if not isinstance(raw, _JsonObjectPairs):
             raise ValueError("JSON 校准文件应为 {LCSC料号: basic|extended} 对象")
-        for key, val in raw.items():
-            lcsc = str(key).strip().upper()
-            lib = str(val).strip().lower()
+        for key, val in raw:
+            if not isinstance(key, str):
+                raise ValueError(f"JSON 校准文件键必须是字符串，当前类型：{type(key).__name__}")
+            if not isinstance(val, str):
+                raise ValueError(
+                    f"料号 {key!r} 的库分类必须是字符串 'basic' 或 'extended'，当前类型：{type(val).__name__}"
+                )
+            lcsc = key.strip().upper()
+            if not lcsc:
+                raise ValueError("JSON 校准文件存在空或纯空白 LCSC 料号键")
+            lib = val.strip().lower()
             if lib not in {"basic", "extended"}:
-                raise ValueError(f"料号 {lcsc} 的库分类必须为 basic 或 extended，当前为 {val}")
+                raise ValueError(f"料号 {lcsc} 的库分类必须为 basic 或 extended，当前为 {val!r}")
+            if lcsc in result:
+                if result[lcsc] != lib:
+                    raise ValueError(
+                        f"JSON 校准文件对料号 {lcsc} 的库分类冲突（{result[lcsc]} vs {lib}）"
+                    )
+                continue
             result[lcsc] = lib
         return result
     if suffix == ".csv":
+        seen_line: dict[str, int] = {}
         with path.open(encoding="utf-8-sig", newline="") as f:
-            reader = csv.DictReader(f)
-            if not reader.fieldnames or not {"lcsc", "library"}.issubset(set(reader.fieldnames)):
-                raise ValueError("CSV 校准文件至少包含 lcsc,library 两列")
+            reader = csv.DictReader(f, strict=True)
+            raw_fields = reader.fieldnames
+            if not raw_fields:
+                raise ValueError("CSV 校准文件缺少表头（必需表头：lcsc,library）")
+            norm_fields = [col.strip().lower() for col in raw_fields]
+            if any(not col for col in norm_fields):
+                raise ValueError(f"CSV 校准文件表头包含空列名：{raw_fields!r}（必需表头：lcsc,library）")
+            seen_cols: set[str] = set()
+            dup_cols: list[str] = []
+            for col in norm_fields:
+                if col in seen_cols:
+                    if col not in dup_cols:
+                        dup_cols.append(col)
+                else:
+                    seen_cols.add(col)
+            if dup_cols:
+                raise ValueError(
+                    f"CSV 校准文件表头存在重复列名（规范化后）：{dup_cols}（原始表头：{raw_fields!r}）"
+                )
+            missing_cols = sorted({"lcsc", "library"} - seen_cols)
+            if missing_cols:
+                raise ValueError(
+                    f"CSV 校准文件表头缺少必需列 {missing_cols}；实际表头：{raw_fields!r}（必需表头：lcsc,library）"
+                )
+            reader.fieldnames = norm_fields
             for row in reader:
-                lcsc = (row["lcsc"] or "").strip().upper()
-                lib = (row["library"] or "").strip().lower()
+                if None in row or None in row.values():
+                    raise ValueError(f"CSV 第 {reader.line_num} 行列数与表头不符")
+                lcsc = row["lcsc"].strip().upper()
+                lib = row["library"].strip().lower()
                 if not lcsc:
-                    continue
+                    raise ValueError(f"CSV 第 {reader.line_num} 行缺少有效 LCSC 料号")
                 if lib not in {"basic", "extended"}:
-                    raise ValueError(f"第 {reader.line_num} 行：料号 {lcsc} 的库分类必须为 basic 或 extended")
+                    raise ValueError(
+                        f"CSV 第 {reader.line_num} 行：料号 {lcsc} 的库分类必须为 basic 或 extended，当前为 {row['library']!r}"
+                    )
+                if lcsc in result:
+                    if result[lcsc] != lib:
+                        raise ValueError(
+                            f"CSV 第 {seen_line[lcsc]} 行与第 {reader.line_num} 行对料号 {lcsc} 的库分类冲突"
+                            f"（{result[lcsc]} vs {lib}）"
+                        )
+                    continue
                 result[lcsc] = lib
+                seen_line[lcsc] = reader.line_num
         return result
     raise ValueError(f"不支持的校准文件格式：{suffix}（仅支持 .json 或 .csv）")

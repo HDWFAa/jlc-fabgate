@@ -72,19 +72,41 @@ def freshness_rank(part: dict[str, Any] | None) -> int:
     return 2
 
 
-def describe_freshness_note(part: dict[str, Any] | None) -> str | None:
-    """Return an honest Chinese warning when a verified record has stale or missing crawl date."""
+def describe_freshness_note(
+    part: dict[str, Any] | None,
+    *,
+    snapshot_built_at: str | None = None,
+) -> str | None:
+    """Return an honest Chinese warning when a verified record has stale or missing crawl date.
+
+    Freshness tags are evaluated statically against the offline snapshot's `built_at` date,
+    never recalculated dynamically against the host system clock.
+    """
     if not part:
         return None
     fr = str(part.get("freshness") or "").strip()
     crawl = str(part.get("page_crawl_date") or "").strip()
     if fr == FRESHNESS_STALE:
         date_txt = f"抓取日 {crawl}" if crawl else "抓取日期未知/陈旧"
-        return f"来源页{date_txt}（freshness={FRESHNESS_STALE}，距今可能超 6 个月），下单前请在立创商城页二次确认库别与参数"
+        if snapshot_built_at:
+            return (
+                f"来源页{date_txt}（freshness={FRESHNESS_STALE}，以离线快照构建日 {snapshot_built_at} "
+                "静态参照超 6 个月或抓期不明），下单前请在立创商城页二次确认库别与参数"
+            )
+        return (
+            f"来源页{date_txt}（freshness={FRESHNESS_STALE}，以离线快照构建日静态参照超 6 个月或抓期不明，"
+            "不随当前日期动态重算），下单前请在立创商城页二次确认库别与参数"
+        )
     if fr == FRESHNESS_UNKNOWN_CRAWL:
-        return f"来源页缺少抓取日期（freshness={FRESHNESS_UNKNOWN_CRAWL}），下单前请在立创商城页二次确认库别与参数"
+        return (
+            f"来源页缺少抓取日期（freshness={FRESHNESS_UNKNOWN_CRAWL}，静态离线快照），"
+            "下单前请在立创商城页二次确认库别与参数"
+        )
     if not fr and is_part_verified(part):
-        return "来源页缺少 freshness/抓取日期标签（freshness=missing），下单前请在立创商城页二次确认库别与参数"
+        return (
+            "来源页缺少 freshness/抓取日期标签（freshness=missing，静态离线快照），"
+            "下单前请在立创商城页二次确认库别与参数"
+        )
     return None
 
 
@@ -145,7 +167,13 @@ class OfflineCatalog:
 
     def metadata(self) -> dict[str, str]:
         rows = self._require_conn().execute("SELECT key, value FROM metadata").fetchall()
-        return {row["key"]: row["value"] for row in rows}
+        meta = {row["key"]: row["value"] for row in rows}
+        built_at = meta.get("built_at", "unknown")
+        meta["freshness_reference_note"] = (
+            f"freshness 标记（含 fresh_<=6mo）均以离线库快照构建日（{built_at}）为静态参照基准，"
+            "不随当前系统日期动态重算；下单前请在立创商城页二次确认实时库别与参数。"
+        )
+        return meta
 
     def get_part(self, lcsc: str | None) -> dict[str, Any] | None:
         if not lcsc:

@@ -481,6 +481,7 @@ def main(argv: list[str] | None = None) -> int:
             "test_jlc_dfm_report.py",
             "test_m2_fix1b_contracts.py",
             "test_m2_fix2_diff_integrity.py",
+            "test_m2_fix3a_contracts.py",
         ]
     )
 
@@ -550,6 +551,8 @@ def main(argv: list[str] | None = None) -> int:
         "阻焊桥（solder_mask_bridge）与丝印压焊盘（silkscreen_over_pad），投板前须运行嘉立创 EDA 原生 DRC"
     )
     g5_missing = [
+        "嘉立创官方下单检查 v1.0.5 真实导出失败表样本待实采复验",
+        "2–3 名陌生目标用户独立实装试用记录待补录",
         "150 秒 1080p 中文字幕演示视频与真实 AI 客户端连续修板录屏待人工补录",
         "立创开源平台活动页正式提交选题待完成",
     ]

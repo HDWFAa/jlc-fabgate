@@ -56,6 +56,12 @@ class _StrictArgumentParser(argparse.ArgumentParser):
         self.exit(EXIT_ERROR, f"参数错误：{message}\n")
 
 
+def _non_empty_path(raw: str) -> Path:
+    if "\x00" in raw or not raw.strip():
+        raise argparse.ArgumentTypeError("路径参数不能为空字符串或包含非法空字符（NUL）")
+    return Path(raw.strip())
+
+
 def _load_order_json(path: Path | None) -> dict[str, Any]:
     if path is None:
         return {}
@@ -322,23 +328,23 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
 
     p_ins = sub.add_parser("inspect", parents=[debug_parent], help="只读解析 .eprj3 工程（对应 inspect_eprj3）")
-    p_ins.add_argument("project", type=Path, help=".eprj3 工程目录或索引路径")
+    p_ins.add_argument("project", type=_non_empty_path, help=".eprj3 工程目录或索引路径")
     p_ins.add_argument("--board", help="多板工程指定板卡 ID / PCB 标题 / UUID")
     p_ins.add_argument("--format", choices=["json"], default="json", help="输出格式（固定 json）")
     p_ins.set_defaults(func=_cmd_inspect)
 
     p_fg = sub.add_parser("fab-gates", parents=[debug_parent], help="2026 免费打样券与经济型 SMT 工艺门禁（对应 check_fab_gates）")
-    p_fg.add_argument("project", type=Path, help=".eprj3 工程目录")
+    p_fg.add_argument("project", type=_non_empty_path, help=".eprj3 工程目录")
     p_fg.add_argument("--board", help="多板工程指定板卡")
-    p_fg.add_argument("--order", type=Path, help="订单条件 JSON 文件")
+    p_fg.add_argument("--order", type=_non_empty_path, help="订单条件 JSON 文件")
     p_fg.add_argument("--rules", type=str, default=None, help="可选：自定义规则 JSON 路径（默认使用包内 rules_2026_cn.json）")
     p_fg.add_argument("--format", choices=["json"], default="json", help="输出格式（固定 json）")
     p_fg.set_defaults(func=_cmd_fab_gates)
 
     p_dfm = sub.add_parser("dfm", parents=[debug_parent], help="PCB 物理级 DFM 几何与连通性检查（DFM-01–DFM-05，仍未覆盖铺铜异网间距/阻焊桥/丝印压焊盘；对应 check_pcb_dfm）")
-    p_dfm.add_argument("project", type=Path, help=".eprj3 工程目录")
+    p_dfm.add_argument("project", type=_non_empty_path, help=".eprj3 工程目录")
     p_dfm.add_argument("--board", help="多板工程指定板卡")
-    p_dfm.add_argument("--order", type=Path, help="订单条件 JSON 文件（可含 rail_currents_a）")
+    p_dfm.add_argument("--order", type=_non_empty_path, help="订单条件 JSON 文件（可含 rail_currents_a）")
     p_dfm.add_argument("--format", choices=["json"], default="json", help="输出格式（固定 json）")
     p_dfm.set_defaults(func=_cmd_dfm)
 
@@ -347,13 +353,13 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[debug_parent],
         help="离线库 BOM 成本精算与跨档比较（工程模式对应 analyze_bom_cost；--bom/--counts 为仅 CLI 独有算术模式）",
     )
-    p_bc.add_argument("project", nargs="?", type=Path, help=".eprj3 工程目录（与 MCP 一致模式）")
+    p_bc.add_argument("project", nargs="?", type=_non_empty_path, help=".eprj3 工程目录（与 MCP 一致模式）")
     p_bc.add_argument("--board", help="多板工程指定板卡")
-    p_bc.add_argument("--order", type=Path, help="订单条件 JSON 文件")
-    p_bc.add_argument("--override", type=Path, help="自定义国内库校准 CSV/JSON")
+    p_bc.add_argument("--order", type=_non_empty_path, help="订单条件 JSON 文件")
+    p_bc.add_argument("--override", type=_non_empty_path, help="自定义国内库校准 CSV/JSON")
     p_bc.add_argument("--rules", type=str, default=None, help="可选：自定义规则 JSON 路径（默认使用包内 rules_2026_cn.json）")
     p_bc.add_argument("--catalog", type=str, default=None, help="可选：自定义离线 SQLite 快照路径（仅工程模式有效）")
-    p_bc.add_argument("--bom", type=Path, help="[仅 CLI 独有] 规范化 CSV BOM 文件（v0.1.0 算术模式，不走工程准入/DFM）")
+    p_bc.add_argument("--bom", type=_non_empty_path, help="[仅 CLI 独有] 规范化 CSV BOM 文件（v0.1.0 算术模式，不走工程准入/DFM）")
     p_bc.add_argument("--counts", type=int, nargs=2, metavar=("N", "E"), help="[仅 CLI 独有] 手工指定 N/E（v0.1.0 纯算术 compare 模式，不走工程准入/DFM，缺 --extra 返回 unknown/2）")
     p_bc.add_argument("--coupon", type=int, help="[仅 CLI 独有] 搭配 --counts 的整盘换料减免券数量 K")
     p_bc.add_argument("--extra", help="[仅 CLI 独有] 搭配 --counts/--bom 的标准型减经济型其他费用（元，最多两位小数）")
@@ -361,31 +367,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_bc.set_defaults(func=_cmd_bom_cost)
 
     p_gr = sub.add_parser("guardrails", parents=[debug_parent], help="阻容级确定性电气安全护栏（对应 check_safety_guardrails）")
-    p_gr.add_argument("project", type=Path, help=".eprj3 工程目录")
+    p_gr.add_argument("project", type=_non_empty_path, help=".eprj3 工程目录")
     p_gr.add_argument("--board", help="多板工程指定板卡")
-    p_gr.add_argument("--order", type=Path, help="订单条件 JSON 文件（可含 rail_voltages）")
-    p_gr.add_argument("--override", type=Path, help="自定义国内库校准 CSV/JSON")
+    p_gr.add_argument("--order", type=_non_empty_path, help="订单条件 JSON 文件（可含 rail_voltages）")
+    p_gr.add_argument("--override", type=_non_empty_path, help="自定义国内库校准 CSV/JSON")
     p_gr.add_argument("--catalog", type=str, default=None, help="可选：自定义离线 SQLite 快照路径（默认使用包内 catalog_snapshot.sqlite）")
     p_gr.add_argument("--format", choices=["json"], default="json", help="输出格式（固定 json）")
     p_gr.set_defaults(func=_cmd_guardrails)
 
     p_au = sub.add_parser("audit", parents=[debug_parent], help="一键执行完整投板闸门审计并输出 agent_actions（DFM-01–DFM-05，仍需原生 DRC；对应 audit_board）")
-    p_au.add_argument("project", type=Path, help=".eprj3 工程目录")
+    p_au.add_argument("project", type=_non_empty_path, help=".eprj3 工程目录")
     p_au.add_argument("--board", help="多板工程指定板卡")
-    p_au.add_argument("--order", type=Path, help="订单条件 JSON 文件")
-    p_au.add_argument("--override", type=Path, help="自定义国内库校准 CSV/JSON")
+    p_au.add_argument("--order", type=_non_empty_path, help="订单条件 JSON 文件")
+    p_au.add_argument("--override", type=_non_empty_path, help="自定义国内库校准 CSV/JSON")
     p_au.add_argument("--rules", type=str, default=None, help="可选：自定义规则 JSON 路径（默认使用包内 rules_2026_cn.json）")
     p_au.add_argument("--catalog", type=str, default=None, help="可选：自定义离线 SQLite 快照路径（默认使用包内 catalog_snapshot.sqlite）")
     p_au.add_argument(
         "--jlc-dfm-report",
         action="append",
-        type=Path,
+        type=_non_empty_path,
         default=None,
         help="可选：嘉立创下单检查 v1.0.5 导出的 PCB / SMT .xlsx 报告路径（可重复传入，最多 2 份）",
     )
     p_au.add_argument(
         "--jlc-dfm-binding",
-        type=Path,
+        type=_non_empty_path,
         default=None,
         help="可选：显式外部绑定 JSON 文件路径（project_readonly_sha256 + reports[].sha256 等）；省略时官方表仅作参考",
     )
@@ -397,8 +403,8 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[debug_parent],
         help="对比修板前后两份 audit JSON 报告（对应 diff_gate_reports）",
     )
-    p_diff.add_argument("before", type=Path, help="修板前 audit JSON 报告路径")
-    p_diff.add_argument("after", type=Path, help="修板后 audit JSON 报告路径")
+    p_diff.add_argument("before", type=_non_empty_path, help="修板前 audit JSON 报告路径")
+    p_diff.add_argument("after", type=_non_empty_path, help="修板后 audit JSON 报告路径")
     p_diff.add_argument(
         "--mode",
         choices=["revision", "cross_project"],
@@ -413,14 +419,14 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[debug_parent],
         help="100%% 只读安全地从 agent_actions 生成可人工审查的修复建议清单（绝不修改源 .eprj3）",
     )
-    p_emit.add_argument("project", type=Path, help=".eprj3 工程目录")
+    p_emit.add_argument("project", type=_non_empty_path, help=".eprj3 工程目录")
     p_emit.add_argument("--board", help="多板工程指定板卡")
-    p_emit.add_argument("--order", type=Path, help="订单条件 JSON 文件")
-    p_emit.add_argument("--override", type=Path, help="自定义国内库校准 CSV/JSON")
+    p_emit.add_argument("--order", type=_non_empty_path, help="订单条件 JSON 文件")
+    p_emit.add_argument("--override", type=_non_empty_path, help="自定义国内库校准 CSV/JSON")
     p_emit.add_argument("--rules", type=str, default=None, help="可选：自定义规则 JSON 路径（默认使用包内 rules_2026_cn.json）")
     p_emit.add_argument("--catalog", type=str, default=None, help="可选：自定义离线 SQLite 快照路径（默认使用包内 catalog_snapshot.sqlite）")
     p_emit.add_argument("--format", choices=["text", "json"], default="text", help="输出格式（默认 text）")
-    p_emit.add_argument("--out", type=Path, help="可选：写入独立的建议脚本文件（严禁位于源 .eprj3 目录内）")
+    p_emit.add_argument("--out", type=_non_empty_path, help="可选：写入独立的建议脚本文件（严禁位于源 .eprj3 目录内）")
     p_emit.set_defaults(func=_cmd_emit_lceda_script)
 
     p_mcp = sub.add_parser("mcp", parents=[debug_parent], help="启动标准 stdio MCP Server")

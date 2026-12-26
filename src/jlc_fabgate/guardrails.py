@@ -45,7 +45,7 @@ SENSITIVE_NET_RE = re.compile(
     re.IGNORECASE,
 )
 
-LDO_1117_RE = re.compile(r"(AMS|LM|LD|AZ|AS|AP|NCP)1117", re.IGNORECASE)
+LDO_1117_RE = re.compile(r"(?<![A-Z])(AMS|LM|LD|AZ|AS|AP|NCP)[-\s]?1117", re.IGNORECASE)
 CRYSTAL_DEV_RE = re.compile(r"(XTAL|晶振|谐振器|XL2SI|X3225|X3215|HC-?49|OSCILLATOR)", re.IGNORECASE)
 GROUND_NET_RE = re.compile(r"^(GND|AGND|DGND|PGND|VSS|GND_.*|.*_GND)$", re.IGNORECASE)
 POWER_RAIL_NET_RE = re.compile(r"^(\+?\d+(?:\.\d+)?V\d*|V(?:CC|DD|BUS|BAT|IN|SYS|RAW|MOT|OUT|CORE|REF|CL|CAP|EE|PP)\w*|\d+V\d+)$", re.IGNORECASE)
@@ -73,6 +73,8 @@ POWER_PEER_PIN_TOKENS = {
     "SUP",
 }
 UNLABELED_NET_RE = re.compile(r"^\$\d+N\d+$")
+NEG_RAIL_FRAC_RE = re.compile(r"(?:^|[_\s/])-(\d+)V(\d+)(?:$|[_\-\s/])", re.IGNORECASE)
+NEG_RAIL_VOLT_RE = re.compile(r"(?:^|[_\s/])-(\d{1,2}(?:\.\d+)?)\s*V(?:$|[_\-\sA-Z0-9])", re.IGNORECASE)
 RAIL_VOLT_RE = re.compile(r"(?:^|[+_\-\s])(\d{1,2}(?:\.\d+)?)\s*V(?:$|[_\-\sA-Z0-9])", re.IGNORECASE)
 
 CLASS2_DIELECTRICS = {"X5R", "X7R", "X6S", "Y5V", "Z5U"}
@@ -92,18 +94,35 @@ def _is_rc_component(comp: dict[str, Any], cat_entry: dict[str, Any] | None) -> 
 
 
 def _extract_declared_rail_voltage(net_name: str, user_rails: dict[str, float]) -> float | None:
-    """Extract explicitly declared nominal voltage (V) from net name or user rail map.
+    """Extract explicitly declared signed potential (V) from net name or user rail map.
 
+    Only treats `-` as a negative sign at the start of the net name or immediately after
+    `_`, `/`, or whitespace (so names like `VCC-5V` remain positive +5.0 V).
     Never guesses unlabeled nets (returns None).
     """
     if net_name in user_rails:
-        return float(user_rails[net_name])
+        val = float(user_rails[net_name])
+        return 0.0 if val == 0.0 else val
     upper = net_name.strip().upper()
     for k, v in user_rails.items():
         if k.strip().upper() == upper:
-            return float(v)
+            val = float(v)
+            return 0.0 if val == 0.0 else val
     if GROUND_NET_RE.match(upper):
         return 0.0
+    # Handle explicit negative fractional rail notation (e.g. -3V3, -1V8, VEE_-3V3, PWR_-1V8)
+    m_neg_frac = NEG_RAIL_FRAC_RE.search(upper)
+    if m_neg_frac:
+        val = -float(f"{m_neg_frac.group(1)}.{m_neg_frac.group(2)}")
+        return 0.0 if val == 0.0 else val
+    # Handle explicit negative integer/float rail notation (e.g. -5V, -12V, VEE_-5V, NEG_-12V_ANA)
+    m_neg = NEG_RAIL_VOLT_RE.search(upper)
+    if m_neg:
+        try:
+            val = -float(m_neg.group(1))
+            return 0.0 if val == 0.0 else val
+        except ValueError:
+            return None
     # Handle 3V3 / 1V8 notation
     m_v = re.search(r"(?:^|[+_\-])(\d+)V(\d+)(?:$|[_\-])", upper)
     if m_v:
@@ -204,8 +223,8 @@ def check_safety_guardrails(
     order = validate_order_config(order_config)
     user_rails: dict[str, float] = {}
     for k, v in (order.get("rail_voltages") or {}).items():
-        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or float(v) < 0.0:
-            raise ValueError(f"rail_voltages[{k!r}] 必须是非负有限数值，当前值：{v!r}")
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+            raise ValueError(f"rail_voltages[{k!r}] 必须是有限数值，当前值：{v!r}")
         user_rails[str(k)] = float(v)
     overrides = {k.strip().upper(): v.strip().lower() for k, v in (overrides or {}).items()}
 
@@ -261,7 +280,7 @@ def check_safety_guardrails(
         # ------------------------------------------------------------------
         # Check 0: Component Pin Coverage & Rail/Signal Classification (P0-07)
         # ------------------------------------------------------------------
-        declared_rail_voltages: dict[str, float] = {}
+        declared_potentials: dict[str, float] = {}
         unknown_rail_nets: list[str] = []
         unknown_rail_hints: dict[str, str] = {}
         unlabeled_nets: list[str] = []
@@ -291,10 +310,10 @@ def check_safety_guardrails(
         for net in connected_nets:
             v = _extract_declared_rail_voltage(net, user_rails)
             if v is not None:
-                if v > 0:
-                    declared_rail_voltages[net] = v
+                declared_potentials[net] = 0.0 if v == 0.0 else v
                 continue
             if GROUND_NET_RE.match(net):
+                declared_potentials[net] = 0.0
                 continue
             is_unlabeled = bool(UNLABELED_NET_RE.match(net))
             rail_hint = _net_looks_like_power_rail(net, netlist, des)
@@ -306,7 +325,6 @@ def check_safety_guardrails(
             elif not is_unlabeled:
                 signal_nets.append(net)
 
-        max_rail_v = max(declared_rail_voltages.values()) if declared_rail_voltages else None
         pkg = (cat_entry.get("package") if cat_entry else comp.get("package") or "").strip().upper()
         dielectric = (cat_entry.get("dielectric") if cat_entry else None)
         cap_type = (cat_entry.get("cap_type") if cat_entry else None)
@@ -318,13 +336,36 @@ def check_safety_guardrails(
             or (not diel_upper and not cap_type and pkg in ("0201", "0402", "0603", "0805", "1206"))
         )
 
-        if declared_rail_voltages:
-            rail_voltage_status = "declared"
-        elif pin_coverage_status != "complete" or unknown_rail_nets or unlabeled_nets or is_bias_sensitive_cap:
-            rail_voltage_status = "unknown"
+        terminal_potentials_v: dict[str, float | None] | None = None
+        effective_rail_v: float | None = None
+        if rc_kind == "capacitor":
+            terminal_potentials_v = {net: declared_potentials.get(net) for net in connected_nets}
+            if (
+                pin_coverage_status == "complete"
+                and len(connected_nets) >= 1
+                and all(net in declared_potentials for net in connected_nets)
+            ):
+                if len(connected_nets) == 1:
+                    effective_rail_v = 0.0
+                else:
+                    pot_vals = list(declared_potentials.values())
+                    effective_rail_v = round(max(pot_vals) - min(pot_vals), 6)
+                rail_voltage_status = "declared"
+            else:
+                effective_rail_v = None
+                rail_voltage_status = "unknown"
         else:
-            # Ordinary non-power signal nets on resistors are explicitly not_applicable (not forced unknown).
-            rail_voltage_status = "not_applicable"
+            non_zero_rails = {n: v for n, v in declared_potentials.items() if v != 0.0}
+            if non_zero_rails:
+                effective_rail_v = round(max(abs(v) for v in non_zero_rails.values()), 6)
+                rail_voltage_status = "declared"
+            elif pin_coverage_status != "complete" or unknown_rail_nets or unlabeled_nets:
+                effective_rail_v = None
+                rail_voltage_status = "unknown"
+            else:
+                # Ordinary non-power signal nets on resistors are explicitly not_applicable (not forced unknown).
+                effective_rail_v = None
+                rail_voltage_status = "not_applicable"
 
         if unknown_rail_nets:
             mark(
@@ -335,12 +376,20 @@ def check_safety_guardrails(
                 {"unknown_rail_nets": unknown_rail_nets, "hints": unknown_rail_hints},
             )
         elif is_bias_sensitive_cap and rail_voltage_status == "unknown" and pin_coverage_status == "complete":
+            undeclared_nets = [net for net in connected_nets if net not in declared_potentials]
             mark(
                 "NEEDS_REVIEW",
                 "UNKNOWN_RAIL_VOLTAGE_BIAS_CAP",
-                f"偏置敏感电容（{pkg} {diel_upper or cap_type or 'MLCC'}）所连网络 {connected_nets} 均未声明工作电压，"
-                "无法核算直流偏置容值衰减与耐压余量，转人工复核且禁止自动换料",
-                {"connected_nets": connected_nets, "package": pkg, "dielectric": diel_upper or None},
+                f"偏置敏感电容（{pkg} {diel_upper or cap_type or 'MLCC'}）存在未声明电位的连接网络 {undeclared_nets}"
+                f"（全部连接：{connected_nets}），无法核算两端压差 |V_a - V_b|、直流偏置容值衰减与耐压余量，"
+                "转人工复核且禁止自动换料",
+                {
+                    "connected_nets": connected_nets,
+                    "undeclared_nets": undeclared_nets,
+                    "declared_rails": declared_potentials,
+                    "package": pkg,
+                    "dielectric": diel_upper or None,
+                },
             )
 
         if unlabeled_nets and library == "extended" and not unknown_rail_nets:
@@ -354,20 +403,20 @@ def check_safety_guardrails(
         # ------------------------------------------------------------------
         # Check A: High-Voltage Rail Class II MLCC DC-Bias Warning (applies to ALL MLCCs, basic or extended!)
         # ------------------------------------------------------------------
-        if rc_kind == "capacitor" and max_rail_v is not None and max_rail_v >= 9.0:
+        if rc_kind == "capacitor" and effective_rail_v is not None and effective_rail_v >= 9.0:
             if diel_upper in CLASS2_DIELECTRICS:
                 small_pkg = pkg in ("0201", "0402", "0603")
-                low_margin = rated_v is not None and float(rated_v) < max_rail_v * 2.5
-                if small_pkg or (rated_v is not None and float(rated_v) < max_rail_v * 2.0):
+                if small_pkg or (rated_v is not None and float(rated_v) < effective_rail_v * 2.0):
                     mark(
                         "NEEDS_REVIEW",
                         "HV_RAIL_CLASS2_MLCC_DC_BIAS",
-                        f"高压轨（{max_rail_v:g}V）上使用小封装 Class II MLCC（{pkg} {diel_upper}"
+                        f"高压轨两端压差（{effective_rail_v:g}V）上使用小封装 Class II MLCC（{pkg} {diel_upper}"
                         f"{f' {rated_v:g}V' if rated_v else ''}），直流偏置可能导致有效容值大幅衰减；"
                         "禁止向更小封装降容，请复核 Samsung Component Library / Murata SimSurfing 原厂直流偏置曲线与耐压余量"
                         "（若参考 CL10A106MA8NRN 3.3V≈73% / 12.5V≈15% 属二手引用曲线，非原厂直读数值）",
                         {
-                            "declared_rails": declared_rail_voltages,
+                            "declared_rails": declared_potentials,
+                            "differential_voltage_v": effective_rail_v,
                             "package": pkg,
                             "dielectric": diel_upper,
                             "rated_voltage_v": rated_v,
@@ -618,8 +667,9 @@ def check_safety_guardrails(
             "page_crawl_date": cat_entry.get("page_crawl_date") if cat_entry else None,
             "fresh_verified": orig_fresh_verified,
             "pin_coverage_status": pin_coverage_status,
-            "rail_voltage_v": max_rail_v,
+            "rail_voltage_v": effective_rail_v,
             "rail_voltage_status": rail_voltage_status,
+            "terminal_potentials_v": terminal_potentials_v,
             "unknown_rail_nets": unknown_rail_nets,
             "unlabeled_nets": unlabeled_nets,
             "signal_nets": signal_nets,

@@ -107,7 +107,11 @@ ORDER_CONFIG_SCHEMA: dict[str, OrderFieldSpec] = _build_schema(
             "None（非负且最多两位小数，与 std_diff_fee_fen 及 std_minus_eco_other_* 互斥）",
         ),
         # Mapping objects (2)
-        OrderFieldSpec("rail_voltages", "net_float_map", "{}（网名→非负有限电压 V；显式 null 视为空对象）"),
+        OrderFieldSpec(
+            "rail_voltages",
+            "net_float_map",
+            "{}（网名→有限有符号电位 V，如 -5.0、0.0、+12.0；显式 null 视为空对象）",
+        ),
         OrderFieldSpec("rail_currents_a", "net_float_map", "{}（网名→非负有限电流 A；显式 null 视为空对象）"),
         # Nested real-order reconciliation object (1)
         OrderFieldSpec("actual_quote", "actual_quote_obj", "None（可选实单对账对象或 null）"),
@@ -116,11 +120,11 @@ ORDER_CONFIG_SCHEMA: dict[str, OrderFieldSpec] = _build_schema(
 
 ACTUAL_QUOTE_SCHEMA: dict[str, OrderFieldSpec] = _build_schema(
     (
-        # Integer fen (4)
-        OrderFieldSpec("eco_total_fen", "nullable_int_fen", "None"),
-        OrderFieldSpec("std_total_fen", "nullable_int_fen", "None"),
+        # Integer fen (4) — all invoice totals/charges must be non-negative; signed delta is computed.
+        OrderFieldSpec("eco_total_fen", "nullable_non_neg_int_fen", "None"),
+        OrderFieldSpec("std_total_fen", "nullable_non_neg_int_fen", "None"),
         OrderFieldSpec("std_diff_fee_fen", "nullable_non_neg_int_fen", "None"),
-        OrderFieldSpec("eco_feeder_and_start_fen", "nullable_int_fen", "None"),
+        OrderFieldSpec("eco_feeder_and_start_fen", "nullable_non_neg_int_fen", "None"),
         # Metadata nullable strings (4)
         OrderFieldSpec("date", "nullable_str", "'unknown'（cost.py 对账输出回退）"),
         OrderFieldSpec("note", "nullable_str", "''（cost.py 对账输出回退）"),
@@ -520,8 +524,8 @@ def validate_order_config(order_config: Any, *, strict: bool = True) -> dict[str
             for k, v in rv.items():
                 if not isinstance(k, str) or not k.strip():
                     raise ValueError(f"order_config.rail_voltages 键必须是非空字符串，当前值：{k!r}")
-                if not _is_finite_real(v) or float(v) < 0.0:
-                    raise ValueError(f"order_config.rail_voltages[{k!r}] 必须是非负有限数值，当前值：{v!r}")
+                if not _is_finite_real(v):
+                    raise ValueError(f"order_config.rail_voltages[{k!r}] 必须是有限数值，当前值：{v!r}")
 
     if "rail_currents_a" in out:
         rc = out["rail_currents_a"]

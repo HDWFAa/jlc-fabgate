@@ -160,6 +160,12 @@ def money(fen: int | None) -> str:
     return f"{'-' if fen < 0 else ''}{whole}.{fraction:02d} 元"
 
 
+def _fmt_rmb(fen: int) -> str:
+    """Format integer fen with leading ¥ symbol and two decimal places."""
+    whole, fraction = divmod(abs(fen), 100)
+    return f"{'-' if fen < 0 else ''}¥{whole}.{fraction:02d}"
+
+
 def analyze_bom_cost(
     components: list[dict[str, Any]],
     catalog: Any,
@@ -392,23 +398,34 @@ def analyze_bom_cost(
             raw_double_start, "smt_rates_cn_meta.std_double_side_start_fen", non_negative=True
         )  # type: ignore[assignment]
         std_start_for_sides_fen = std_start_effective
-        std_start_breakdown_note = (
-            "双面贴装须走标准型 SMT：双面起步费构成 = 工程费 ¥300.00（¥150/面 × 2）"
-            " + 钢网费 ¥100.00（¥50/面 × 2）= ¥400.00（请勿误套单面 std_start=¥200.00 口径）"
-        )
+        if std_start_effective == 40000 and rates.std_start == 20000:
+            std_start_breakdown_note = (
+                "双面贴装须走标准型 SMT：双面起步费构成 = 工程费 ¥300.00（¥150/面 × 2）"
+                " + 钢网费 ¥100.00（¥50/面 × 2）= ¥400.00（请勿误套单面 std_start=¥200.00 口径）"
+            )
+        else:
+            std_start_breakdown_note = (
+                f"双面贴装须走标准型 SMT：当前生效双面起步费 {_fmt_rmb(std_start_effective)}"
+                f"（来自自定义规则 smt_rates_cn_meta.std_double_side_start_fen，未套用单面 std_start={_fmt_rmb(rates.std_start)} 口径）"
+            )
     elif mounting_sides in ("top", "bottom"):
         std_start_for_sides_fen = rates.std_start
-        std_start_breakdown_note = (
-            "单面标准型起步费构成：工程费 ¥150.00 + 钢网费 ¥50.00 = ¥200.00"
-        )
+        if rates.std_start == 20000:
+            std_start_breakdown_note = (
+                "单面标准型起步费构成：工程费 ¥150.00 + 钢网费 ¥50.00 = ¥200.00"
+            )
+        else:
+            std_start_breakdown_note = (
+                f"单面标准型当前生效起步费：{_fmt_rmb(rates.std_start)}（来自自定义规则 smt_rates_cn_fen.std_start）"
+            )
 
     # Three-state economic line eligibility from fab_gates (if provided) and mounting sides.
+    manuf_state = (fab_gates.get("fab_manufacturability") or {}).get("manufacturable") if fab_gates else None
     eco_eligible: bool | None = True
     eco_gate_status = "eligible"
     eco_ineligible_reasons: list[str] = []
     if fab_gates:
         eco_gate = fab_gates.get("economic_smt_2026", {})
-        manuf_state = (fab_gates.get("fab_manufacturability") or {}).get("manufacturable")
         if eco_gate.get("status") == "ineligible":
             eco_eligible = False
             eco_gate_status = "ineligible"
@@ -421,6 +438,12 @@ def analyze_bom_cost(
             eco_ineligible_reasons = [
                 f["message"] for f in eco_gate.get("findings", []) if f.get("severity") == "warning"
             ] or ["经济型 SMT 产线准入关键参数待确认"]
+        if manuf_state == "ineligible":
+            eco_eligible = False
+            eco_gate_status = "ineligible"
+            for note in (fab_gates.get("fab_manufacturability") or {}).get("notes") or []:
+                if note and note not in eco_ineligible_reasons:
+                    eco_ineligible_reasons.append(str(note))
     if mounting_sides == "both":
         eco_eligible = False
         eco_gate_status = "ineligible"
@@ -428,6 +451,10 @@ def analyze_bom_cost(
             eco_ineligible_reasons.append("双面贴装须走标准型 SMT，经济型产线仅支持单面贴装")
 
     unknown_reasons: list[str] = []
+    if manuf_state == "ineligible":
+        unknown_reasons.append(
+            "板框尺寸低于单片最小生产门槛（< 10 mm，需先拼板或加工艺边），在完成拼板/加边前不输出可生产档位报价（not_applicable_until_panelized）"
+        )
     if eco_eligible is None:
         unknown_reasons.append("经济型 SMT 产线准入待确认（needs_review），暂不承诺可生产、已准入跨档对比或节省金额")
     if unknown_count > 0:
@@ -435,7 +462,7 @@ def analyze_bom_cost(
     if coupon_k is None and extended_count > 0:
         unknown_reasons.append("整盘购料换料减免券数量 K 未知，暂不合并估算优惠后换料费")
 
-    # Compute exact integer-fen SMT subtotals only when all SMD libraries & K are known.
+    # Compute exact integer-fen SMT subtotals only when manufacturable and all SMD libraries & K are known.
     eco_subtotal_fen: int | None = None
     eco_after_swap_fen: int | None = None
     eco_after_conditional_swap_fen: int | None = None
@@ -447,7 +474,7 @@ def analyze_bom_cost(
     conditional_part_count = len(conditional_swaps) if eco_eligible is True else 0
     eff_k_used: int | None = None
 
-    if smd_unique_total > 0 and unknown_count == 0:
+    if manuf_state != "ineligible" and smd_unique_total > 0 and unknown_count == 0:
         if coupon_k is None and extended_count > 0:
             pass
         else:
@@ -502,7 +529,7 @@ def analyze_bom_cost(
                 eco_after_conditional_swap_fen = compare(Counts(cond_n, cond_e, cond_k), None, rates).eco_fen
                 if eco_after_swap_fen is not None and eco_after_conditional_swap_fen is not None:
                     conditional_saving_fen = eco_after_swap_fen - eco_after_conditional_swap_fen
-    elif smd_unique_total == 0:
+    elif manuf_state != "ineligible" and smd_unique_total == 0:
         if eco_eligible is True:
             eco_subtotal_fen = 0
             eco_after_swap_fen = 0
@@ -575,7 +602,24 @@ def analyze_bom_cost(
     cross_tier_confidence_note: str | None = None
     diff_fee_warning: str | None = None
 
-    if eco_eligible is False:
+    if manuf_state == "ineligible":
+        cross_tier_recommendation = "not_applicable_until_panelized"
+        verified_x_fen = None
+        cross_tier_net_fen = None
+        cross_tier_quote_basis = "none"
+        cross_tier_confidence = "not_applicable"
+        cross_tier_confidence_note = None
+        diff_fee_warning = None
+        eco_subtotal_fen = None
+        std_subtotal_fen = None
+        eco_after_swap_fen = None
+        eco_after_conditional_swap_fen = None
+        theoretical_threshold_fen = None
+        total_safe_saving_fen = None
+        conditional_saving_fen = None
+        eliminable_part_count = 0
+        conditional_part_count = 0
+    elif eco_eligible is False:
         cross_tier_recommendation = "standard_required_by_process"
         verified_x_fen = None
         theoretical_threshold_fen = None
@@ -644,8 +688,18 @@ def analyze_bom_cost(
     reconciliation = None
     actual_quote = order.get("actual_quote")
     if isinstance(actual_quote, dict) and actual_quote:
-        q_eco = _require_int_fen(actual_quote.get("eco_total_fen"), "actual_quote.eco_total_fen", allow_none=True)
-        q_std = _require_int_fen(actual_quote.get("std_total_fen"), "actual_quote.std_total_fen", allow_none=True)
+        q_eco = _require_int_fen(
+            actual_quote.get("eco_total_fen"),
+            "actual_quote.eco_total_fen",
+            allow_none=True,
+            non_negative=True,
+        )
+        q_std = _require_int_fen(
+            actual_quote.get("std_total_fen"),
+            "actual_quote.std_total_fen",
+            allow_none=True,
+            non_negative=True,
+        )
         q_diff = _require_int_fen(
             actual_quote.get("std_diff_fee_fen"),
             "actual_quote.std_diff_fee_fen",
@@ -653,11 +707,17 @@ def analyze_bom_cost(
             non_negative=True,
         )
         q_eco_fee = _require_int_fen(
-            actual_quote.get("eco_feeder_and_start_fen"), "actual_quote.eco_feeder_and_start_fen", allow_none=True
+            actual_quote.get("eco_feeder_and_start_fen"),
+            "actual_quote.eco_feeder_and_start_fen",
+            allow_none=True,
+            non_negative=True,
         )
         reconciliation = {
             "quote_date": actual_quote.get("date", "unknown"),
             "order_note": actual_quote.get("note", ""),
+            "evidence_level": actual_quote.get("evidence_level"),
+            "source_url": actual_quote.get("source_url"),
+            "metadata_note": "evidence_level 与 source_url 仅用于实单对账溯源披露并计入 order_config_sha256，不直接改变整数分费用计算结果。",
             "quoted_eco_total_fen": q_eco,
             "quoted_std_total_fen": q_std,
             "quoted_std_diff_fee_fen": q_diff,

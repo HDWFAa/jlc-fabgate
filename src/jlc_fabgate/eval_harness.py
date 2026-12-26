@@ -834,42 +834,68 @@ def _validate_bom_cost_internals(bom_cost: dict[str, Any]) -> bool:
     if (status == "unknown") != (len(unk_reasons) > 0):
         return False
 
+    parts = bom_cost.get("parts")
+    if not isinstance(parts, list) or not all(isinstance(p, dict) for p in parts):
+        return False
+
     bsum = bom_cost.get("summary")
     if not isinstance(bsum, dict):
         return False
-    if "smd_unknown_parts" in bsum:
-        sup = bsum["smd_unknown_parts"]
-        if not _is_strict_int(sup) or sup < 0:
-            return False
-        if sup > 0 and status != "unknown":
-            return False
-    if bsum.get("eco_gate_status") == "needs_review" or ("eco_eligible" in bsum and bsum["eco_eligible"] is None):
-        if status != "unknown":
-            return False
-    if (
-        "full_reel_coupon_k" in bsum
-        and bsum["full_reel_coupon_k"] is None
-        and _is_strict_int(bsum.get("smd_extended_parts"))
-        and bsum["smd_extended_parts"] > 0
-    ):
-        if status != "unknown":
+
+    required_summary_keys = (
+        "smd_unique_parts",
+        "smd_basic_parts",
+        "smd_extended_parts",
+        "smd_unknown_parts",
+        "full_reel_coupon_k",
+        "eco_eligible",
+        "eco_gate_status",
+    )
+    if any(k not in bsum for k in required_summary_keys):
+        return False
+
+    for cnt_key in ("smd_unique_parts", "smd_basic_parts", "smd_extended_parts", "smd_unknown_parts"):
+        val = bsum[cnt_key]
+        if not _is_strict_int(val) or val < 0:
             return False
 
-    if "parts" in bom_cost:
-        parts = bom_cost["parts"]
-        if not isinstance(parts, list) or not all(isinstance(p, dict) for p in parts):
-            return False
-        if "smd_unknown_parts" in bsum:
-            actual_unk = sum(1 for p in parts if p.get("library") == "unknown")
-            if bsum["smd_unknown_parts"] != actual_unk:
-                return False
-        if "smd_extended_parts" in bsum:
-            sep = bsum["smd_extended_parts"]
-            if not _is_strict_int(sep) or sep < 0:
-                return False
-            actual_ext = sum(1 for p in parts if p.get("library") == "extended")
-            if sep != actual_ext:
-                return False
+    u_cnt = bsum["smd_unique_parts"]
+    b_cnt = bsum["smd_basic_parts"]
+    e_cnt = bsum["smd_extended_parts"]
+    unk_cnt = bsum["smd_unknown_parts"]
+    if len(parts) != u_cnt:
+        return False
+    if sum(1 for p in parts if p.get("library") == "basic") != b_cnt:
+        return False
+    if sum(1 for p in parts if p.get("library") == "extended") != e_cnt:
+        return False
+    if sum(1 for p in parts if p.get("library") == "unknown") != unk_cnt:
+        return False
+    if b_cnt + e_cnt + unk_cnt != u_cnt:
+        return False
+
+    coupon_k = bsum["full_reel_coupon_k"]
+    if coupon_k is not None and (not _is_strict_int(coupon_k) or coupon_k < 0):
+        return False
+
+    eco_eligible = bsum["eco_eligible"]
+    eco_gate_status = bsum["eco_gate_status"]
+    if eco_eligible is not None and type(eco_eligible) is not bool:
+        return False
+    expected_eco_map = {"eligible": True, "ineligible": False, "needs_review": None}
+    if not isinstance(eco_gate_status, str) or eco_gate_status not in expected_eco_map:
+        return False
+    if eco_eligible is not expected_eco_map[eco_gate_status]:
+        return False
+
+    if unk_cnt > 0 and status != "unknown":
+        return False
+    if eco_gate_status == "needs_review" and status != "unknown":
+        return False
+    if coupon_k is None and e_cnt > 0 and status != "unknown":
+        return False
+    if bsum.get("cross_tier_recommendation") == "not_applicable_until_panelized" and status != "unknown":
+        return False
     return True
 
 

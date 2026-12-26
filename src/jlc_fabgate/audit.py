@@ -1764,6 +1764,109 @@ def render_audit_markdown(result: dict[str, Any]) -> str:
         )
     lines.append("")
 
+    # Quick Decision Card (Q-15): 4 concise top-screen bullets reusing machine fields only
+    bs_card = bc.get("summary") or {}
+    c_gate_card = fg["free_pcb_coupon_2026"]
+    s_gate_card = fg["economic_smt_2026"]
+    status_cn_card = {"eligible": "通过", "ineligible": "不满足", "needs_review": "待人工确认"}
+    manuf_card = fg["fab_manufacturability"]["manufacturable"]
+    manuf_card_cn = {
+        "eligible": "可生产",
+        "ineligible": "不可单片生产（需拼板/工艺边）",
+        "needs_review": "待人工确认",
+    }.get(manuf_card, sanitize_markdown_text(manuf_card, 32))
+    rec_tier_card = sanitize_markdown_code(
+        str(fg["fab_manufacturability"].get("recommended_smt_tier") or "unknown"), 48
+    )
+
+    gd_card = result.get("gate_decision") if isinstance(result.get("gate_decision"), dict) else {}
+    blk_codes = [
+        sanitize_markdown_code(str(r.get("code") or ""), 48)
+        for r in (gd_card.get("blocking_reasons") or [])
+        if isinstance(r, dict) and r.get("code")
+    ]
+    rev_codes = [
+        sanitize_markdown_code(str(r.get("code") or ""), 48)
+        for r in (gd_card.get("review_reasons") or [])
+        if isinstance(r, dict) and r.get("code")
+    ]
+    reason_parts: list[str] = []
+    if blk_codes:
+        reason_parts.append("阻断：" + ", ".join(f"`{c}`" for c in blk_codes))
+    if rev_codes:
+        reason_parts.append("待复核：" + ", ".join(f"`{c}`" for c in rev_codes))
+    gate_detail = "；".join(reason_parts) if reason_parts else "无阻断/待复核项"
+
+    lines.append("## 放行决策速览")
+    lines.append(
+        f"- **放行闸门与原生 DRC**：`status={sanitize_markdown_code(status, 32)}` / "
+        f"`exit_code={sanitize_markdown_code(result.get('exit_code'), 8)}`（{gate_detail}）；"
+        "投板前仍须执行嘉立创 EDA 原生 DRC"
+    )
+    lines.append(
+        f"- **产线、免费券与 SMT 档位**：产线 `{manuf_card_cn}` · "
+        f"2026 免费打样券 `{status_cn_card.get(c_gate_card['status'], sanitize_markdown_text(c_gate_card['status'], 24))}` · "
+        f"经济型 SMT `{status_cn_card.get(s_gate_card['status'], sanitize_markdown_text(s_gate_card['status'], 24))}` · "
+        f"推荐产线 `{rec_tier_card}`"
+    )
+    rec_card = bs_card.get("cross_tier_recommendation")
+    if rec_card == "not_applicable_until_panelized":
+        cost_card_text = "单片尺寸 < 10 mm，需先拼板或加工艺边后再核算 SMT 报价（`not_applicable_until_panelized`）"
+    elif bs_card.get("mounting_sides") == "both":
+        cost_card_text = (
+            f"双面工艺强制标准型 SMT，小计 `{money(bs_card.get('std_subtotal_fen'))}`（经济型换料省钱不适用）"
+        )
+    elif bs_card.get("eco_eligible") is False:
+        cost_card_text = (
+            f"工艺不满足经济型、强制标准型 SMT，小计 `{money(bs_card.get('std_subtotal_fen'))}`（经济型换料省钱不适用）"
+        )
+    elif (
+        bs_card.get("eco_eligible") is None
+        or int(bs_card.get("smd_unknown_parts") or 0) > 0
+        or (bs_card.get("full_reel_coupon_k") is None and int(bs_card.get("smd_extended_parts") or 0) > 0)
+    ):
+        unk_notes: list[str] = []
+        if bs_card.get("eco_eligible") is None:
+            unk_notes.append("经济型准入待确认")
+        if int(bs_card.get("smd_unknown_parts") or 0) > 0:
+            unk_notes.append(f"未知料号 {bs_card.get('smd_unknown_parts')} 种")
+        if bs_card.get("full_reel_coupon_k") is None and int(bs_card.get("smd_extended_parts") or 0) > 0:
+            unk_notes.append("券数 K 未知")
+        cost_card_text = f"暂不输出可承诺小计或省钱额（{' / '.join(unk_notes) or '存在未知项'}）"
+    else:
+        conf_code = sanitize_markdown_code(str(bs_card.get("cross_tier_confidence") or "none"), 40)
+        if bc.get("diff_fee_warning") and bs_card.get("cross_tier_net_fen") is None:
+            gap_note = "缺官网差价费"
+        elif bs_card.get("cross_tier_net_fen") is not None:
+            gap_note = f"跨档净差 `{money(bs_card.get('cross_tier_net_fen'))}`"
+        else:
+            gap_note = "无需跨档"
+        cost_card_text = (
+            f"已核实小计 `{money(bs_card.get('eco_subtotal_fen'))}` · "
+            f"已核实换料立省 `{money(bs_card.get('total_safe_saving_fen'))}`"
+            f"（`{bs_card.get('eliminable_extended_parts', 0)}` 种） · "
+            f"待鲜度复核有条件估算节省 `{money(bs_card.get('conditional_saving_fen'))}`"
+            f"（`{bs_card.get('conditional_eliminable_parts', 0)}` 种，不计入已核实合计） · "
+            f"跨档置信度 `{conf_code}`（{gap_note}）"
+        )
+    lines.append(f"- **BOM 成本与换料省钱口径**：{cost_card_text}")
+
+    actions_card = result.get("agent_actions") or []
+    if not actions_card:
+        lines.append("- **优先行动（Top 3）**：无待处理项（投板前执行原生 DRC 即可）")
+    else:
+        top_items: list[str] = []
+        for a in actions_card[:3]:
+            if not isinstance(a, dict):
+                continue
+            p_safe = sanitize_markdown_code(str(a.get("priority") or ""), 24)
+            rc_safe = sanitize_markdown_code(str(a.get("rule_code") or ""), 48)
+            sm_safe = ensure_markdown_escaped(a.get("summary", ""), max_len=90)
+            top_items.append(f"[{p_safe}] `{rc_safe}` {sm_safe}")
+        extra_note = f"；等共 {len(actions_card)} 条，详见第六节" if len(actions_card) > 3 else ""
+        lines.append(f"- **优先行动（Top 3）**：{'；'.join(top_items)}{extra_note}")
+    lines.append("")
+
     # Section 1: Inspection Summary
     geom = insp["geometry"]
     ly = insp["layers"]
@@ -1879,7 +1982,11 @@ def render_audit_markdown(result: dict[str, Any]) -> str:
     lines.append(
         f"- **已排除项**：THT 插件 `{bs['tht_component_count']}` 颗（不计入 ¥20 SMT 换料费）、DNP `{bs['dnp_component_count']}` 颗、非 BOM 图元 `{bs['non_bom_excluded_count']}` 个"
     )
-    if bs.get("mounting_sides") == "both":
+    if bs.get("cross_tier_recommendation") == "not_applicable_until_panelized":
+        lines.append(
+            "- **产线报价前置条件未满足**：单片尺寸 < 10 mm，需先拼板或加工艺边后再核算 SMT 报价（`not_applicable_until_panelized`）"
+        )
+    elif bs.get("mounting_sides") == "both":
         lines.append(
             f"- **双面标准型 SMT 小计（独立口径，不含跨档对比与经济型换料收益）**：`{money(bs['std_subtotal_fen'])}`"
         )
